@@ -1,0 +1,78 @@
+camera_id: vid1908_img0578
+calibration_mode: approximate_urban_lane_3_5m
+reference_width: 1920
+reference_height: 1080
+max_cond_number: 10000.0
+max_reproj_rmse_m: 0.5
+default_speed_limit_kmh: 60.0
+track_stale_sec: 2.0
+
+# 3-lane one-way urban boulevard (3 x 3.5m = 10.5m width, 35m depth span)
+correspondences:
+  - image_norm: [0.15, 0.90]
+    world_m: [0.0, 0.0]
+  - image_norm: [0.88, 0.90]
+    world_m: [10.5, 0.0]
+  - image_norm: [0.44, 0.25]
+    world_m: [0.0, 35.0]
+  - image_norm: [0.67, 0.25]
+    world_m: [10.5, 35.0]
+
+speed_roi_norm:
+  - [0.22, 0.88]
+  - [0.84, 0.88]
+  - [0.66, 0.30]
+  - [0.43, 0.30]
+
+speed:
+  window_sec: 1.2
+  min_window_sec: 0.4
+  min_samples: 5
+  min_pair_dt_sec: 0.20
+  max_meters_per_pixel: 0.35
+  max_plausible_kmh: 140.0
+
+violations:
+  wrong_way_min_angle_deg: 135.0
+  wrong_way_min_frames: 5
+  wrong_way_min_dist_m: 2.5
+  wrong_way_window_sec: 5.0
+  wrong_lane_min_sec: 1.5
+  wrong_lane_min_frames: 5
+  illegal_stop_max_kmh: 2.0
+  illegal_stop_max_drift_m: 1.0
+  illegal_stop_min_frames: 5
+  overspeed_tolerance_kmh: 5.0
+  overspeed_min_frames: 5
+  suspect_grace_misses: 1
+  resolve_grace_frames: 5
+
+counting_lines:
+  - line_id: main_line
+    p1_norm: [0.25, 0.55]
+    p2_norm: [0.78, 0.55]
+    in_label: toward_cam
+    out_label: away_from_cam
+    cooldown_sec: 3.0
+    min_step_px: 1.0
+
+lane_zones:
+  - zone_id: main_carriageway
+    polygon_norm:
+      - [0.16, 0.90]
+      - [0.86, 0.90]
+      - [0.67, 0.25]
+      - [0.44, 0.25]
+    allowed_classes: [0, 1, 2, 3, 4, 5]
+    allowed_direction_world: [0.0, 1.0]
+    speed_limit_kmh: 60.0
+
+no_stop_zones:
+  - zone_id: no_stop_curb_right
+    polygon_norm:
+      - [0.72, 0.90]
+      - [0.88, 0.90]
+      - [0.70, 0.35]
+      - [0.62, 0.35]
+    applicable_classes: [1, 2, 3]
+    dwell_threshold_sec: 5.0

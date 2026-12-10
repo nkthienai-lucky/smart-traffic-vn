@@ -17,6 +17,7 @@ _FORBIDDEN_OFFLINE_TRAIN_CONSUMERS = (
     "detectors/",
     "tracking/",
     "lpr/",
+    "analytics/",
     "runtime/",
     "eval/",
     "tests/",
@@ -45,11 +46,13 @@ def test_ultralytics_and_imshow_import_boundaries() -> None:
                             f"Disallowed ultralytics import in {rel}"
                         )
                     if (
-                        rel.startswith("src/traffic_vn/lpr/")
-                        and rel != "src/traffic_vn/lpr/ocr_model.py"
-                        and (alias.name == "torch" or alias.name.startswith("torch."))
-                    ):
-                        raise AssertionError(f"Runtime LPR module must not import torch: {rel}")
+                        (
+                            rel.startswith("src/traffic_vn/lpr/")
+                            and rel != "src/traffic_vn/lpr/ocr_model.py"
+                        )
+                        or rel.startswith("src/traffic_vn/analytics/")
+                    ) and (alias.name == "torch" or alias.name.startswith("torch.")):
+                        raise AssertionError(f"Runtime module must not import torch: {rel}")
                     if rel.startswith(
                         tuple(f"src/traffic_vn/{p}" for p in _FORBIDDEN_OFFLINE_TRAIN_CONSUMERS)
                     ) or rel.startswith(("eval/", "tests/")):
@@ -63,16 +66,16 @@ def test_ultralytics_and_imshow_import_boundaries() -> None:
                 if mod == "ultralytics" or mod.startswith("ultralytics."):
                     assert rel in _ALLOWED_ULTRALYTICS, f"Disallowed ultralytics import in {rel}"
                 if (
-                    rel.startswith("src/traffic_vn/lpr/")
-                    and rel != "src/traffic_vn/lpr/ocr_model.py"
-                    and (
-                        mod == "torch"
-                        or mod.startswith("torch.")
-                        or mod == "traffic_vn.lpr.ocr_model"
+                    (
+                        rel.startswith("src/traffic_vn/lpr/")
+                        and rel != "src/traffic_vn/lpr/ocr_model.py"
                     )
+                    or rel.startswith("src/traffic_vn/analytics/")
+                ) and (
+                    mod == "torch" or mod.startswith("torch.") or mod == "traffic_vn.lpr.ocr_model"
                 ):
                     raise AssertionError(
-                        f"Runtime LPR module must not import torch/ocr_model: {rel} imports {mod}"
+                        f"Runtime module must not import torch/ocr_model: {rel} imports {mod}"
                     )
                 if (
                     "teacher_labeler" in mod

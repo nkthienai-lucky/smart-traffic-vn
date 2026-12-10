@@ -1,0 +1,155 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "21690c3",
+  "created_at_iso": "2026-12-10T07:20:34.421000Z",
+  "speed_benchmark": {
+    "overall_near_field_mae_kmh": 0.207,
+    "overall_near_field_rmse_kmh": 0.297,
+    "worst_cell_mae_kmh": 0.922,
+    "grid": [
+      {
+        "fps": 10,
+        "true_kmh": 20.0,
+        "samples": 14,
+        "mae_kmh": 0.189,
+        "rmse_kmh": 0.215
+      },
+      {
+        "fps": 10,
+        "true_kmh": 40.0,
+        "samples": 14,
+        "mae_kmh": 0.202,
+        "rmse_kmh": 0.223
+      },
+      {
+        "fps": 10,
+        "true_kmh": 60.0,
+        "samples": 14,
+        "mae_kmh": 0.414,
+        "rmse_kmh": 0.53
+      },
+      {
+        "fps": 10,
+        "true_kmh": 80.0,
+        "samples": 10,
+        "mae_kmh": 0.319,
+        "rmse_kmh": 0.347
+      },
+      {
+        "fps": 10,
+        "true_kmh": 100.0,
+        "samples": 7,
+        "mae_kmh": 0.922,
+        "rmse_kmh": 0.942
+      },
+      {
+        "fps": 15,
+        "true_kmh": 20.0,
+        "samples": 21,
+        "mae_kmh": 0.115,
+        "rmse_kmh": 0.132
+      },
+      {
+        "fps": 15,
+        "true_kmh": 40.0,
+        "samples": 21,
+        "mae_kmh": 0.176,
+        "rmse_kmh": 0.205
+      },
+      {
+        "fps": 15,
+        "true_kmh": 60.0,
+        "samples": 21,
+        "mae_kmh": 0.305,
+        "rmse_kmh": 0.343
+      },
+      {
+        "fps": 15,
+        "true_kmh": 80.0,
+        "samples": 15,
+        "mae_kmh": 0.231,
+        "rmse_kmh": 0.275
+      },
+      {
+        "fps": 15,
+        "true_kmh": 100.0,
+        "samples": 11,
+        "mae_kmh": 0.531,
+        "rmse_kmh": 0.579
+      },
+      {
+        "fps": 30,
+        "true_kmh": 20.0,
+        "samples": 42,
+        "mae_kmh": 0.121,
+        "rmse_kmh": 0.136
+      },
+      {
+        "fps": 30,
+        "true_kmh": 40.0,
+        "samples": 42,
+        "mae_kmh": 0.097,
+        "rmse_kmh": 0.127
+      },
+      {
+        "fps": 30,
+        "true_kmh": 60.0,
+        "samples": 42,
+        "mae_kmh": 0.069,
+        "rmse_kmh": 0.086
+      },
+      {
+        "fps": 30,
+        "true_kmh": 80.0,
+        "samples": 29,
+        "mae_kmh": 0.157,
+        "rmse_kmh": 0.213
+      },
+      {
+        "fps": 30,
+        "true_kmh": 100.0,
+        "samples": 21,
+        "mae_kmh": 0.363,
+        "rmse_kmh": 0.455
+      }
+    ],
+    "far_field_guard_ablation": {
+      "frames_tested": 30,
+      "unguarded_naive_max_kmh": 1809.47,
+      "unguarded_phantom_over_160_count": 24,
+      "guarded_rejected_count": 30,
+      "guarded_emitted_over_160_count": 0
+    }
+  },
+  "fsm_and_counting_benchmark": {
+    "expected_events": [
+      "t1:WRONG_WAY",
+      "t3:OVERSPEED",
+      "t3:WRONG_LANE",
+      "t4:ILLEGAL_STOP"
+    ],
+    "observed_events": [
+      "t1:WRONG_WAY",
+      "t3:OVERSPEED",
+      "t3:WRONG_LANE",
+      "t4:ILLEGAL_STOP"
+    ],
+    "tp": 4,
+    "fp": 0,
+    "fn": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "false_alarm_rate": 0.0,
+    "flow_totals": {
+      "l1": {
+        "toward_cam": {
+          "car": 1
+        },
+        "away_from_cam": {
+          "motorbike": 1,
+          "car": 1
+        }
+      }
+    }
+  }
+}

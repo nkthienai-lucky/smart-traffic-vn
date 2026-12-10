@@ -23,6 +23,9 @@ SplitName = Literal["train", "val", "test"]
 NormalizedCoord = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
 ConfScore = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
 FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
+FinitePositiveFloat = Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
+FiniteNonNegativeFloat = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
+Point2D = tuple[FiniteFloat, FiniteFloat]
 
 CornerPair = tuple[NormalizedCoord, NormalizedCoord]
 Corners4 = tuple[CornerPair, CornerPair, CornerPair, CornerPair]
@@ -368,3 +371,246 @@ class TemporalVotingConfig(_StrictModel):
     max_lpr_attempts: PositiveInt = 7
     crop_pad_frac: Annotated[float, Field(ge=0.0, le=0.35, allow_inf_nan=False)] = 0.08
     min_plate_area_px: PositiveFloat = 64.0
+
+
+def _polygon_area(points: list[CornerPair]) -> float:
+    """Compute unsigned shoelace area for a polygon of normalized coordinates."""
+    if len(points) < 3:
+        return 0.0
+    total = 0.0
+    for idx, (x1, y1) in enumerate(points):
+        x2, y2 = points[(idx + 1) % len(points)]
+        total += x1 * y2 - x2 * y1
+    return abs(total) * 0.5
+
+
+CalibrationMode = Literal["surveyed_ground_truth", "approximate_urban_lane_3_5m", "synthetic_gt"]
+SpeedRejectReason = Literal[
+    "behind_horizon",
+    "outside_roi",
+    "far_field_jacobian",
+    "coasting",
+    "insufficient_window",
+    "implausible_speed",
+]
+ViolationType = Literal["WRONG_WAY", "WRONG_LANE", "ILLEGAL_STOP", "OVERSPEED"]
+ViolationFsmState = Literal["IDLE", "SUSPECT", "CONFIRMED", "RESOLVED"]
+
+
+class HomographyCorrespondence(_StrictModel):
+    """Normalized image coordinate to ground-plane metric (meters) correspondence."""
+
+    image_norm: CornerPair
+    world_m: Point2D
+
+
+class CountingLineConfig(_StrictModel):
+    """Oriented virtual counting line configuration in normalized image space."""
+
+    line_id: str = Field(min_length=1)
+    p1_norm: CornerPair
+    p2_norm: CornerPair
+    in_label: str = Field(default="in", min_length=1)
+    out_label: str = Field(default="out", min_length=1)
+    cooldown_sec: FinitePositiveFloat = 3.0
+    min_step_px: FiniteNonNegativeFloat = 1.0
+
+    @model_validator(mode="after")
+    def _validate_line(self) -> CountingLineConfig:
+        if self.p1_norm == self.p2_norm:
+            raise ValueError(f"Counting line {self.line_id!r} requires p1_norm != p2_norm")
+        if self.in_label == self.out_label:
+            raise ValueError(
+                f"Counting line {self.line_id!r} requires distinct in_label and out_label"
+            )
+        return self
+
+
+class LaneZoneConfig(_StrictModel):
+    """Traffic lane polygon and rule constraints in normalized image coordinates."""
+
+    zone_id: str = Field(min_length=1)
+    polygon_norm: list[CornerPair] = Field(min_length=3)
+    allowed_classes: tuple[CanonicalClassId, ...] = Field(default=(0, 1, 2, 3, 4), min_length=1)
+    allowed_direction_world: Point2D | None = None
+    speed_limit_kmh: FinitePositiveFloat | None = None
+
+    @model_validator(mode="after")
+    def _validate_lane(self) -> LaneZoneConfig:
+        if _polygon_area(self.polygon_norm) <= 1e-6:
+            raise ValueError(f"LaneZone {self.zone_id!r} polygon has degenerate area <= 1e-6")
+        if self.allowed_direction_world is not None:
+            dx, dy = self.allowed_direction_world
+            if (dx * dx + dy * dy) ** 0.5 <= 1e-6:
+                raise ValueError(
+                    f"LaneZone {self.zone_id!r} allowed_direction_world must be non-zero"
+                )
+        return self
+
+
+class NoStopZoneConfig(_StrictModel):
+    """No-stop/no-parking polygon in normalized image coordinates."""
+
+    zone_id: str = Field(min_length=1)
+    polygon_norm: list[CornerPair] = Field(min_length=3)
+    applicable_classes: tuple[CanonicalClassId, ...] = Field(default=(0, 1, 2, 3), min_length=1)
+    dwell_threshold_sec: FinitePositiveFloat = 5.0
+
+    @model_validator(mode="after")
+    def _validate_no_stop(self) -> NoStopZoneConfig:
+        if _polygon_area(self.polygon_norm) <= 1e-6:
+            raise ValueError(f"NoStopZone {self.zone_id!r} polygon has degenerate area <= 1e-6")
+        return self
+
+
+class SpeedConfig(_StrictModel):
+    """Sliding-window Homography speed estimation and far-field guard configuration."""
+
+    window_sec: FinitePositiveFloat = 1.2
+    min_window_sec: FinitePositiveFloat = 0.4
+    min_samples: Annotated[int, Field(ge=2)] = 5
+    min_pair_dt_sec: FinitePositiveFloat = 0.20
+    max_meters_per_pixel: FinitePositiveFloat = 0.35
+    max_plausible_kmh: Annotated[float, Field(gt=0.0, le=160.0, allow_inf_nan=False)] = 140.0
+
+    @model_validator(mode="after")
+    def _validate_window_bounds(self) -> SpeedConfig:
+        if self.min_window_sec > self.window_sec:
+            raise ValueError(
+                f"min_window_sec ({self.min_window_sec}) must be <= window_sec ({self.window_sec})"
+            )
+        if self.min_pair_dt_sec > self.window_sec:
+            raise ValueError(
+                f"min_pair_dt_sec ({self.min_pair_dt_sec}) must be <= ({self.window_sec})"
+            )
+        return self
+
+
+class ViolationRulesConfig(_StrictModel):
+    """Anti-False-Alarm Violation FSM thresholds and hysteresis parameters."""
+
+    wrong_way_min_angle_deg: Annotated[float, Field(gt=0.0, le=180.0, allow_inf_nan=False)] = 135.0
+    wrong_way_min_frames: PositiveInt = 5
+    wrong_way_min_dist_m: FinitePositiveFloat = 2.5
+    wrong_way_window_sec: FinitePositiveFloat = 5.0
+    wrong_lane_min_sec: FinitePositiveFloat = 1.5
+    wrong_lane_min_frames: PositiveInt = 5
+    illegal_stop_max_kmh: FiniteNonNegativeFloat = 2.0
+    illegal_stop_max_drift_m: FinitePositiveFloat = 1.0
+    illegal_stop_min_frames: PositiveInt = 5
+    overspeed_tolerance_kmh: FiniteNonNegativeFloat = 5.0
+    overspeed_min_frames: PositiveInt = 5
+    suspect_grace_misses: NonNegativeInt = 1
+    resolve_grace_frames: PositiveInt = 5
+
+
+class CameraCalibrationConfig(_StrictModel):
+    """Full M4 per-camera Homography, speed ROI, counting lines, and violation rules config."""
+
+    camera_id: str = Field(min_length=1)
+    calibration_mode: CalibrationMode = "approximate_urban_lane_3_5m"
+    reference_width: PositiveInt
+    reference_height: PositiveInt
+    correspondences: list[HomographyCorrespondence] = Field(min_length=4)
+    max_cond_number: FinitePositiveFloat = 1e4
+    max_reproj_rmse_m: FinitePositiveFloat = 0.5
+    speed_roi_norm: list[CornerPair] = Field(default_factory=list)
+    default_speed_limit_kmh: FinitePositiveFloat = 60.0
+    track_stale_sec: FinitePositiveFloat = 2.0
+    speed: SpeedConfig = Field(default_factory=SpeedConfig)
+    violations: ViolationRulesConfig = Field(default_factory=ViolationRulesConfig)
+    counting_lines: list[CountingLineConfig] = Field(default_factory=list)
+    lane_zones: list[LaneZoneConfig] = Field(default_factory=list)
+    no_stop_zones: list[NoStopZoneConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_camera_config(self) -> CameraCalibrationConfig:
+        if self.speed_roi_norm:
+            if len(self.speed_roi_norm) < 3:
+                raise ValueError("speed_roi_norm must be empty or contain at least 3 vertices")
+            if _polygon_area(self.speed_roi_norm) <= 1e-6:
+                raise ValueError("speed_roi_norm polygon has degenerate area <= 1e-6")
+
+        line_ids = [line.line_id for line in self.counting_lines]
+        if len(line_ids) != len(set(line_ids)):
+            raise ValueError(f"Duplicate line_id in counting_lines for {self.camera_id!r}")
+
+        lane_ids = [zone.zone_id for zone in self.lane_zones]
+        if len(lane_ids) != len(set(lane_ids)):
+            raise ValueError(f"Duplicate zone_id in lane_zones for {self.camera_id!r}")
+
+        stop_ids = [zone.zone_id for zone in self.no_stop_zones]
+        if len(stop_ids) != len(set(stop_ids)):
+            raise ValueError(f"Duplicate zone_id in no_stop_zones for {self.camera_id!r}")
+        return self
+
+
+class SpeedSample(_StrictModel):
+    """Per-track Homography speed estimation and far-field guard output."""
+
+    track_id: PositiveInt
+    frame_idx: NonNegativeInt
+    ts_ms: NonNegativeInt
+    world_xy_m: Point2D | None = None
+    meters_per_pixel: FiniteNonNegativeFloat | None = None
+    in_speed_roi: bool
+    speed_kmh: FiniteNonNegativeFloat | None = None
+    rejected_reason: SpeedRejectReason | None = None
+
+
+class FlowCountEvent(_StrictModel):
+    """Single directional vehicle line-crossing event."""
+
+    camera_id: str
+    line_id: str
+    direction: str
+    track_id: PositiveInt
+    class_id: CanonicalClassId
+    class_name: CanonicalClassName
+    frame_idx: NonNegativeInt
+    ts_ms: NonNegativeInt
+    footpoint_px: Point2D
+
+
+class ViolationEvent(_StrictModel):
+    """Confirmed traffic violation event emitted once per FSM confirmation episode."""
+
+    event_id: str
+    camera_id: str
+    track_id: PositiveInt
+    violation_type: ViolationType
+    rule_id: str
+    class_id: CanonicalClassId
+    class_name: CanonicalClassName
+    plate_text: str | None = None
+    speed_kmh: FiniteNonNegativeFloat | None = None
+    world_xy_m: Point2D | None = None
+    bbox_xyxy: BBoxXyxy
+    frame_idx: NonNegativeInt
+    ts_ms: NonNegativeInt
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class ViolationPlateUpdate(_StrictModel):
+    """Late plate attachment update when LPR confirms after a violation already emitted."""
+
+    event_id: str
+    camera_id: str
+    track_id: PositiveInt
+    plate_text: str
+    frame_idx: NonNegativeInt
+    ts_ms: NonNegativeInt
+
+
+class AnalyticsFrameResult(_StrictModel):
+    """Complete M4 analytics output for a single frame."""
+
+    camera_id: str
+    frame_idx: NonNegativeInt
+    ts_ms: NonNegativeInt
+    speeds: dict[int, SpeedSample]
+    new_flow_events: list[FlowCountEvent]
+    new_violations: list[ViolationEvent]
+    plate_updates: list[ViolationPlateUpdate]
+    flow_totals: dict[str, dict[str, dict[str, int]]]
+    active_fsm_states: dict[str, ViolationFsmState]
