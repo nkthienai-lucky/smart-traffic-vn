@@ -31,6 +31,7 @@ def train_vehicle_detector(
 
     verify_vehicle_ft_dataset(dataset_yaml_path.parent, clips_manifest=clips_manifest)
 
+    project_dir = Path(cfg.project).resolve()
     model = YOLO(cfg.base_weights)
     model.train(
         data=str(dataset_yaml_path.resolve()),
@@ -43,13 +44,13 @@ def train_vehicle_detector(
         seed=cfg.seed,
         device=cfg.device,
         workers=cfg.workers,
-        project=cfg.project,
+        project=str(project_dir),
         name=cfg.name,
         exist_ok=True,
         deterministic=True,
     )
 
-    best_pt = Path(cfg.project) / cfg.name / "weights" / "best.pt"
+    best_pt = project_dir / cfg.name / "weights" / "best.pt"
     if not best_pt.is_file():
         raise AppError(ErrorCode.CV_MODEL_001, f"Training finished without best.pt at {best_pt}")
 
