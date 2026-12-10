@@ -138,6 +138,7 @@ def draw_hud_overlay(
     analytics: AnalyticsFrameResult,
     fps: float,
     did_detect: bool,
+    show_plates: bool = False,
 ) -> np.ndarray:
     """Render readable headless HUD overlay (downscaled to 1280px max width) without imshow."""
     orig_h, orig_w = frame_bgr.shape[:2]
@@ -204,18 +205,19 @@ def draw_hud_overlay(
             font_scale=font_scale,
             occupied=occupied,
         )
-        ps = plate_states.get(tr.track_id)
-        if ps is not None and ps.status == "CONFIRMED" and ps.plate_text:
-            _draw_pill_label(
-                canvas,
-                ps.plate_text,
-                x1,
-                y2 + 2,
-                bg_color=(0, 215, 255),
-                fg_color=(10, 10, 10),
-                font_scale=font_scale * 0.95,
-                occupied=occupied,
-            )
+        if show_plates:
+            ps = plate_states.get(tr.track_id)
+            if ps is not None and ps.status == "CONFIRMED" and ps.plate_text:
+                _draw_pill_label(
+                    canvas,
+                    ps.plate_text,
+                    x1,
+                    y2 + 2,
+                    bg_color=(0, 215, 255),
+                    fg_color=(10, 10, 10),
+                    font_scale=font_scale * 0.95,
+                    occupied=occupied,
+                )
 
     flow_sum = sum(
         sum(cls_map.values())

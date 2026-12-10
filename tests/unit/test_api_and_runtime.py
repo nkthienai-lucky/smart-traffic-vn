@@ -115,7 +115,11 @@ def test_fastapi_rest_ws_and_503_handling(tmp_path: Path) -> None:
     app = create_app(store, hub=hub, camera_id="cam_unit", ws_poll_interval_sec=0.05)
     client = TestClient(app)
 
-    assert client.get("/").status_code == 200
+    dash_resp = client.get("/")
+    assert dash_resp.status_code == 200
+    assert "Confirmed VN Plates" not in dash_resp.text
+    assert "plates-body" not in dash_resp.text
+    assert "k-plt" not in dash_resp.text
     h = client.get("/health")
     assert h.status_code == 200 and h.json()["db_mode"].lower() == "wal"
     assert client.get("/api/v1/telemetry").json()["items"][0]["camera_id"] == "cam_unit"

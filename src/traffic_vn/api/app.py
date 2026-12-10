@@ -33,14 +33,14 @@ _DASHBOARD_HTML = """<!doctype html>
     display: flex; justify-content: space-between; align-items: center;
   }
   .grid {
-    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 12px; padding: 16px 24px;
   }
   @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, 1fr); } }
   .card { background: var(--card); border: 1px solid #334155; border-radius: 10px; padding: 14px; }
   .kpi-val { font-size: 1.5rem; font-weight: 700; color: var(--accent); margin-top: 4px; }
   .kpi-lbl { font-size: 0.78rem; text-transform: uppercase; color: var(--muted); }
-  .main { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; padding: 0 24px 24px; }
+  .main { display: grid; grid-template-columns: 1.85fr 1fr; gap: 16px; padding: 0 24px 24px; }
   @media (max-width: 900px) { .main { grid-template-columns: 1fr; } }
   table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
   th, td { padding: 8px; text-align: left; border-bottom: 1px solid #334155; }
@@ -67,8 +67,6 @@ _DASHBOARD_HTML = """<!doctype html>
     <div class="kpi-val" id="k-p95">-</div></div>
   <div class="card"><div class="kpi-lbl">Active Tracks</div>
     <div class="kpi-val" id="k-trk">-</div></div>
-  <div class="card"><div class="kpi-lbl">Confirmed Plates</div>
-    <div class="kpi-val" id="k-plt">-</div></div>
   <div class="card"><div class="kpi-lbl">Violations</div>
     <div class="kpi-val" id="k-vio">-</div></div>
   <div class="card"><div class="kpi-lbl">Peak RSS / VRAM</div>
@@ -76,20 +74,15 @@ _DASHBOARD_HTML = """<!doctype html>
 </section>
 <section class="main">
   <div class="card">
-    <div class="kpi-lbl" style="margin-bottom:8px;">Live HUD Preview</div>
+    <div class="kpi-lbl" style="margin-bottom:8px;">Live HUD Preview — Detection & Tracking</div>
     <img id="hud" src="/api/v1/stream.mjpeg" alt="Live HUD frame waiting..." />
-    <div class="kpi-lbl" style="margin:14px 0 6px;">Bidirectional Flow Totals</div>
-    <pre id="flow-json">{}</pre>
   </div>
   <div class="card">
-    <div class="kpi-lbl" style="margin-bottom:8px;">Confirmed VN Plates</div>
-    <table>
-      <thead><tr><th>Track</th><th>Plate</th><th>Conf</th><th>Votes</th></tr></thead>
-      <tbody id="plates-body"></tbody>
-    </table>
+    <div class="kpi-lbl" style="margin-bottom:6px;">Bidirectional Flow Totals</div>
+    <pre id="flow-json">{}</pre>
     <div class="kpi-lbl" style="margin:14px 0 8px;">Recent Violations</div>
     <table>
-      <thead><tr><th>Type</th><th>Class</th><th>Plate</th><th>Speed</th></tr></thead>
+      <thead><tr><th>Type</th><th>Class</th><th>Speed</th></tr></thead>
       <tbody id="vio-body"></tbody>
     </table>
   </div>
@@ -97,10 +90,9 @@ _DASHBOARD_HTML = """<!doctype html>
 <script>
 async function refreshTables() {
   try {
-    const [tel, fl, pl, vi] = await Promise.all([
+    const [tel, fl, vi] = await Promise.all([
       fetch('/api/v1/telemetry?limit=1').then(r => r.json()),
       fetch('/api/v1/flow?limit=20').then(r => r.json()),
-      fetch('/api/v1/plates?limit=15').then(r => r.json()),
       fetch('/api/v1/violations?limit=15').then(r => r.json()),
     ]);
     if (tel.items && tel.items.length > 0) {
@@ -110,23 +102,15 @@ async function refreshTables() {
       document.getElementById('k-fps').textContent = t.effective_fps;
       document.getElementById('k-p95').textContent = t.latency_p95_ms;
       document.getElementById('k-trk').textContent = t.active_tracks;
-      const platesTotal = pl.total != null ? pl.total : t.confirmed_plates;
-      document.getElementById('k-plt').textContent = platesTotal;
       document.getElementById('k-vio').textContent = t.total_violations;
       const mem = Math.round(t.peak_rss_mb) + ' / ' + Math.round(t.peak_vram_mb) + ' MB';
       document.getElementById('k-mem').textContent = mem;
-    } else if (pl.total != null) {
-      document.getElementById('k-plt').textContent = pl.total;
     }
     document.getElementById('flow-json').textContent = JSON.stringify(fl.totals || {}, null, 2);
-    document.getElementById('plates-body').innerHTML = (pl.items || []).map(p =>
-      '<tr><td>#' + p.track_id + '</td><td><strong>' + p.plate_text +
-      '</strong></td><td>' + p.conf.toFixed(2) + '</td><td>' + p.valid_votes + '</td></tr>'
-    ).join('');
     document.getElementById('vio-body').innerHTML = (vi.items || []).map(v => {
       const spd = v.speed_kmh ? v.speed_kmh.toFixed(1) : '-';
       return '<tr><td>' + v.violation_type + '</td><td>' + v.class_name +
-        '</td><td>' + (v.plate_text || '-') + '</td><td>' + spd + '</td></tr>';
+        '</td><td>' + spd + '</td></tr>';
     }).join('');
   } catch (e) {}
 }
@@ -147,7 +131,6 @@ try {
       document.getElementById('k-fps').textContent = t.effective_fps;
       document.getElementById('k-p95').textContent = t.latency_p95_ms;
       document.getElementById('k-trk').textContent = t.active_tracks;
-      document.getElementById('k-plt').textContent = t.confirmed_plates;
       document.getElementById('k-vio').textContent = t.total_violations;
       document.getElementById('k-mem').textContent =
         Math.round(t.peak_rss_mb) + ' / ' + Math.round(t.peak_vram_mb) + ' MB';
