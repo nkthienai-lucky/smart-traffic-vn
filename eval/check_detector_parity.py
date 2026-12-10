@@ -12,8 +12,6 @@ import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
-from traffic_vn.detectors.yolo_adapter import YOLO11nDetector
 from traffic_vn.schemas import Detection
 
 
@@ -118,6 +116,9 @@ def _sample_video_frames(clip_path: Path, max_frames: int = 50) -> list[np.ndarr
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
+    from traffic_vn.detectors.yolo_adapter import YOLO11nDetector
+
     parser = argparse.ArgumentParser(description="Verify 4-gate PyTorch vs ONNX detector parity.")
     parser.add_argument(
         "--clip",

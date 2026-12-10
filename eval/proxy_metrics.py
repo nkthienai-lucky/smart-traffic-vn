@@ -20,8 +20,6 @@ import numpy as np
 
 from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES
 from traffic_vn.detectors.base import BaseDetector
-from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
-from traffic_vn.detectors.yolo_adapter import YOLO11nDetector
 from traffic_vn.schemas import Detection, ProxyMetricsReport, TrackState
 from traffic_vn.tracking.baseline_bytetrack import BaselineByteTrack
 
@@ -245,6 +243,9 @@ def _run_detector_and_tracker(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
+    from traffic_vn.detectors.yolo_adapter import YOLO11nDetector
+
     parser = argparse.ArgumentParser(description="Run M1 VN Traffic Proxy Metrics baseline.")
     parser.add_argument(
         "--manifest",

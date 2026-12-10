@@ -7,8 +7,13 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
-import imagehash
+import numpy as np
 
+from traffic_vn.data_centric.hash_utils import (
+    _POPCOUNT_LUT,
+    cross_hamming_match,
+    hex_hashes_to_uint8,
+)
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.schemas import ClipManifestItem, LprCropSample, PlateCornerSample
 
@@ -35,22 +40,26 @@ def verify_lpd_manifest(samples: Sequence[PlateCornerSample]) -> None:
         )
 
     train_shas = {s.sha256 for s in by_split["train"] if s.sha256}
-    train_phashes = [imagehash.hex_to_hash(s.phash) for s in by_split["train"]]
+    train_phashes = hex_hashes_to_uint8([s.phash for s in by_split["train"]], num_bytes=8)
 
     for split_name in ("val", "test"):
-        for s in by_split[split_name]:
+        split_samples = by_split[split_name]
+        if not split_samples:
+            continue
+        for s in split_samples:
             if s.sha256 and s.sha256 in train_shas:
                 raise AppError(
                     ErrorCode.CV_DATA_001,
                     f"LPD sha256 leakage between train and {split_name}: {s.image_relpath}",
                 )
-            sh = imagehash.hex_to_hash(s.phash)
-            for th in train_phashes:
-                if int(sh - th) <= 2:
-                    raise AppError(
-                        ErrorCode.CV_DATA_001,
-                        f"LPD pHash leak (dist<=2) train vs {split_name}: {s.image_relpath}",
-                    )
+        split_phashes = hex_hashes_to_uint8([s.phash for s in split_samples], num_bytes=8)
+        hit = cross_hamming_match(split_phashes, train_phashes, max_dist=2)
+        if hit is not None:
+            leaked = split_samples[hit]
+            raise AppError(
+                ErrorCode.CV_DATA_001,
+                f"LPD pHash leak (dist<=2) train vs {split_name}: {leaked.image_relpath}",
+            )
 
 
 def verify_lpr_manifest(samples: Sequence[LprCropSample]) -> None:
@@ -66,26 +75,33 @@ def verify_lpr_manifest(samples: Sequence[LprCropSample]) -> None:
         )
 
     train_shas = {s.sha256 for s in by_split["train"]}
-    train_hashes = [
-        (imagehash.hex_to_hash(s.phash16), imagehash.hex_to_hash(s.dhash16))
-        for s in by_split["train"]
-    ]
+    train_ph = hex_hashes_to_uint8([s.phash16 for s in by_split["train"]], num_bytes=32)
+    train_dh = hex_hashes_to_uint8([s.dhash16 for s in by_split["train"]], num_bytes=32)
 
     for split_name in ("val", "test"):
-        for s in by_split[split_name]:
+        split_samples = by_split[split_name]
+        if not split_samples:
+            continue
+        for s in split_samples:
             if s.sha256 in train_shas:
                 raise AppError(
                     ErrorCode.CV_DATA_001,
                     f"LPR sha256 leakage between train and {split_name}: {s.image_relpath}",
                 )
-            ph = imagehash.hex_to_hash(s.phash16)
-            dh = imagehash.hex_to_hash(s.dhash16)
-            for tph, tdh in train_hashes:
-                if int(ph - tph) <= 4 and int(dh - tdh) <= 4:
-                    raise AppError(
-                        ErrorCode.CV_DATA_001,
-                        f"LPR hash leak train vs {split_name}: {s.image_relpath}",
-                    )
+        split_ph = hex_hashes_to_uint8([s.phash16 for s in split_samples], num_bytes=32)
+        split_dh = hex_hashes_to_uint8([s.dhash16 for s in split_samples], num_bytes=32)
+        chunk_size = 256
+        for start in range(0, len(split_samples), chunk_size):
+            end = min(len(split_samples), start + chunk_size)
+            ph_d = _POPCOUNT_LUT[split_ph[start:end, None, :] ^ train_ph[None, :, :]].sum(axis=2)
+            dh_d = _POPCOUNT_LUT[split_dh[start:end, None, :] ^ train_dh[None, :, :]].sum(axis=2)
+            hits = np.where(np.any((ph_d <= 4) & (dh_d <= 4), axis=1))[0]
+            if len(hits) > 0:
+                leaked = split_samples[start + int(hits[0])]
+                raise AppError(
+                    ErrorCode.CV_DATA_001,
+                    f"LPR hash leak train vs {split_name}: {leaked.image_relpath}",
+                )
 
 
 def verify_clips_manifest(

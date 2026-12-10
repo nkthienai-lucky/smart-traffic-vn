@@ -16,6 +16,7 @@ import imagehash
 import yaml
 from PIL import Image, UnidentifiedImageError
 
+from traffic_vn.data_centric.hash_utils import hex_hashes_to_uint8, pairwise_hamming_pairs
 from traffic_vn.data_centric.polygon_utils import PolygonValidationError, normalize_polygon_label
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.schemas import DatasetAuditReport, PlateCornerSample, SplitName
@@ -151,7 +152,6 @@ def _cluster_samples(
             parent[rb] = ra
 
     sha_seen: dict[str, int] = {}
-    parsed_hashes = [imagehash.hex_to_hash(it["phash"]) for it in items]
     for i, it in enumerate(items):
         sha = str(it["sha256"])
         if sha in sha_seen:
@@ -159,11 +159,9 @@ def _cluster_samples(
         else:
             sha_seen[sha] = i
 
-    for i in range(n):
-        hi = parsed_hashes[i]
-        for j in range(i + 1, n):
-            if int(hi - parsed_hashes[j]) <= phash_max_dist:
-                union(i, j)
+    hash_arr = hex_hashes_to_uint8([str(it["phash"]) for it in items], num_bytes=8)
+    for i, j in pairwise_hamming_pairs(hash_arr, phash_max_dist):
+        union(i, j)
 
     groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for i, it in enumerate(items):

@@ -17,10 +17,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from eval.trackeval_shim import import_trackeval
-from eval.visdrone_dataset import VisDroneMot2DBox
 from traffic_vn.detectors.base import BaseDetector
-from traffic_vn.detectors.yolo_adapter import YOLO11nDetector
 from traffic_vn.schemas import Detection
 from traffic_vn.tracking.baseline_bytetrack import BaselineByteTrack
 
@@ -142,6 +139,9 @@ def _evaluate_trackeval(
     tracker_name: str,
     seqs: list[str],
 ) -> dict[str, Any]:
+    from eval.trackeval_shim import import_trackeval
+    from eval.visdrone_dataset import VisDroneMot2DBox
+
     te, _ = import_trackeval()
     eval_dataset = VisDroneMot2DBox(
         {
@@ -236,6 +236,8 @@ def _run_tracker_mode(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from traffic_vn.detectors.yolo_adapter import YOLO11nDetector
+
     parser = argparse.ArgumentParser(
         description="Benchmark YOLO11n + BaselineByteTrack on VisDrone."
     )

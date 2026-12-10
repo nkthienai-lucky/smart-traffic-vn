@@ -15,8 +15,10 @@ from pathlib import Path
 from typing import Any
 
 import imagehash
+import numpy as np
 from PIL import Image, UnidentifiedImageError
 
+from traffic_vn.data_centric.hash_utils import _POPCOUNT_LUT, hex_hashes_to_uint8
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.schemas import DatasetAuditReport, LprCropSample, SplitName
 
@@ -166,9 +168,6 @@ def _cluster_lpr_records(records: list[dict[str, Any]]) -> list[list[dict[str, A
             parent[rb] = ra
 
     sha_seen: dict[str, int] = {}
-    ph_objs = [imagehash.hex_to_hash(r["phash16"]) for r in records]
-    dh_objs = [imagehash.hex_to_hash(r["dhash16"]) for r in records]
-
     for i, r in enumerate(records):
         sha = str(r["sha256"])
         if sha in sha_seen:
@@ -176,12 +175,18 @@ def _cluster_lpr_records(records: list[dict[str, Any]]) -> list[list[dict[str, A
         else:
             sha_seen[sha] = i
 
-    for i in range(n):
-        pi, di = ph_objs[i], dh_objs[i]
-        for j in range(i + 1, n):
-            ph_dist = int(pi - ph_objs[j])
-            dh_dist = int(di - dh_objs[j])
-            if ph_dist <= _PHASH16_MAX_DIST and dh_dist <= _DHASH16_MAX_DIST:
+    ph_arr = hex_hashes_to_uint8([str(r["phash16"]) for r in records], num_bytes=32)
+    dh_arr = hex_hashes_to_uint8([str(r["dhash16"]) for r in records], num_bytes=32)
+    chunk_size = 256
+    for start in range(0, n, chunk_size):
+        end = min(n, start + chunk_size)
+        ph_dist = _POPCOUNT_LUT[ph_arr[start:end, None, :] ^ ph_arr[None, start:, :]].sum(axis=2)
+        dh_dist = _POPCOUNT_LUT[dh_arr[start:end, None, :] ^ dh_arr[None, start:, :]].sum(axis=2)
+        rows, cols = np.where((ph_dist <= _PHASH16_MAX_DIST) & (dh_dist <= _DHASH16_MAX_DIST))
+        for r_idx, c_idx in zip(rows.tolist(), cols.tolist(), strict=True):
+            i = start + r_idx
+            j = start + c_idx
+            if i < j:
                 union(i, j)
 
     groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
