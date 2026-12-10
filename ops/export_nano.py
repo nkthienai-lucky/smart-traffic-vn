@@ -203,8 +203,9 @@ def build_trt_engine(
     if precision == "fp16":
         config.set_flag(trt.BuilderFlag.FP16)
     elif precision == "int8":
+        # TensorRT 10.16 on Blackwell sm_120 hits MyelinCheckException if FP16 is combined with INT8;
+        # keep pure INT8 (with FP32 fallback for unsupported layers), matching Project 1 export_trt.py.
         config.set_flag(trt.BuilderFlag.INT8)
-        config.set_flag(trt.BuilderFlag.FP16)
         if calibrator is None:
             raise ValueError("INT8 TensorRT build requires an entropy calibrator")
         config.int8_calibrator = calibrator
