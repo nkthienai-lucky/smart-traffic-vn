@@ -19,9 +19,10 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from traffic_vn.lpr.ctc_decode import ctc_greedy_decode_with_probs  # noqa: E402
+from traffic_vn.lpr.lpd_onnx_adapter import OnnxLpdPoseDetector  # noqa: E402
 from traffic_vn.lpr.ocr_model import NanoPlateCRNN  # noqa: E402
 from traffic_vn.lpr.ocr_onnx_adapter import OnnxPlateOcr, prepare_ocr_input_chw  # noqa: E402
-from traffic_vn.lpr.rectify import preprocess_lpr_crop  # noqa: E402
+from traffic_vn.lpr.rectify import preprocess_lpr_crop, rectify_lpr_crop_with_lpd  # noqa: E402
 from traffic_vn.schemas import LprCropSample  # noqa: E402
 
 
@@ -44,6 +45,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--weights", type=Path, default=Path("models/lpr_ocr_nano.pt"))
     parser.add_argument("--onnx", type=Path, default=Path("models/lpr_ocr_nano.onnx"))
     parser.add_argument("--dataset-dir", type=Path, default=Path("data/prepared/lpr"))
+    parser.add_argument("--lpd-onnx", type=Path, default=Path("models/lpd_pose_4corner.onnx"))
     parser.add_argument("--limit", type=int, default=200)
     parser.add_argument(
         "--out-json", type=Path, default=Path("eval/results/M3_ocr_onnx_parity.json")
@@ -51,9 +53,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     ckpt = torch.load(args.weights, map_location="cpu", weights_only=True)
-    preprocess: Literal["split_2line", "raw_resize"] = ckpt.get("preprocess", "split_2line")
+    preprocess: Literal["rectify_4corner", "split_2line", "raw_resize"] = ckpt.get(
+        "preprocess", "rectify_4corner"
+    )
     pt_model = NanoPlateCRNN().eval()
     pt_model.load_state_dict(ckpt["model_state"])
+    lpd = (
+        OnnxLpdPoseDetector(
+            args.lpd_onnx,
+            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            conf_floor=0.15,
+        )
+        if preprocess == "rectify_4corner"
+        else None
+    )
+    if lpd is not None:
+        lpd.warmup(2)
 
     raw_manifest = json.loads((args.dataset_dir / "manifest.json").read_text(encoding="utf-8"))
     val_samples = [
@@ -70,8 +85,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             bgr = cv2.imread(str(args.dataset_dir / s.image_relpath))
             if bgr is None:
                 continue
-            est: Literal[1, 2] = 2 if s.estimated_lines == 2 else 1
-            pre = preprocess_lpr_crop(bgr, est, mode=preprocess)
+            if preprocess == "rectify_4corner" and lpd is not None:
+                pre, _ = rectify_lpr_crop_with_lpd(bgr, lpd.predict)
+            else:
+                est: Literal[1, 2] = 2 if s.estimated_lines == 2 else 1
+                pre_mode: Literal["split_2line", "raw_resize"] = (
+                    "raw_resize" if preprocess == "raw_resize" else "split_2line"
+                )
+                pre = preprocess_lpr_crop(bgr, est, mode=pre_mode)
             crops.append(pre)
             chw = prepare_ocr_input_chw(pre)
             logits = pt_model(torch.from_numpy(chw[None, ...])).numpy()[0]

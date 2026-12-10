@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal
 
 import cv2
@@ -14,7 +14,7 @@ from traffic_vn.data_centric.polygon_utils import (
     polygon_area,
 )
 from traffic_vn.errors import AppError, ErrorCode
-from traffic_vn.schemas import PixelCorners4, PlateClass
+from traffic_vn.schemas import PixelCorners4, PlateClass, PlateDetection
 
 _MIN_EDGE_PX = 4.0
 _MIN_HALF_HEIGHT_PX = 8
@@ -177,6 +177,41 @@ def preprocess_lpr_crop(
     if mode == "split_2line" and estimated_lines == 2:
         return split_and_concat_2line(crop_bgr, out_wh=out_wh)
     return _resize_crop(crop_bgr, out_wh)
+
+
+def rectify_lpr_crop_with_lpd(
+    crop_bgr: np.ndarray,
+    lpd_predict: Callable[[np.ndarray], Sequence[PlateDetection]],
+    *,
+    fallback_aspect_thres: float = 1.65,
+    out_wh: tuple[int, int] = (160, 40),
+) -> tuple[np.ndarray, bool]:
+    """Pad a tight crop, rectify 4 corners via LPD if valid, or fall back by aspect ratio."""
+    if crop_bgr.size == 0 or min(crop_bgr.shape[:2]) == 0:
+        raise AppError(ErrorCode.CV_LPR_001, "Empty crop passed to rectify_lpr_crop_with_lpd")
+    h, w = crop_bgr.shape[:2]
+    pad = max(16, int(round(0.40 * max(h, w))))
+    padded = cv2.copyMakeBorder(
+        crop_bgr,
+        pad,
+        pad,
+        pad,
+        pad,
+        cv2.BORDER_CONSTANT,
+        value=(114, 114, 114),
+    )
+    dets = lpd_predict(padded)
+    for det in dets:
+        if det.corners_px is None:
+            continue
+        try:
+            warped = warp_plate_4corner(padded, det.corners_px, det.plate_class, out_wh=out_wh)
+            return warped, True
+        except AppError:
+            continue
+
+    est: Literal[1, 2] = 2 if (w / float(max(1, h))) < fallback_aspect_thres else 1
+    return preprocess_lpr_crop(crop_bgr, est, out_wh=out_wh, mode="split_2line"), False
 
 
 def compute_laplacian_sharpness(crop_bgr: np.ndarray) -> float:

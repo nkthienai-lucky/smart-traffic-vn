@@ -323,12 +323,13 @@ class OcrTrainConfig(_StrictModel):
     """Configuration for offline NanoPlateCRNN CTC OCR training."""
 
     dataset_dir: str = "data/prepared/lpr"
-    preprocess: Literal["split_2line", "raw_resize"] = "split_2line"
+    preprocess: Literal["rectify_4corner", "split_2line", "raw_resize"] = "rectify_4corner"
+    lpd_onnx: str = "models/lpd_pose_4corner.onnx"
     out_w: PositiveInt = 160
     out_h: PositiveInt = 40
-    epochs: PositiveInt = 60
+    epochs: PositiveInt = 90
     batch: PositiveInt = 64
-    lr0: PositiveFloat = 0.0015
+    lr0: PositiveFloat = 0.0025
     weight_decay: NonNegativeFloat = 0.0001
     seed: NonNegativeInt = 42
     device: str = "cuda:0"

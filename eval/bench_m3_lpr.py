@@ -36,6 +36,7 @@ from traffic_vn.lpr.pipeline import LprCascade  # noqa: E402
 from traffic_vn.lpr.rectify import (  # noqa: E402
     compute_plate_quality,
     preprocess_lpr_crop,
+    rectify_lpr_crop_with_lpd,
     warp_plate_4corner,
 )
 from traffic_vn.lpr.voting import TemporalPlateVoter  # noqa: E402
@@ -239,9 +240,17 @@ def _eval_lpr_ablation(
     split_ocr.warmup(2)
     split_ocr_cpu.warmup(2)
 
+    lpd_pose = OnnxLpdPoseDetector(
+        pose_lpd_onnx,
+        providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        conf_floor=0.15,
+    )
+    lpd_pose.warmup(2)
+
     raw_preds: list[str] = []
     split_raw_preds: list[str] = []
     split_corr_preds: list[str] = []
+    heights: list[int] = []
     gpu_lat: list[float] = []
     cpu_lat: list[float] = []
 
@@ -250,28 +259,30 @@ def _eval_lpr_ablation(
             raw_preds.append("")
             split_raw_preds.append("")
             split_corr_preds.append("")
+            heights.append(0)
             continue
+        heights.append(int(bgr.shape[0]))
         est: Literal[1, 2] = 2 if ln == 2 else 1
         pre_raw = preprocess_lpr_crop(bgr, est, mode="raw_resize")
         raw_preds.append(raw_ocr.predict(pre_raw).raw_text)
 
-        pre_split = preprocess_lpr_crop(bgr, est, mode="split_2line")
+        pre_rect, _ = rectify_lpr_crop_with_lpd(bgr, lpd_pose.predict)
         t0 = time.perf_counter()
-        res_split = split_ocr.predict(pre_split)
+        res_split = split_ocr.predict(pre_rect)
         gpu_lat.append((time.perf_counter() - t0) * 1000.0)
         split_raw_preds.append(res_split.raw_text)
         split_corr_preds.append(res_split.corrected_text)
 
         if idx < 200:
             t1 = time.perf_counter()
-            split_ocr_cpu.predict(pre_split)
+            split_ocr_cpu.predict(pre_rect)
             cpu_lat.append((time.perf_counter() - t1) * 1000.0)
 
+    h20_idx = [i for i, h_val in enumerate(heights) if h_val >= 20]
+    h20_refs = [refs[i] for i in h20_idx]
+    h20_lines = [est_lines[i] for i in h20_idx]
+
     # Perspective Tilt Stress-Test (+-25 deg on 416x416 road-gray canvas with real Pose LPD)
-    lpd_pose = OnnxLpdPoseDetector(
-        pose_lpd_onnx, providers=["CUDAExecutionProvider", "CPUExecutionProvider"]
-    )
-    lpd_pose.warmup(2)
     tilt_rng = np.random.default_rng(42)
     stress_indices = list(range(0, len(val_samples), max(1, len(val_samples) // 250)))[:250]
     axis_preds: list[str] = []
@@ -333,8 +344,8 @@ def _eval_lpr_ablation(
         bx2, by2 = min(416, bx2), min(416, by2)
         axis_crop = canvas[by1:by2, bx1:bx2]
         if axis_crop.size > 0 and min(axis_crop.shape[:2]) >= 8:
-            pre_axis = preprocess_lpr_crop(axis_crop, 2 if det_p.plate_class == "LpV" else 1)
-            axis_preds.append(split_ocr.predict(pre_axis).corrected_text)
+            pre_axis = preprocess_lpr_crop(axis_crop, 1, mode="raw_resize")
+            axis_preds.append(raw_ocr.predict(pre_axis).corrected_text)
         else:
             axis_preds.append("")
 
@@ -364,7 +375,7 @@ def _eval_lpr_ablation(
         if bgr is None:
             continue
         est = 2 if s.estimated_lines == 2 else 1
-        base_pre = preprocess_lpr_crop(bgr, est, mode="split_2line")
+        base_pre, _ = rectify_lpr_crop_with_lpd(bgr, lpd_pose.predict)
         voter = TemporalPlateVoter(voter_cfg)
         first_pred = ""
         for k in range(7):
@@ -403,8 +414,19 @@ def _eval_lpr_ablation(
         "alphabet_size": len(VN_OCR_ALPHABET),
         "static_val": {
             "raw_resize_baseline": _score_ocr_list(raw_preds, refs, est_lines),
-            "split_2line_raw_ctc": _score_ocr_list(split_raw_preds, refs, est_lines),
-            "split_2line_plus_vn_grammar": _score_ocr_list(split_corr_preds, refs, est_lines),
+            "rectify_4corner_raw_ctc": _score_ocr_list(split_raw_preds, refs, est_lines),
+            "rectify_4corner_plus_vn_grammar": _score_ocr_list(split_corr_preds, refs, est_lines),
+            "readable_h20": {
+                "raw_resize_baseline": _score_ocr_list(
+                    [raw_preds[i] for i in h20_idx], h20_refs, h20_lines
+                ),
+                "rectify_4corner_raw_ctc": _score_ocr_list(
+                    [split_raw_preds[i] for i in h20_idx], h20_refs, h20_lines
+                ),
+                "rectify_4corner_plus_vn_grammar": _score_ocr_list(
+                    [split_corr_preds[i] for i in h20_idx], h20_refs, h20_lines
+                ),
+            },
             "gpu_latency_p50_ms": round(float(np.percentile(gpu_lat, 50)), 3) if gpu_lat else 0.0,
             "gpu_latency_p95_ms": round(float(np.percentile(gpu_lat, 95)), 3) if gpu_lat else 0.0,
             "cpu_latency_p95_ms": round(float(np.percentile(cpu_lat, 95)), 3) if cpu_lat else 0.0,

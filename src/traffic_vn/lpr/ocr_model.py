@@ -46,8 +46,26 @@ class DepthwiseSeparableConv(nn.Module):
         return cast(Tensor, self.net(x))
 
 
+class ResidualConvBlock(nn.Module):
+    """Standard 3x3 residual block for crisp character stroke mixing within Nano budget."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.act = nn.ReLU(inplace=True)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return cast(Tensor, self.act(x + self.block(x)))
+
+
 class NanoPlateCRNN(nn.Module):
-    """~0.85M-param CRNN mapping `(B, 3, 40, 160)` RGB plates to `(B, 40, 38)` CTC logits."""
+    """~1.47M-param ResNet-Lite CRNN mapping `(B, 3, 40, 160)` RGB to `(B, 40, 38)` CTC logits."""
 
     def __init__(self, num_classes: int = 1 + len(VN_OCR_ALPHABET)) -> None:
         super().__init__()
@@ -55,16 +73,22 @@ class NanoPlateCRNN(nn.Module):
         self.cnn = nn.Sequential(
             nn.Conv2d(3, 32, kernel_size=3, stride=2, padding=1, bias=False),
             nn.BatchNorm2d(32),
-            nn.ReLU6(inplace=True),
-            DepthwiseSeparableConv(32, 64, stride=2),
-            DepthwiseSeparableConv(64, 64, stride=1),
-            DepthwiseSeparableConv(64, 128, stride=(2, 1)),
-            DepthwiseSeparableConv(128, 128, stride=1),
-            DepthwiseSeparableConv(128, 192, stride=(2, 1)),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            ResidualConvBlock(64),
+            nn.Conv2d(64, 128, kernel_size=3, stride=(2, 1), padding=1, bias=False),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+            ResidualConvBlock(128),
+            nn.Conv2d(128, 192, kernel_size=3, stride=(2, 1), padding=1, bias=False),
+            nn.BatchNorm2d(192),
+            nn.ReLU(inplace=True),
             DepthwiseSeparableConv(192, 192, stride=1),
             nn.Conv2d(192, 256, kernel_size=(3, 1), stride=1, padding=0, bias=False),
             nn.BatchNorm2d(256),
-            nn.ReLU6(inplace=True),
+            nn.ReLU(inplace=True),
         )
         self.rnn = nn.GRU(
             input_size=256,
