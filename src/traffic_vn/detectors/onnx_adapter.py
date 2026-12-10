@@ -5,17 +5,19 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import cv2
 import numpy as np
 import onnxruntime as ort
 
 from traffic_vn.detectors.base import sanitize_raw_detections
-from traffic_vn.detectors.budget import check_nano_budget, count_onnx_params
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, get_logger
 from traffic_vn.schemas import Detection
+
+if TYPE_CHECKING:
+    from traffic_vn.runtime.backends import TensorRunner
 
 # COCO column indices aligned with CANONICAL_CLASSES 0..5:
 # 0: motorbike (COCO 3), 1: car (2), 2: bus (5), 3: truck (7), 4: bicycle (1), 5: person (0)
@@ -183,13 +185,15 @@ def decode_yolo_onnx_output(
 
 
 class OnnxNanoDetector:
-    """ONNX Runtime detector enforcing All-Nano budget and deterministic YOLO parity."""
+    """License-clean Nano detector supporting ONNX Runtime, OpenVINO, and TensorRT runners."""
 
     def __init__(
         self,
-        onnx_path: Path | str,
+        onnx_path: Path | str | None = None,
         *,
         providers: Sequence[str] | None = None,
+        runner: TensorRunner | None = None,
+        model_name: str | None = None,
         imgsz: int = 640,
         conf_floor: float = 0.10,
         iou_thres: float = 0.70,
@@ -197,7 +201,17 @@ class OnnxNanoDetector:
         class_mode: Literal["auto", "coco", "canonical"] = "auto",
         logger: StructuredLogger | None = None,
     ) -> None:
-        self._onnx_path = Path(onnx_path)
+        from traffic_vn.runtime.backends import OnnxTensorRunner
+
+        if runner is None and onnx_path is None:
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                "OnnxNanoDetector requires either onnx_path or runner",
+            )
+        self._onnx_path = Path(onnx_path) if onnx_path is not None else None
+        self._model_name = model_name or (
+            self._onnx_path.stem if self._onnx_path is not None else "nano_vehicle"
+        )
         self._imgsz = imgsz
         self._conf_floor = conf_floor
         self._iou_thres = iou_thres
@@ -205,17 +219,25 @@ class OnnxNanoDetector:
         self._class_mode: Literal["auto", "coco", "canonical"] = class_mode
         self._logger = logger or get_logger("onnx_nano_detector")
 
-        self._param_count = count_onnx_params(self._onnx_path)
-        check_nano_budget(self._param_count, self._onnx_path)
+        if runner is not None:
+            self._runner: TensorRunner = runner
+        else:
+            assert self._onnx_path is not None
+            self._runner = OnnxTensorRunner(self._onnx_path, providers=providers)
 
-        self._session = create_onnx_session(self._onnx_path, providers=providers)
-        self._active_provider = self._session.get_providers()[0]
-        self._input_name = self._session.get_inputs()[0].name
-        self._output_name = self._session.get_outputs()[0].name
+        self._param_count = self._runner.param_count or 0
+        if self._runner.param_count is not None and self._param_count > 3_000_000:
+            raise AppError(
+                ErrorCode.CV_MODEL_005,
+                f"Detector params {self._param_count} exceed Nano cap 3,000,000",
+            )
+        self._input_name = self._runner.input_name
+        self._output_name = self._runner.output_name
+        self._active_provider = self._runner.backend_name
 
     @property
     def model_name(self) -> str:
-        return self._onnx_path.stem
+        return self._model_name
 
     @property
     def param_count(self) -> int:
@@ -223,10 +245,10 @@ class OnnxNanoDetector:
 
     @property
     def backend(self) -> str:
-        return f"onnxruntime:{self._active_provider}"
+        return self._runner.backend_name
 
     def warmup(self, iters: int = 2) -> None:
-        """Warm up ONNX Runtime session with blank frames."""
+        """Warm up inference backend with blank frames."""
         dummy = np.zeros((self._imgsz, self._imgsz, 3), dtype=np.uint8)
         for _ in range(max(1, iters)):
             self.predict(dummy)
@@ -238,16 +260,16 @@ class OnnxNanoDetector:
         return chw, scale, pad_l, pad_t
 
     def predict(self, frame_bgr: np.ndarray) -> list[Detection]:
-        """Run single-frame ONNX inference."""
+        """Run single-frame inference."""
         return self.predict_batch([frame_bgr])[0]
 
     def predict_batch(self, frames_bgr: Sequence[np.ndarray]) -> list[list[Detection]]:
-        """Run inference over a sequence of frames (micro-batched at 1 if static batch=1)."""
+        """Run inference over a sequence of frames (looping at 1 when batch dim == 1)."""
         if not frames_bgr:
             return []
 
-        input_shape = self._session.get_inputs()[0].shape
-        static_bs = input_shape[0] if isinstance(input_shape[0], int) else None
+        input_shape = self._runner.input_shape
+        static_bs = input_shape[0] if input_shape else None
 
         outputs: list[list[Detection]] = []
         if static_bs == 1 or len(frames_bgr) == 1:
@@ -255,7 +277,7 @@ class OnnxNanoDetector:
                 h, w = frame.shape[:2]
                 chw, scale, pad_l, pad_t = self._preprocess(frame)
                 batch = np.expand_dims(chw, axis=0)
-                raw = self._session.run([self._output_name], {self._input_name: batch})[0]
+                raw = self._runner.infer(batch)
                 outputs.append(
                     decode_yolo_onnx_output(
                         raw[0],
@@ -280,7 +302,7 @@ class OnnxNanoDetector:
             batch_list.append(chw)
             metas.append((w, h, scale, pad_l, pad_t))
         batch_arr = np.stack(batch_list, axis=0)
-        raw_batch = self._session.run([self._output_name], {self._input_name: batch_arr})[0]
+        raw_batch = self._runner.infer(batch_arr)
         for raw_single, (w, h, scale, pad_l, pad_t) in zip(raw_batch, metas, strict=True):
             outputs.append(
                 decode_yolo_onnx_output(

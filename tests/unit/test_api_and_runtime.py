@@ -1,0 +1,186 @@
+"""Unit tests for M5 FastAPI REST/WS, OpenVINO/ORT parity, FFmpeg fallback, and Rerun sink."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+import onnx
+from fastapi.testclient import TestClient
+from onnx import TensorProto, helper
+
+from traffic_vn.api.app import create_app
+from traffic_vn.errors import ErrorCode
+from traffic_vn.logging_utils import StructuredLogger, scrub_secrets
+from traffic_vn.runtime.backends import (
+    OnnxTensorRunner,
+    OpenVinoTensorRunner,
+    load_edge_profile,
+    normalize_tensor_shape,
+)
+from traffic_vn.runtime.ingest import FFmpegVideoSource
+from traffic_vn.runtime.pipeline import LiveFrameHub
+from traffic_vn.runtime.rerun_sink import RerunTrafficSink
+from traffic_vn.runtime.storage import SQLiteEventStore
+from traffic_vn.schemas import AnalyticsFrameResult, TelemetrySnapshot
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_load_both_edge_profile_yamls() -> None:
+    gpu_cfg = load_edge_profile(_REPO_ROOT / "configs" / "edge_nano_gpu.yaml")
+    cpu_cfg = load_edge_profile(_REPO_ROOT / "configs" / "edge_nano_cpu.yaml")
+    assert gpu_cfg.backend == "trt_fp16"
+    assert gpu_cfg.ingest_kind == "nvdec"
+    assert gpu_cfg.detect_stride == 1
+    assert cpu_cfg.backend == "openvino_cpu"
+    assert cpu_cfg.detect_stride == 3
+    assert cpu_cfg.motion_gate.enabled is True
+    assert cpu_cfg.target_width == 1280 and cpu_cfg.target_height == 720
+
+
+def test_normalize_tensor_shape_and_openvino_ort_parity(tmp_path: Path) -> None:
+    assert normalize_tensor_shape([-1, "batch", 0, 3, 64]) == (None, None, None, 3, 64)
+
+    onnx_path = tmp_path / "tiny_conv.onnx"
+    weight = helper.make_tensor(
+        "W",
+        TensorProto.FLOAT,
+        [2, 3, 3, 3],
+        np.linspace(-0.2, 0.2, 54, dtype=np.float32),
+    )
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Constant", inputs=[], outputs=["w"], value=weight),
+                helper.make_node(
+                    "Conv",
+                    inputs=["images", "w"],
+                    outputs=["logits"],
+                    pads=[1, 1, 1, 1],
+                ),
+            ],
+            "tiny_g",
+            [helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 32, 32])],
+            [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 2, 32, 32])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+        ir_version=10,
+    )
+    onnx.save(model, str(onnx_path))
+
+    ort_runner = OnnxTensorRunner(onnx_path, providers=["CPUExecutionProvider"])
+    ov_runner = OpenVinoTensorRunner(onnx_path, device_name="CPU")
+
+    x = np.random.default_rng(7).normal(0.0, 1.0, size=(1, 3, 32, 32)).astype(np.float32)
+    y_ort = ort_runner.infer(x)
+    y_ov = ov_runner.infer(x)
+    assert y_ort.shape == y_ov.shape == (1, 2, 32, 32)
+    assert float(np.max(np.abs(y_ort - y_ov))) < 1e-4
+
+
+def test_fastapi_rest_ws_and_503_handling(tmp_path: Path) -> None:
+    store = SQLiteEventStore(tmp_path / "api.db")
+    hub = LiveFrameHub()
+    snap = TelemetrySnapshot(
+        ts_iso=datetime.now(UTC).isoformat(),
+        profile_name="unit_api",
+        backend="openvino_cpu",
+        camera_id="cam_unit",
+        frame_idx=5,
+        detector_runs=2,
+        motion_skipped_frames=3,
+        effective_fps=18.5,
+        latency_p95_ms=11.2,
+        active_tracks=1,
+        confirmed_plates=0,
+        total_violations=0,
+        peak_vram_mb=0.0,
+        peak_rss_mb=128.0,
+    )
+    store.record_telemetry(snap)
+    hub.publish(telemetry=snap, flow_totals={"l1": {"in": {"car": 1}}}, jpeg_b64=None)
+
+    app = create_app(store, hub=hub, camera_id="cam_unit", ws_poll_interval_sec=0.05)
+    client = TestClient(app)
+
+    assert client.get("/").status_code == 200
+    h = client.get("/health")
+    assert h.status_code == 200 and h.json()["db_mode"].lower() == "wal"
+    assert client.get("/api/v1/telemetry").json()["items"][0]["camera_id"] == "cam_unit"
+    assert "totals" in client.get("/api/v1/flow").json()
+    assert "items" in client.get("/api/v1/plates").json()
+    assert "items" in client.get("/api/v1/violations").json()
+
+    with client.websocket_connect("/ws/live") as ws:
+        msg = ws.receive_json()
+        assert msg["telemetry"]["camera_id"] == "cam_unit"
+        assert msg["flow_totals"]["l1"]["in"]["car"] == 1
+
+    # Closing SQLite connection triggers CV_API_001 + HTTP 503 cleanly.
+    store.close()
+    err_resp = client.get("/api/v1/telemetry")
+    assert err_resp.status_code == 503
+    assert err_resp.json()["error_code"] == ErrorCode.CV_API_001.value
+
+
+def test_ffmpeg_nvdec_fallback_and_secret_scrubbing(tmp_path: Path, capsys: object) -> None:
+    # Write a tiny 5-frame AVI file for ingest test
+    vid_path = tmp_path / "mini.avi"
+    writer = cv2.VideoWriter(
+        str(vid_path),
+        cv2.VideoWriter_fourcc(*"MJPG"),  # type: ignore[attr-defined]
+        15.0,
+        (320, 240),
+    )
+    assert writer.isOpened()
+    for _ in range(5):
+        writer.write(np.zeros((240, 320, 3), dtype=np.uint8))
+    writer.release()
+
+    log = StructuredLogger("ingest_test")
+    # Point ffmpeg_bin to non-existent binary -> forces CV_INGEST_002 fallback to OpenCV resize.
+    src = FFmpegVideoSource(
+        vid_path,
+        target_width=160,
+        target_height=120,
+        use_nvdec=True,
+        ffmpeg_bin="/nonexistent/ffmpeg_missing_bin",
+        logger=log,
+    )
+    frames = list(src)
+    assert len(frames) == 5
+    assert frames[0].frame_bgr.shape == (120, 160, 3)
+    assert src.active_kind == "opencv_cpu_fallback"
+    _ = capsys
+
+    assert "***:***" in scrub_secrets("rtsp://admin:SuperSecret99@10.0.0.5:554/stream1")
+
+
+def test_rerun_traffic_sink_headless_saves_nonempty_rrd(tmp_path: Path) -> None:
+    rrd_path = tmp_path / "headless.rrd"
+    sink = RerunTrafficSink(rrd_path, app_id="unit_rerun", image_stride=1)
+    analytics = AnalyticsFrameResult(
+        camera_id="cam_rr",
+        frame_idx=0,
+        ts_ms=0,
+        speeds={},
+        new_flow_events=[],
+        new_violations=[],
+        plate_updates=[],
+        flow_totals={"l1": {"in": {"car": 2}}},
+        active_fsm_states={},
+    )
+    sink.log_frame(
+        frame_bgr=np.zeros((180, 320, 3), dtype=np.uint8),
+        frame_idx=0,
+        ts_ms=0,
+        tracks=[],
+        plate_states={},
+        analytics=analytics,
+        fps=30.0,
+    )
+    sink.close()
+    assert rrd_path.is_file() and rrd_path.stat().st_size > 0

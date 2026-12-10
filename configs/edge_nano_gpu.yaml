@@ -1,0 +1,28 @@
+profile_name: edge_nano_gpu
+backend: trt_fp16
+ingest_kind: nvdec
+target_width: null
+target_height: null
+detect_stride: 1
+run_lpr_on_detect_only: true
+motion_gate:
+  enabled: false
+  downscale_width: 160
+  downscale_height: 90
+  pixel_diff_threshold: 18
+  min_changed_ratio: 0.004
+  hold_frames: 8
+  max_skip_frames: 15
+camera_config_path: configs/cameras/vid1908_img0578.yaml
+vehicle_model_path: models/trt/yolo11n_vn_e1.fp16.engine
+lpd_model_path: models/trt/lpd_pose_4corner.fp16.engine
+ocr_model_path: models/trt/lpr_ocr_nano.fp16.engine
+fallback_fp16_paths:
+  vehicle: models/trt/yolo11n_vn_e1.fp16.engine
+  lpd: models/trt/lpd_pose_4corner.fp16.engine
+  ocr: models/trt/lpr_ocr_nano.fp16.engine
+precision_gate_report_path: eval/results/M5_precision_gate_int8.json
+db_path: runs/edge_gpu_events.db
+telemetry_interval_frames: 15
+rerun_rrd_path: runs/edge_gpu_demo.rrd
+rerun_image_stride: 2

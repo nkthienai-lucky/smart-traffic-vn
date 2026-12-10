@@ -614,3 +614,106 @@ class AnalyticsFrameResult(_StrictModel):
     plate_updates: list[ViolationPlateUpdate]
     flow_totals: dict[str, dict[str, dict[str, int]]]
     active_fsm_states: dict[str, ViolationFsmState]
+
+
+EdgeRuntimeBackend = Literal["onnx_cuda", "onnx_cpu", "trt_fp16", "trt_int8", "openvino_cpu"]
+VideoIngestKind = Literal["opencv", "nvdec"]
+
+
+class MotionGateConfig(_StrictModel):
+    """Lightweight frame-differencing gate skipping AI detection on static scenes."""
+
+    enabled: bool = True
+    downscale_width: Annotated[int, Field(ge=16)] = 160
+    downscale_height: Annotated[int, Field(ge=16)] = 90
+    pixel_diff_threshold: Annotated[int, Field(ge=1, le=255)] = 18
+    min_changed_ratio: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.004
+    hold_frames: NonNegativeInt = 8
+    max_skip_frames: PositiveInt = 15
+
+
+class EdgeProfileConfig(_StrictModel):
+    """Dual-profile Edge deployment configuration (Profile A GPU vs Profile B CPU/NPU)."""
+
+    profile_name: str = Field(min_length=1)
+    backend: EdgeRuntimeBackend
+    ingest_kind: VideoIngestKind = "opencv"
+    target_width: PositiveInt | None = None
+    target_height: PositiveInt | None = None
+    detect_stride: PositiveInt = 1
+    run_lpr_on_detect_only: bool = True
+    motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
+    camera_config_path: str = Field(min_length=1)
+    vehicle_model_path: str = Field(min_length=1)
+    lpd_model_path: str = Field(min_length=1)
+    ocr_model_path: str = Field(min_length=1)
+    fallback_fp16_paths: dict[Literal["vehicle", "lpd", "ocr"], str] = Field(default_factory=dict)
+    precision_gate_report_path: str | None = None
+    db_path: str = Field(default="runs/edge_events.db", min_length=1)
+    telemetry_interval_frames: PositiveInt = 15
+    rerun_rrd_path: str | None = None
+    rerun_image_stride: PositiveInt = 2
+
+    @model_validator(mode="after")
+    def _validate_target_dimensions(self) -> EdgeProfileConfig:
+        if (self.target_width is None) != (self.target_height is None):
+            raise ValueError("target_width and target_height must both be set or both None")
+        if self.target_width is not None and self.target_height is not None:
+            if (
+                self.target_width < self.motion_gate.downscale_width
+                or self.target_height < self.motion_gate.downscale_height
+            ):
+                raise ValueError("target resolution must be >= motion_gate downscale resolution")
+            if self.ingest_kind == "nvdec" and (
+                self.target_width % 2 != 0 or self.target_height % 2 != 0
+            ):
+                raise ValueError("nvdec target resolution must use even width and height")
+        return self
+
+
+class TelemetrySnapshot(_StrictModel):
+    """Periodic live telemetry emitted by EdgeTrafficPipeline and stored in SQLite WAL."""
+
+    ts_iso: str = Field(min_length=1)
+    profile_name: str = Field(min_length=1)
+    backend: str = Field(min_length=1)
+    camera_id: str = Field(min_length=1)
+    frame_idx: NonNegativeInt
+    detector_runs: NonNegativeInt
+    motion_skipped_frames: NonNegativeInt
+    effective_fps: FiniteNonNegativeFloat
+    latency_p95_ms: FiniteNonNegativeFloat
+    active_tracks: NonNegativeInt
+    confirmed_plates: NonNegativeInt
+    total_violations: NonNegativeInt
+    peak_vram_mb: FiniteNonNegativeFloat
+    peak_rss_mb: FiniteNonNegativeFloat
+
+
+class PrecisionGateRecord(_StrictModel):
+    """Per-model INT8 vs FP32 precision gate verdict enforcing CV_MODEL_004."""
+
+    stage: Literal["vehicle", "lpd", "ocr"]
+    metric_name: str = Field(min_length=1)
+    fp32_metric: FiniteFloat
+    fp16_metric: FiniteFloat | None = None
+    int8_metric: FiniteFloat
+    drop: FiniteFloat
+    max_allowed_drop: FinitePositiveFloat = 0.015
+    passed: bool
+    selected_backend: Literal["trt_int8", "trt_fp16"]
+    calibration_split: Literal["train"] = "train"
+    engine_size_mb: FinitePositiveFloat
+    onnx_path: str = Field(min_length=1)
+    engine_path: str = Field(min_length=1)
+
+
+class PrecisionGateReport(_StrictModel):
+    """Summary precision gate report across all 3 Nano models."""
+
+    schema_version: str = "1.0"
+    git_sha: str = Field(min_length=1)
+    created_at_iso: str = Field(min_length=1)
+    calibration_split: Literal["train"] = "train"
+    records: list[PrecisionGateRecord]
+    all_passed: bool

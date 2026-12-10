@@ -4,16 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
-from traffic_vn.detectors.budget import check_nano_budget, count_onnx_params
-from traffic_vn.detectors.onnx_adapter import create_onnx_session, letterbox_square
+from traffic_vn.detectors.onnx_adapter import letterbox_square
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, get_logger
 from traffic_vn.lpr.rectify import validate_and_order_corners
 from traffic_vn.schemas import PixelCorners4, PlateClass, PlateDetection
+
+if TYPE_CHECKING:
+    from traffic_vn.runtime.backends import TensorRunner
 
 _LPD_CLASSES: tuple[PlateClass, PlateClass] = ("LpD", "LpV")
 
@@ -119,13 +122,15 @@ def decode_lpd_onnx_output(
 
 
 class OnnxLpdPoseDetector:
-    """License-clean ONNX Runtime Nano 4-corner pose / box license plate detector."""
+    """License-clean Nano 4-corner pose / box LPD detector (ORT, OpenVINO, TRT)."""
 
     def __init__(
         self,
-        onnx_path: Path | str,
+        onnx_path: Path | str | None = None,
         *,
         providers: Sequence[str] | None = None,
+        runner: TensorRunner | None = None,
+        model_name: str | None = None,
         imgsz: int = 416,
         conf_floor: float = 0.20,
         iou_thres: float = 0.50,
@@ -133,7 +138,15 @@ class OnnxLpdPoseDetector:
         min_area_px: float = 64.0,
         logger: StructuredLogger | None = None,
     ) -> None:
-        self._onnx_path = Path(onnx_path)
+        from traffic_vn.runtime.backends import OnnxTensorRunner
+
+        if runner is None and onnx_path is None:
+            raise AppError(ErrorCode.CV_MODEL_001, "OnnxLpdPoseDetector needs onnx_path or runner")
+
+        self._onnx_path = Path(onnx_path) if onnx_path is not None else None
+        self._model_name = model_name or (
+            self._onnx_path.stem if self._onnx_path is not None else "lpd_nano"
+        )
         self._imgsz = imgsz
         self._conf_floor = conf_floor
         self._iou_thres = iou_thres
@@ -141,16 +154,22 @@ class OnnxLpdPoseDetector:
         self._min_area_px = min_area_px
         self._logger = logger or get_logger("lpd_onnx_detector")
 
-        self._param_count = count_onnx_params(self._onnx_path)
-        check_nano_budget(self._param_count, self._onnx_path)
+        if runner is not None:
+            self._runner: TensorRunner = runner
+        else:
+            assert self._onnx_path is not None
+            self._runner = OnnxTensorRunner(self._onnx_path, providers=providers)
 
-        self._session = create_onnx_session(self._onnx_path, providers=providers)
-        self._active_provider = self._session.get_providers()[0]
-        self._input_name = self._session.get_inputs()[0].name
-        self._output_name = self._session.get_outputs()[0].name
+        self._param_count = self._runner.param_count or 0
+        if self._runner.param_count is not None and self._param_count > 3_000_000:
+            raise AppError(
+                ErrorCode.CV_MODEL_005,
+                f"LPD params {self._param_count} exceed Nano cap 3,000,000",
+            )
+        self._active_provider = self._runner.backend_name
 
-        out_shape = self._session.get_outputs()[0].shape
-        if len(out_shape) != 3 or (isinstance(out_shape[1], int) and out_shape[1] not in (6, 18)):
+        out_shape = self._runner.output_shape
+        if len(out_shape) != 3 or (out_shape[1] is not None and out_shape[1] not in (6, 18)):
             raise AppError(
                 ErrorCode.CV_MODEL_001,
                 f"Invalid LPD ONNX output tensor shape {out_shape}; expected (1, 6|18, N)",
@@ -158,7 +177,7 @@ class OnnxLpdPoseDetector:
 
     @property
     def model_name(self) -> str:
-        return self._onnx_path.stem
+        return self._model_name
 
     @property
     def param_count(self) -> int:
@@ -166,7 +185,7 @@ class OnnxLpdPoseDetector:
 
     @property
     def backend(self) -> str:
-        return f"onnxruntime-lpd:{self._active_provider}"
+        return f"lpd:{self._runner.backend_name}"
 
     def warmup(self, iters: int = 2) -> None:
         dummy = np.zeros((self._imgsz, self._imgsz, 3), dtype=np.uint8)
@@ -181,7 +200,7 @@ class OnnxLpdPoseDetector:
         padded, scale, pad_l, pad_t = letterbox_square(crop_bgr, new_shape=self._imgsz)
         rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
         chw = np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0
-        raw = self._session.run([self._output_name], {self._input_name: chw[None, ...]})[0]
+        raw = self._runner.infer(chw[None, ...])
         return decode_lpd_onnx_output(
             raw,
             (orig_w, orig_h),

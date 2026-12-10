@@ -19,6 +19,7 @@ _FORBIDDEN_OFFLINE_TRAIN_CONSUMERS = (
     "lpr/",
     "analytics/",
     "runtime/",
+    "api/",
     "eval/",
     "tests/",
 )
@@ -26,11 +27,37 @@ _FORBIDDEN_OFFLINE_TRAIN_CONSUMERS = (
 
 def _iter_python_files() -> list[Path]:
     files: list[Path] = []
-    for base in ("src", "eval", "tests"):
+    for base in ("src", "eval", "tests", "ops"):
         root = _REPO_ROOT / base
         if root.is_dir():
             files.extend(sorted(root.rglob("*.py")))
     return files
+
+
+def _check_runtime_heavy_imports(rel: str, mod_or_alias: str) -> None:
+    is_restricted_runtime = (
+        (rel.startswith("src/traffic_vn/lpr/") and rel != "src/traffic_vn/lpr/ocr_model.py")
+        or rel.startswith("src/traffic_vn/analytics/")
+        or (
+            rel.startswith("src/traffic_vn/runtime/")
+            and rel != "src/traffic_vn/runtime/trt_backend.py"
+        )
+        or rel.startswith("src/traffic_vn/api/")
+    )
+    if is_restricted_runtime and (
+        mod_or_alias in {"torch", "tensorrt"}
+        or mod_or_alias.startswith(("torch.", "tensorrt."))
+        or mod_or_alias in {"traffic_vn.lpr.ocr_model", "traffic_vn.runtime.trt_backend"}
+    ):
+        # Allow lazy factory import of trt_backend strictly inside backends.py create_tensor_runner
+        if (
+            rel == "src/traffic_vn/runtime/backends.py"
+            and mod_or_alias == "traffic_vn.runtime.trt_backend"
+        ):
+            return
+        raise AssertionError(
+            f"Runtime/API module must not import torch/tensorrt: {rel} imports {mod_or_alias}"
+        )
 
 
 def test_ultralytics_and_imshow_import_boundaries() -> None:
@@ -45,14 +72,7 @@ def test_ultralytics_and_imshow_import_boundaries() -> None:
                         assert rel in _ALLOWED_ULTRALYTICS, (
                             f"Disallowed ultralytics import in {rel}"
                         )
-                    if (
-                        (
-                            rel.startswith("src/traffic_vn/lpr/")
-                            and rel != "src/traffic_vn/lpr/ocr_model.py"
-                        )
-                        or rel.startswith("src/traffic_vn/analytics/")
-                    ) and (alias.name == "torch" or alias.name.startswith("torch.")):
-                        raise AssertionError(f"Runtime module must not import torch: {rel}")
+                    _check_runtime_heavy_imports(rel, alias.name)
                     if rel.startswith(
                         tuple(f"src/traffic_vn/{p}" for p in _FORBIDDEN_OFFLINE_TRAIN_CONSUMERS)
                     ) or rel.startswith(("eval/", "tests/")):
@@ -65,18 +85,7 @@ def test_ultralytics_and_imshow_import_boundaries() -> None:
                 mod = node.module or ""
                 if mod == "ultralytics" or mod.startswith("ultralytics."):
                     assert rel in _ALLOWED_ULTRALYTICS, f"Disallowed ultralytics import in {rel}"
-                if (
-                    (
-                        rel.startswith("src/traffic_vn/lpr/")
-                        and rel != "src/traffic_vn/lpr/ocr_model.py"
-                    )
-                    or rel.startswith("src/traffic_vn/analytics/")
-                ) and (
-                    mod == "torch" or mod.startswith("torch.") or mod == "traffic_vn.lpr.ocr_model"
-                ):
-                    raise AssertionError(
-                        f"Runtime module must not import torch/ocr_model: {rel} imports {mod}"
-                    )
+                _check_runtime_heavy_imports(rel, mod)
                 if (
                     "teacher_labeler" in mod
                     or "train_vehicle" in mod

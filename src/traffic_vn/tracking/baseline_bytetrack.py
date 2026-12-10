@@ -259,6 +259,8 @@ class BaselineByteTrack:
         frame_idx: int,
         ts_ms: int,
         frame_wh: tuple[int, int] | None = None,
+        *,
+        is_stride_skip: bool = False,
     ) -> list[TrackState]:
         """Advance Kalman predictions without detector updates (for adaptive stride)."""
         states: list[TrackState] = []
@@ -267,8 +269,25 @@ class BaselineByteTrack:
             for trk in self._tracks_by_cls[cid]:
                 trk.mean, trk.cov = self._kf.predict(trk.mean, trk.cov)
                 trk.age_frames += 1
-                trk.time_since_update += 1
-                if trk.confirmed and trk.time_since_update <= self.lost_track_buffer_frames:
+                if not is_stride_skip:
+                    trk.time_since_update += 1
+
+                if is_stride_skip:
+                    kept.append(trk)
+                    if trk.confirmed and trk.time_since_update == 0:
+                        states.append(
+                            TrackState(
+                                track_id=trk.track_id,
+                                frame_idx=frame_idx,
+                                ts_ms=ts_ms,
+                                xyxy=_state_to_xyxy(trk.mean, frame_wh),
+                                conf=trk.conf,
+                                class_id=trk.class_id,
+                                age_frames=trk.age_frames,
+                                time_since_update=0,
+                            )
+                        )
+                elif trk.confirmed and trk.time_since_update <= self.lost_track_buffer_frames:
                     kept.append(trk)
                     states.append(
                         TrackState(

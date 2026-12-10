@@ -32,8 +32,12 @@ runs/
 *.xml
 *.bin
 
-# Benchmark replay artifacts & Rerun logs
+# Benchmark replay artifacts, SQLite stores & Rerun logs
 *.rrd
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
 eval/results/*.mp4
 
 # Secrets & Kaggle / Drive credentials

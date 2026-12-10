@@ -48,6 +48,24 @@ class LprCascade:
         self.exited_confirmed_tracks = 0
         self.exited_flips = 0
 
+    def prune_stale_tracks(
+        self,
+        active_track_ids: set[int],
+        *,
+        frame_idx: int,
+    ) -> dict[int, TrackPlateState]:
+        """Prune exited track buffers even on frames where LPR inference is skipped."""
+        exited = self._voter.prune_stale_tracks(
+            active_track_ids, cam_id=self._cam_id, frame_id=frame_idx
+        )
+        self._trigger.prune_stale_tracks(active_track_ids)
+        for ex in exited:
+            self.total_exited_tracks += 1
+            if ex.status == "CONFIRMED":
+                self.exited_confirmed_tracks += 1
+            self.exited_flips += ex.flip_count
+        return self._voter.active_states()
+
     def process_frame(
         self,
         frame_bgr: np.ndarray,
@@ -60,15 +78,7 @@ class LprCascade:
 
         img_h, img_w = frame_bgr.shape[:2]
         active_ids = {t.track_id for t in tracks}
-        exited = self._voter.prune_stale_tracks(active_ids, cam_id=self._cam_id, frame_id=frame_idx)
-        self._trigger.prune_stale_tracks(active_ids)
-        for ex in exited:
-            self.total_exited_tracks += 1
-            if ex.status == "CONFIRMED":
-                self.exited_confirmed_tracks += 1
-            self.exited_flips += ex.flip_count
-
-        current_states = self._voter.active_states()
+        current_states = self.prune_stale_tracks(active_ids, frame_idx=frame_idx)
         candidates = self._trigger.select_candidates(
             tracks,
             current_states,

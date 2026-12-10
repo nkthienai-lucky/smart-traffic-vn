@@ -9,15 +9,21 @@ description = "All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "fastapi>=0.115.0",
+    "gdown>=5.2.0",
+    "httpx>=0.27.0",
+    "imagehash>=4.3.1",
     "numpy>=2.0.0",
     "onnx>=1.17.0",
     "opencv-python-headless>=4.10.0",
+    "openvino>=2024.6.0",
     "pillow>=10.4.0",
-    "imagehash>=4.3.1",
     "pydantic>=2.9.0",
     "pyyaml>=6.0.2",
+    "rerun-sdk>=0.23.0,<1",
     "scipy>=1.14.0",
-    "gdown>=5.2.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=13.0",
 ]
 
 [project.optional-dependencies]
@@ -30,6 +36,7 @@ gpu = [
     "onnxruntime-gpu>=1.20.0,<1.27.0",
     "onnxslim>=0.1.50",
     "nvidia-ml-py>=12.560.0",
+    "tensorrt-cu12>=10.8.0,<11",
     "trackeval",
     "ultralytics>=8.3.0",
 ]
@@ -91,7 +98,7 @@ warn_unreachable = true
 disallow_any_generics = true
 
 [[tool.mypy.overrides]]
-module = ["cv2", "cv2.*", "gdown", "gdown.*", "imagehash", "imagehash.*", "ultralytics", "ultralytics.*", "onnxruntime", "onnxruntime.*", "onnxslim", "onnxslim.*", "pynvml", "scipy.*", "torch", "torch.*", "trackeval.*"]
+module = ["cv2", "cv2.*", "gdown", "gdown.*", "imagehash", "imagehash.*", "ultralytics", "ultralytics.*", "onnxruntime", "onnxruntime.*", "onnxslim", "onnxslim.*", "openvino", "openvino.*", "pynvml", "rerun", "rerun.*", "scipy.*", "tensorrt", "tensorrt.*", "torch", "torch.*", "trackeval.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
