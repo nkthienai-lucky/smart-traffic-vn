@@ -1,0 +1,334 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "aec0ff5",
+  "created_at_iso": "2026-12-10T05:32:58Z",
+  "runs": {
+    "vid1908_img0577_test_01_gpu_native": {
+      "total_frames": 300,
+      "total_confirmed_tracks": 103,
+      "track_fragmentation_rate_per_1k_frames": 210.526,
+      "short_track_ghost_ratio": 0.0,
+      "stationary_short_ghost_ratio": 0.0,
+      "low_conf_detection_ratio": 0.4958,
+      "detections_ge_025": 16348,
+      "class_distribution": {
+        "motorbike": 7179,
+        "car": 2728,
+        "bus": 1,
+        "truck": 346,
+        "bicycle": 0,
+        "person": 6094
+      },
+      "runtime_perf": {
+        "fps": 38.38,
+        "det_latency_p50_ms": 17.061,
+        "det_latency_p95_ms": 36.84,
+        "track_latency_p95_ms": 5.769,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 2853.61,
+        "param_count": 2606098,
+        "onnx_size_mb": 10.1742
+      }
+    },
+    "vid1908_img0577_test_01_gpu_10fps": {
+      "total_frames": 100,
+      "total_confirmed_tracks": 88,
+      "track_fragmentation_rate_per_1k_frames": 670.588,
+      "short_track_ghost_ratio": 0.0227,
+      "stationary_short_ghost_ratio": 0.0114,
+      "low_conf_detection_ratio": 0.4955,
+      "detections_ge_025": 5475,
+      "class_distribution": {
+        "motorbike": 2402,
+        "car": 915,
+        "bus": 0,
+        "truck": 113,
+        "bicycle": 0,
+        "person": 2045
+      },
+      "runtime_perf": {
+        "fps": 35.97,
+        "det_latency_p50_ms": 19.074,
+        "det_latency_p95_ms": 38.451,
+        "track_latency_p95_ms": 5.903,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 2995.83,
+        "param_count": 2606098,
+        "onnx_size_mb": 10.1742
+      }
+    },
+    "vid1908_img0577_test_01_onnx_cpu_10fps": {
+      "total_frames": 100,
+      "total_confirmed_tracks": 88,
+      "track_fragmentation_rate_per_1k_frames": 670.588,
+      "short_track_ghost_ratio": 0.0227,
+      "stationary_short_ghost_ratio": 0.0114,
+      "low_conf_detection_ratio": 0.4953,
+      "detections_ge_025": 5481,
+      "class_distribution": {
+        "motorbike": 2404,
+        "car": 915,
+        "bus": 0,
+        "truck": 114,
+        "bicycle": 0,
+        "person": 2048
+      },
+      "runtime_perf": {
+        "fps": 21.06,
+        "det_latency_p50_ms": 39.455,
+        "det_latency_p95_ms": 45.564,
+        "track_latency_p95_ms": 9.013,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 3115.83,
+        "param_count": 2640308,
+        "onnx_size_mb": 10.1742
+      }
+    },
+    "vid1908_img0578_val_01_gpu_native": {
+      "total_frames": 300,
+      "total_confirmed_tracks": 64,
+      "track_fragmentation_rate_per_1k_frames": 126.316,
+      "short_track_ghost_ratio": 0.0781,
+      "stationary_short_ghost_ratio": 0.0625,
+      "low_conf_detection_ratio": 0.5037,
+      "detections_ge_025": 7925,
+      "class_distribution": {
+        "motorbike": 2575,
+        "car": 2626,
+        "bus": 62,
+        "truck": 334,
+        "bicycle": 0,
+        "person": 2328
+      },
+      "runtime_perf": {
+        "fps": 47.49,
+        "det_latency_p50_ms": 14.886,
+        "det_latency_p95_ms": 31.794,
+        "track_latency_p95_ms": 3.64,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 3115.83,
+        "param_count": 2606098,
+        "onnx_size_mb": 10.1742
+      }
+    },
+    "vid1908_img0578_val_01_gpu_10fps": {
+      "total_frames": 100,
+      "total_confirmed_tracks": 49,
+      "track_fragmentation_rate_per_1k_frames": 317.647,
+      "short_track_ghost_ratio": 0.0612,
+      "stationary_short_ghost_ratio": 0.0612,
+      "low_conf_detection_ratio": 0.5006,
+      "detections_ge_025": 2635,
+      "class_distribution": {
+        "motorbike": 849,
+        "car": 876,
+        "bus": 22,
+        "truck": 112,
+        "bicycle": 0,
+        "person": 776
+      },
+      "runtime_perf": {
+        "fps": 47.73,
+        "det_latency_p50_ms": 15.787,
+        "det_latency_p95_ms": 32.8,
+        "track_latency_p95_ms": 3.665,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 3115.83,
+        "param_count": 2606098,
+        "onnx_size_mb": 10.1742
+      }
+    },
+    "vid1908_img0578_val_01_onnx_cpu_10fps": {
+      "total_frames": 100,
+      "total_confirmed_tracks": 49,
+      "track_fragmentation_rate_per_1k_frames": 317.647,
+      "short_track_ghost_ratio": 0.0612,
+      "stationary_short_ghost_ratio": 0.0612,
+      "low_conf_detection_ratio": 0.5008,
+      "detections_ge_025": 2636,
+      "class_distribution": {
+        "motorbike": 850,
+        "car": 875,
+        "bus": 22,
+        "truck": 112,
+        "bicycle": 0,
+        "person": 777
+      },
+      "runtime_perf": {
+        "fps": 24.3,
+        "det_latency_p50_ms": 37.237,
+        "det_latency_p95_ms": 43.715,
+        "track_latency_p95_ms": 5.169,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 3115.83,
+        "param_count": 2640308,
+        "onnx_size_mb": 10.1742
+      }
+    },
+    "vid2107_105650_val_01_gpu_native": {
+      "total_frames": 300,
+      "total_confirmed_tracks": 67,
+      "track_fragmentation_rate_per_1k_frames": 70.175,
+      "short_track_ghost_ratio": 0.0149,
+      "stationary_short_ghost_ratio": 0.0149,
+      "low_conf_detection_ratio": 0.5955,
+      "detections_ge_025": 12855,
+      "class_distribution": {
+        "motorbike": 5359,
+        "car": 2514,
+        "bus": 0,
+        "truck": 727,
+        "bicycle": 0,
+        "person": 4255
+      },
+      "runtime_perf": {
+        "fps": 46.97,
+        "det_latency_p50_ms": 15.279,
+        "det_latency_p95_ms": 32.945,
+        "track_latency_p95_ms": 4.32,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 3115.83,
+        "param_count": 2606098,
+        "onnx_size_mb": 10.1742
+      }
+    },
+    "vid2107_105650_val_01_gpu_10fps": {
+      "total_frames": 100,
+      "total_confirmed_tracks": 54,
+      "track_fragmentation_rate_per_1k_frames": 200.0,
+      "short_track_ghost_ratio": 0.0,
+      "stationary_short_ghost_ratio": 0.0,
+      "low_conf_detection_ratio": 0.5986,
+      "detections_ge_025": 4275,
+      "class_distribution": {
+        "motorbike": 1778,
+        "car": 851,
+        "bus": 0,
+        "truck": 230,
+        "bicycle": 0,
+        "person": 1416
+      },
+      "runtime_perf": {
+        "fps": 45.45,
+        "det_latency_p50_ms": 15.397,
+        "det_latency_p95_ms": 33.217,
+        "track_latency_p95_ms": 4.676,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 3115.83,
+        "param_count": 2606098,
+        "onnx_size_mb": 10.1742
+      }
+    },
+    "vid2107_105650_val_01_onnx_cpu_10fps": {
+      "total_frames": 100,
+      "total_confirmed_tracks": 54,
+      "track_fragmentation_rate_per_1k_frames": 200.0,
+      "short_track_ghost_ratio": 0.0,
+      "stationary_short_ghost_ratio": 0.0,
+      "low_conf_detection_ratio": 0.5989,
+      "detections_ge_025": 4281,
+      "class_distribution": {
+        "motorbike": 1782,
+        "car": 850,
+        "bus": 0,
+        "truck": 231,
+        "bicycle": 0,
+        "person": 1418
+      },
+      "runtime_perf": {
+        "fps": 21.3,
+        "det_latency_p50_ms": 40.221,
+        "det_latency_p95_ms": 46.636,
+        "track_latency_p95_ms": 7.561,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 3115.83,
+        "param_count": 2640308,
+        "onnx_size_mb": 10.1742
+      }
+    },
+    "vid2107_113031_test_01_gpu_native": {
+      "total_frames": 300,
+      "total_confirmed_tracks": 30,
+      "track_fragmentation_rate_per_1k_frames": 63.158,
+      "short_track_ghost_ratio": 0.0,
+      "stationary_short_ghost_ratio": 0.0333,
+      "low_conf_detection_ratio": 0.2798,
+      "detections_ge_025": 2480,
+      "class_distribution": {
+        "motorbike": 971,
+        "car": 415,
+        "bus": 4,
+        "truck": 362,
+        "bicycle": 0,
+        "person": 728
+      },
+      "runtime_perf": {
+        "fps": 51.56,
+        "det_latency_p50_ms": 14.651,
+        "det_latency_p95_ms": 31.78,
+        "track_latency_p95_ms": 2.409,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 3115.83,
+        "param_count": 2606098,
+        "onnx_size_mb": 10.1742
+      }
+    },
+    "vid2107_113031_test_01_gpu_10fps": {
+      "total_frames": 100,
+      "total_confirmed_tracks": 27,
+      "track_fragmentation_rate_per_1k_frames": 176.471,
+      "short_track_ghost_ratio": 0.0,
+      "stationary_short_ghost_ratio": 0.0,
+      "low_conf_detection_ratio": 0.275,
+      "detections_ge_025": 829,
+      "class_distribution": {
+        "motorbike": 327,
+        "car": 133,
+        "bus": 3,
+        "truck": 120,
+        "bicycle": 0,
+        "person": 246
+      },
+      "runtime_perf": {
+        "fps": 55.71,
+        "det_latency_p50_ms": 14.639,
+        "det_latency_p95_ms": 23.248,
+        "track_latency_p95_ms": 2.415,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 3115.83,
+        "param_count": 2606098,
+        "onnx_size_mb": 10.1742
+      }
+    },
+    "vid2107_113031_test_01_onnx_cpu_10fps": {
+      "total_frames": 100,
+      "total_confirmed_tracks": 27,
+      "track_fragmentation_rate_per_1k_frames": 176.471,
+      "short_track_ghost_ratio": 0.0,
+      "stationary_short_ghost_ratio": 0.0,
+      "low_conf_detection_ratio": 0.2768,
+      "detections_ge_025": 831,
+      "class_distribution": {
+        "motorbike": 328,
+        "car": 133,
+        "bus": 3,
+        "truck": 120,
+        "bicycle": 0,
+        "person": 247
+      },
+      "runtime_perf": {
+        "fps": 24.34,
+        "det_latency_p50_ms": 38.052,
+        "det_latency_p95_ms": 45.541,
+        "track_latency_p95_ms": 3.738,
+        "peak_vram_mb": 511.1,
+        "peak_rss_mb": 3115.83,
+        "param_count": 2640308,
+        "onnx_size_mb": 10.1742
+      }
+    }
+  },
+  "lpr_regex_valid_rate": null,
+  "lpr_consensus_flip_rate": null,
+  "speed_plausibility": null
+}
