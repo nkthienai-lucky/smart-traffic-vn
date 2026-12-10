@@ -1,15 +1,21 @@
 # M1 Design Spec — Environment, Verified Data QA & All-Nano Baseline (`smart-traffic-vn`)
 
-- **Ngày lập:** `2026-12-10` (Đã cập nhật đầy đủ sau Adversarial Audit — giải quyết trọn vẹn `C1–C5`, `M1–M9`, `m1–m4`)
-- **Trạng thái:** `Spec Ready (Audited — Implementation Deferred Until User Go)`
-- **Phạm vi Milestone:** `M1` — Môi trường `uv` (`Python 3.12`), Tải & QA Bộ Dữ Liệu Đã Khóa (`VID_1908`/`VID_2107`, `duydieunguyen/licenseplates`, `wirqhuy/vietnamese-license-plate-ocr`), Giao Diện Detector/Tracker Chuẩn, All-Nano Budget Guard, Baseline `YOLO11n` Zero-Shot + ONNX Parity, `VN Traffic Proxy Metrics` & `VisDrone2019-MOT` `B0`.
+- **Ngày lập:** `2026-12-10` (Đã cập nhật theo Adversarial Audit `C1–C5`/`M1–M9`/`m1–m4` **và chuẩn hóa trọn vẹn 7-Layer Deterministic Guardrails**)
+- **Trạng thái:** `Spec Ready (7-Layer Guardrails & Audited — Implementation Deferred Until User Go)`
+- **Phạm vi Milestone:** `M1` — Dựng trước **Layer 6 + Layer 2 (`./ops/verify.sh` + CI + `ruff TID251` + `mypy --strict`)**, môi trường `uv` (`Python 3.12`), Tải & QA Bộ Dữ Liệu Đã Khóa (`VID_1908`/`VID_2107`, `duydieunguyen/licenseplates`, `wirqhuy/vietnamese-license-plate-ocr`), Giao Diện Detector/Tracker Chuẩn, All-Nano Budget Guard, Baseline `YOLO11n` Zero-Shot + ONNX Parity, `VN Traffic Proxy Metrics` & `VisDrone2019-MOT` `B0`.
 
 ---
 
-## 1. Mục tiêu & Ranh giới Phạm vi `M1`
+## 1. Mục tiêu, Rollout Order & Ranh giới Phạm vi `M1`
 
-### 1.1. Mục tiêu phải đạt (`M1 Exit Gate`)
-1. **Dựng môi trường `uv` (`Python >=3.12,<3.13`)** tương thích `NVIDIA GeForce RTX 5060 (Blackwell sm_120)` theo đúng bộ ghép đã kiểm chứng trên máy đích (tương đồng `edge-mtmc-tracker/pyproject.toml`).
+### 1.1. Rollout Order (Tuân thủ 7-Layer Deterministic Guardrails)
+Triển khai `M1` theo đúng thứ tự bắt buộc:
+1. **Task 1 — Dựng Layer 6 + Layer 2 trước khi viết feature code:** Thiết lập `pyproject.toml`, `ruff` (`E/F/I/UP/B/SIM/TID251` import-boundary cấm `ultralytics` & `cv2.imshow`), `mypy --strict`, `./ops/verify.sh` (`< 30s`) và `.github/workflows/ci.yml` khớp 1-1.
+2. **Task 2 — Dựng Layer 1 + Layer 5 (Shapes, Errors, Boundary Invariants):** `errors.py`, `schemas.py` (refinement types + validator), `logging_utils.py` (`scrub_secrets` đệ quy).
+3. **Task 3 — Dựng Layer 3 (Property Tests `hypothesis` + Real-Fixture Contract Tests):** Song song cùng Data QA (`drive_ingest`, `kaggle_ingest`, `lpd_prepare`, `lpr_prepare`, `qa_gate`), `BaseDetector`/`BaselineByteTrack` & `eval/`.
+
+### 1.2. Mục tiêu phải đạt (`M1 Exit Gate`)
+1. **Dựng môi trường `uv` (`Python >=3.12,<3.13`)** tách biệt profile `--extra cpu` (CI nhanh `< 20s`, Edge CPU) và `--extra gpu` (`RTX 5060 Blackwell sm_120` CUDA 12.8+), kèm **Layer 2 (`ruff + TID251 + mypy --strict`)** và **Layer 6 (`./ops/verify.sh` + GitHub Actions CI)**.
 2. **Chuẩn hóa Hạ tầng Core (`errors.py`, `schemas.py`, `logging_utils.py`)** đồng bộ với [05-EDGE-OPTIMIZATION-AND-ERROR-CONVENTIONS.md](../../05-EDGE-OPTIMIZATION-AND-ERROR-CONVENTIONS.md) và `AI-Engineer-CV-Roadmap/CONVENTIONS.md`.
 3. **Tải chọn lọc & QA tự động toàn bộ dữ liệu M1** theo danh sách **đã khóa cứng**:
    - **Drive `VID_1908` M1 Smoke & Benchmark:** `HD_1.920 x 1.080_IMG_0578.MOV` (`1.1 GB`) và `4K_3.840 x 2.160_IMG_0577.MOV` (`2.0 GB`) -> tách clip theo cấp **tệp/session** (zero overlap, xử lý chuẩn `.MOV` VFR/rotation/metadata track).
@@ -23,7 +29,7 @@
    - Chạy `eval/proxy_metrics.py` trên clip thực tế `IMG_0578.MOV` & `IMG_0577.MOV` -> `eval/results/M1_vn_proxy_baseline.json`.
    - Chạy `eval/bench_visdrone_b0.py` trên `VisDrone2019-MOT-val` -> `eval/results/M1_visdrone_b0.json`.
 
-### 1.2. Non-Goals trong `M1`
+### 1.3. Non-Goals trong `M1`
 - Chưa fine-tune `YOLO11n` trên `VID_2107`/`VID_1908` hay sinh pseudo-labels Teacher-Student (thuộc **`M2`**).
 - Chưa huấn luyện `4-Corner LPD` hay `LPR OCR` và chưa chạy `Temporal Voting` (thuộc **`M3`**).
 - Chưa hiệu chuẩn `Homography` đo tốc độ hoặc luật vi phạm (thuộc **`M4`**).
@@ -31,9 +37,9 @@
 
 ---
 
-## 2. Cấu hình Môi trường & Packaging (`pyproject.toml`)
+## 2. Cấu hình Môi trường, Packaging & Layer 2 Static Analysis (`pyproject.toml`)
 
-Thiết kế `pyproject.toml` mirror chính xác cấu hình đã hoạt động ổn định trên `RTX 5060 sm_120` của Project 1:
+Thiết kế `pyproject.toml` tách bạch `cpu` (CI & Edge CPU nhẹ, không kéo 2.5 GB CUDA wheel) và `gpu` (`RTX 5060 sm_120`), đồng thời nhúng **Layer 2 (`ruff TID251` import-boundary + `mypy --strict`)** ngay trong file cấu hình gốc:
 
 ```toml
 [build-system]
@@ -46,26 +52,36 @@ version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "numpy>=2.0.0",
-    "torch>=2.7.0",
-    "torchvision>=0.22.0",
     "onnx>=1.17.0",
-    "onnxruntime-gpu>=1.20.0,<1.27.0",  # Bao gồm cả CPUExecutionProvider cho benchmark CPU
-    "onnxslim>=0.1.50",
     "opencv-python-headless>=4.10.0",
     "pillow>=10.4.0",
     "imagehash>=4.3.1",
     "pydantic>=2.9.0",
     "pyyaml>=6.0.2",
     "scipy>=1.14.0",
+]
+
+[project.optional-dependencies]
+cpu = [
+    "onnxruntime>=1.20.0,<1.27.0",
+]
+gpu = [
+    "torch>=2.7.0",
+    "torchvision>=0.22.0",
+    "onnxruntime-gpu>=1.20.0,<1.27.0",  # Bao gồm cả CPUExecutionProvider cho benchmark CPU trên máy GPU
+    "onnxslim>=0.1.50",
     "nvidia-ml-py>=12.560.0",
     "trackeval",
-    "ultralytics>=8.3.0",  # Chỉ import bên trong detectors/yolo_adapter.py
+    "ultralytics>=8.3.0",              # BỊ CẤM import ngoài detectors/yolo_adapter.py qua TID251
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",
     "ruff>=0.8.0",
+    "mypy>=1.14.0",
+    "types-PyYAML>=6.0.12",
+    "hypothesis>=6.120.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -73,6 +89,7 @@ packages = ["src/traffic_vn"]
 
 [tool.uv]
 package = true
+conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
 override-dependencies = ["opencv-python; sys_platform == 'never'"]
 
 [tool.uv.sources]
@@ -85,6 +102,30 @@ name = "pytorch-cu128"
 url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"ultralytics".msg = "AGPL-3.0 boundary: import ultralytics ONLY inside src/traffic_vn/detectors/yolo_adapter.py; use BaseDetector elsewhere."
+"cv2.imshow".msg = "Headless Edge runtime: cv2.imshow is banned; write debug artifacts to disk or Rerun."
+
+[tool.ruff.lint.per-file-ignores]
+"src/traffic_vn/detectors/yolo_adapter.py" = ["TID251"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+disallow_any_generics = true
+
+[[tool.mypy.overrides]]
+module = ["cv2", "cv2.*", "imagehash", "imagehash.*", "ultralytics", "ultralytics.*", "onnxruntime", "onnxruntime.*", "pynvml", "scipy.*", "trackeval.*"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
@@ -94,10 +135,10 @@ markers = [
 ```
 
 - **Lưu ý quan trọng:**
-  - Dùng **duy nhất `onnxruntime-gpu`** (không bao giờ cài song song `onnxruntime` CPU vì trùng namespace `site-packages/onnxruntime/`); khi cần đo CPU mode, truyền `providers=["CPUExecutionProvider"]`.
+  - Dùng `[tool.uv] conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]` để cấm tuyệt đối việc cài đè `onnxruntime` lên `onnxruntime-gpu` (trên máy phát triển `RTX 5060`, chạy `uv sync --python 3.12 --extra gpu`; trên GitHub Actions CI, chạy `uv sync --python 3.12 --extra cpu` chỉ mất `< 20s`).
   - Dùng `override-dependencies = ["opencv-python; sys_platform == 'never'"]` để ngăn `ultralytics` kéo `opencv-python` đè lên `opencv-python-headless`.
   - Bắt buộc cung cấp `eval/trackeval_shim.py` (`patch_numpy_aliases()` bổ sung `np.int`, `np.float`, `np.bool`, `np.object`, `np.str`) trước khi import `trackeval` trên `numpy>=2.0`.
-  - Dùng `[dependency-groups] dev` + `[tool.uv] package = true` để `uv sync --python 3.12` cài đầy đủ `pytest`, `ruff` và cho phép `.venv/bin/python -m traffic_vn...` chạy trực tiếp không cần `PYTHONPATH`.
+  - **Luật import-boundary `TID251`** ép cơ học ranh giới `AGPL-3.0` (`ultralytics` chỉ được import trong `yolo_adapter.py`, kể cả `eval/check_detector_parity.py` cũng gọi `YOLO11nDetector` qua `yolo_adapter.py`).
 
 ---
 
@@ -133,14 +174,20 @@ COCO_TO_CANONICAL: dict[int, int] = {
 ```
 - **Lưu ý về `VisDrone2019-MOT-val`:** Thư mục thực tế `../edge-mtmc-tracker/data/prepared/visdrone_mot/val` đã chuyển chuẩn MOTChallenge với **3 giá trị lớp**: `1` (8 lớp hợp lệ gộp thành `pedestrian` eval class), `8` (distractors `{7, 8, 11}` / `score=0`), và `13` (ignore regions `0`). Do đó `bench_visdrone_b0.py` **không** áp bảng raw VisDrone lên `prepared/val/gt/gt.txt`, mà lọc detection của `YOLO11n` về 6 lớp `CANONICAL_CLASSES` rồi chấm MOT **class-agnostic** bằng chuẩn `VisDroneMot2DBox` (IoA > 0.5 pruning ignore + distractor matching, khớp 100% giao thức Project 1).
 
-### 3.3. Schemas (`src/traffic_vn/schemas.py`)
-`Pydantic v2` (`ConfigDict(extra="forbid")` cho config/manifest):
-1. `Detection`: `xyxy: tuple[float, float, float, float]` (`x1 < x2`, `y1 < y2`), `conf: float` (`[0, 1]`), `class_id: int` (`0..5`), `class_name: str`.
-2. `TrackState`: `track_id: int`, `frame_idx: int`, `ts_ms: int`, `xyxy: tuple[float, float, float, float]`, `conf: float`, `class_id: int`, `age_frames: int`, `time_since_update: int`.
-3. `PlateCornerSample`: `image_relpath`, `split: Literal["train", "val", "test"]`, `plate_class: Literal["LpD", "LpV"]`, `bbox_xywh_norm`, `corners_norm` (4 điểm CW `[TL, TR, BR, BL]` đã clip trong `[0.0, 1.0]`), `phash: str`.
-4. `LprCropSample`: `image_relpath`, `split`, `plate_text_raw`, `plate_text_norm`, `is_valid_vn_regex: bool`, `estimated_lines: Literal[1, 2]`, `aspect_ratio: float`, `sha256: str`, `phash16: str`, `dhash16: str`.
-5. `ClipManifestItem`: `clip_id`, `source_folder`, `source_file_id`, `source_filename`, `session_id`, `split: Literal["train", "val", "test"]`, `start_sec`, `duration_sec`, `fps`, `width`, `height`, `sha256`.
-6. `DatasetAuditReport` & `ProxyMetricsReport`: `schema_version = "1.0"`, `git_sha`, `created_at_iso`. (Trong M1, các trường LPR/Speed trong `ProxyMetricsReport` giữ giá trị `null` — chỉ đo từ M3/M4).
+### 3.3. Schemas & Layer 1 Refinement Types (`src/traffic_vn/schemas.py`)
+`Pydantic v2` (`ConfigDict(extra="forbid")` cho config/manifest) dùng kiểu siết chặt để lỗi sai kiểu không thể biểu diễn được:
+- **Refinement aliases:**
+  - `CanonicalClassId = Literal[0, 1, 2, 3, 4, 5]`
+  - `NormalizedCoord = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]`
+  - `ConfScore = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]`
+  - `FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]`
+- **Models & `@model_validator(mode="after")`:**
+  1. `Detection`: `xyxy: tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]` (validator bắt buộc `x1 < x2` và `y1 < y2`), `conf: ConfScore`, `class_id: CanonicalClassId`, `class_name: Literal["motorbike", "car", "bus", "truck", "bicycle", "person"]` (khớp 1-1 với `class_id`).
+  2. `TrackState`: `track_id: PositiveInt`, `frame_idx: NonNegativeInt`, `ts_ms: NonNegativeInt`, `xyxy: tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]` (`x1 < x2, y1 < y2`), `conf: ConfScore`, `class_id: CanonicalClassId`, `age_frames: NonNegativeInt`, `time_since_update: NonNegativeInt`.
+  3. `PlateCornerSample`: `image_relpath: str`, `split: Literal["train", "val", "test"]`, `plate_class: Literal["LpD", "LpV"]`, `bbox_xywh_norm: tuple[NormalizedCoord, NormalizedCoord, NormalizedCoord, NormalizedCoord]`, `corners_norm: tuple[tuple[NormalizedCoord, NormalizedCoord], tuple[NormalizedCoord, NormalizedCoord], tuple[NormalizedCoord, NormalizedCoord], tuple[NormalizedCoord, NormalizedCoord]]` (đúng 4 đỉnh CW `[TL, TR, BR, BL]`), `phash: str`.
+  4. `LprCropSample`: `image_relpath`, `split`, `plate_text_raw`, `plate_text_norm`, `is_valid_vn_regex: bool`, `estimated_lines: Literal[1, 2]`, `aspect_ratio: PositiveFloat`, `sha256: str`, `phash16: str`, `dhash16: str`.
+  5. `ClipManifestItem`: `clip_id`, `source_folder`, `source_file_id`, `source_filename`, `session_id`, `split: Literal["train", "val", "test"]`, `start_sec: NonNegativeFloat`, `duration_sec: PositiveFloat`, `fps: PositiveFloat`, `width: PositiveInt`, `height: PositiveInt`, `sha256: str`.
+  6. `DatasetAuditReport` & `ProxyMetricsReport`: `schema_version = "1.0"`, `git_sha`, `created_at_iso`. (Trong M1, các trường LPR/Speed trong `ProxyMetricsReport` giữ giá trị `null` — chỉ đo từ M3/M4).
 
 ### 3.4. Recursive Secret Scrubbing & JSON Logging (`src/traffic_vn/logging_utils.py`)
 Kế thừa trực tiếp bài học hardening của Project 1 (`edge-mtmc-tracker/common/logging.py`):
@@ -206,9 +253,10 @@ Khác biệt rạch ròi với bước chuẩn bị (`prepare`): `qa_gate.py` **
 ## 5. Detector Abstraction, All-Nano Budget Guard & Baseline `B0`
 
 ### 5.1. `BaseDetector` & `ModelBudgetGuard` (`src/traffic_vn/detectors/`)
-- `base.py`: `Protocol BaseDetector` thống nhất interface với Project 1 (`cv-edge-sdk` ready):
+- `base.py`: `Protocol BaseDetector` thống nhất interface với Project 1 (`cv-edge-sdk` ready) + **Layer 5 Runtime Boundary Guard**:
   - Thuộc tính: `model_name: str`, `param_count: int`, `backend: str`
   - Phương thức: `warmup(iters: int = 2) -> None`, `predict(frame_bgr: np.ndarray) -> list[Detection]`, `predict_batch(frames_bgr: Sequence[np.ndarray]) -> list[list[Detection]]`
+  - `validate_detections(detections: Sequence[Detection], frame_w: int, frame_h: int) -> list[Detection]`: kiểm chứng biên runtime cho mọi backend — lọc/clip các box nằm trong `[0..W, 0..H]`, đảm bảo `x1 < x2`, `y1 < y2`, `finite`, `0 <= conf <= 1`, `class_id in 0..5`; phát cảnh báo rate-limited `CV_TRACK_001` nếu backend trả tọa độ hỏng trước khi đưa vào tracker.
 - `budget.py`: `check_nano_budget(param_count: int, onnx_path: Path | None = None, hard_cap: int = 3_000_000, max_onnx_mb: float = 10.0)`:
   - Nếu `param_count > hard_cap` (`3_000_000`) -> raise `AppError(CV_MODEL_005)` (đồng bộ tuyệt đối với `01`, `04`, `ADR-001` và smoke test!).
   - Nếu `onnx_path is not None`: kiểm tra tồn tại file (`CV_MODEL_001`), nếu `file_bytes / (1024 * 1024) > max_onnx_mb` (`10.0 MB` cho FP32) -> raise `AppError(CV_MODEL_005)`.
@@ -251,32 +299,55 @@ Các chỉ số xuất ra `eval/results/M1_vn_proxy_baseline.json` (có bước 
 
 ---
 
-## 7. Kế hoạch Kiểm thử & Cổng Nghiệm Thu (`M1 Exit Gate`)
+## 7. Kế hoạch Kiểm thử, Feedback Loop & Chuẩn 7 Lớp (`M1 Exit Gate`)
 
-### 7.1. Unit Tests Offline (`tests/unit/` — chạy `< 5s`, zero network/GPU)
-1. `test_logging_utils.py`: kiểm chứng JSON 1 dòng, rate-limit `10s` với mock clock, và tất cả ca hồi quy Project 1 của `scrub_secrets`: `KGAT_*`, `rtsp://user:p@ss@host`, `Authorization: Bearer/Basic`, `KAGGLE_KEY`, `BaseException`, `set`, `bytes`, `MappingProxyType`, và `json.dumps` fallback.
-2. `test_taxonomy_and_schemas.py`: ánh xạ COCO -> 6 lớp chuẩn, reject extra fields, `ErrorCode`/`AppError`, và `check_nano_budget` chặn `> 3_000_000` params hoặc `ONNX > 10.0 MB` (`CV_MODEL_005`).
-3. `test_lpd_prepare.py`: kiểm chứng **xoay `LpV` `±40°`, `±45°`, `±55°`**, đảo ngược CCW -> CW, loại đa giác tự cắt/lõm, rút gọn `> 4` đỉnh bằng `convexHull + approxPolyDP` giữ nguyên hình thang (IoU >= 0.85), clip tọa độ `[-0.05, 1.05] -> [0.0, 1.0]` trước khi tạo bbox, và chuẩn hóa cả thư mục `valid/` lẫn `val/`.
+### 7.1. Ma trận Ánh xạ 7-Layer Deterministic Guardrails
+| Layer | Cơ chế thực thi trong `M1` | Tệp cấu hình / Module |
+|---|---|---|
+| **L1 — Codebase Shape** | Refinement types (`CanonicalClassId`, `NormalizedCoord`, `ConfScore`), `extra="forbid"`, `ErrorCode(StrEnum)`, `Protocol BaseDetector` | `schemas.py`, `errors.py`, `detectors/base.py` |
+| **L2 — Static Analysis** | `ruff format`, `ruff` (`E/F/I/UP/B/SIM`), **`TID251` import-boundary** (cấm `ultralytics` ngoài `yolo_adapter.py` & `cv2.imshow`), **`mypy --strict`** | `pyproject.toml` |
+| **L3 — Testing** | Contract tests dùng **fixture thật** (clip `.mp4` sinh thật + `.zip` Zip-Slip thật), **Property-based testing (`hypothesis`)**, 4-gate ONNX parity & live smoke test | `tests/unit/`, `tests/integration/` |
+| **L4 — Formal Methods** | Chủ động không áp dụng ở `M1` *(chỉ xem xét cho FSM vi phạm ở `M4`)* | — |
+| **L5 — Runtime Checks** | `validate_detections()` tại biên `BaseDetector`, `check_nano_budget()` (`CV_MODEL_005`), `qa_gate` (`CV_DATA_001`), `ALLOWED_KAGGLE_SLUGS`, `scrub_secrets()` đệ quy, clamp `predict_only()` | `detectors/`, `data_centric/qa_gate.py`, `logging_utils.py` |
+| **L6 — Feedback Loop** | **1 lệnh `./ops/verify.sh` (`< 30s`)** chạy Format + Lint + `TID251` + `mypy --strict` + Fast Tests, phản chiếu 1-1 trên **`.github/workflows/ci.yml`** | `ops/verify.sh`, `.github/workflows/ci.yml` |
+| **L7 — Agent Judgment** | File **`AGENTS.md` siêu mỏng (`<= 30` dòng)**: chỉ trỏ `./ops/verify.sh` & quy tắc không cơ học hóa được *(tuyệt đối không lặp rule L1–L6)* | `AGENTS.md` |
+
+### 7.2. Unit, Contract & Property-Based Tests (`tests/unit/` — chạy `< 15s`, zero network/GPU)
+1. `test_logging_utils.py`: kiểm chứng JSON 1 dòng, rate-limit `10s` với mock clock, và tất cả ca hồi quy Project 1 của `scrub_secrets`: `KGAT_*`, `rtsp://user:p@ss@host`, `Authorization: Bearer/Basic`, `KAGGLE_KEY`, `BaseException`, `set`, `bytes`, `MappingProxyType`, `json.dumps` fallback.
+2. `test_taxonomy_and_schemas.py`: ánh xạ COCO -> 6 lớp chuẩn, reject extra fields, từ chối `NaN`/`Inf`/`x2 <= x1`/`class_id=9`, `validate_detections()` phát `CV_TRACK_001`, và `check_nano_budget` chặn `> 3_000_000` params hoặc `ONNX > 10.0 MB` (`CV_MODEL_005`).
+3. `test_lpd_prepare.py`: kiểm chứng **xoay `LpV` `±40°`, `±45°`, `±55°`**, đảo ngược CCW -> CW, loại đa giác tự cắt/lõm, rút gọn `> 4` đỉnh bằng `convexHull + approxPolyDP` giữ nguyên hình thang (IoU >= 0.85), clip tọa độ `[-0.05, 1.05] -> [0.0, 1.0]` trước khi tạo bbox, và chuẩn hóa cả `valid/` lẫn `val/`.
 4. `test_lpr_prepare_and_qa_gate.py`: parse OCR, thống kê 1 dòng/2 dòng & VN Regex, phân biệt biển gần giống nhau (`59A-12345` vs `59A-12346` KHÔNG bị xóa nhầm), phát hiện `label_conflict`, và `qa_gate.py` (pure verifier) raise `CV_DATA_001` khi trùng `sha256`/`pHash`, split rỗng, hoặc interval overlap / `gap < min_gap_sec`.
-5. `test_kaggle_and_drive_ingest.py`: mock `urllib`/subprocess để test allowlist chặn slug lạ (`CV_DATA_001`), phân biệt `Bearer` (`access_token`) vs `Basic` (`kaggle.json`), Zip-Slip protection, `gdrive` CLI missing (`CV_INGEST_001`), VFR/rotation probe & `ffmpeg -map 0:v:0 -an` fallback `-c:v libx264`.
-6. `test_detectors_and_parity.py`: unit test `OnnxNanoDetector` (dùng dummy tensor `(1, 84, 8400)`), phép toán letterbox / un-letterbox, NMS `iou=0.70`, `conf_floor=0.10`, empty detections, và logic 4-gate parity.
-7. `test_baseline_tracker_and_visdrone.py`: kiểm chứng `BaselineByteTrack` per-class matching, `lost_track_buffer` scale theo `effective_fps`, clamp `(a, h)` trong `predict_only()`, tính đúng `ProxyMetricsReport` (loại warmup 15 frames, không phạt xe đứng yên lâu), và subsample `VisDrone gt.txt` ở mode `10 FPS`.
+5. `test_kaggle_and_drive_ingest.py` *(ưu tiên Real Fixtures)*: tạo **file `.zip` thật** chứa đường dẫn Zip-Slip (`../../evil.txt`) để test extractor, tạo **clip `.mp4` thật** bằng OpenCV/FFmpeg chạy qua `ffprobe` & `ClipSlicer` (test `-map 0:v:0 -an` & actual `ffprobe` metadata), kèm test allowlist slug (`CV_DATA_001`), `Bearer` vs `Basic`, và `gdrive` missing (`CV_INGEST_001`).
+6. `test_detectors_and_parity.py`: unit test `OnnxNanoDetector` (dùng dummy tensor `(1, 84, 8400)`), letterbox / un-letterbox, NMS `iou=0.70`, `conf_floor=0.10`, empty detections, và 4-gate parity.
+7. `test_baseline_tracker_and_visdrone.py`: `BaselineByteTrack` per-class matching, `lost_track_buffer` scale theo `effective_fps`, clamp `(a, h)` trong `predict_only()`, `ProxyMetricsReport` (loại warmup 15 frames, không phạt xe đứng yên lâu), và subsample `VisDrone gt.txt` ở `10 FPS`.
+8. `test_properties.py` *(Layer 3 Property-Based Testing qua `hypothesis`)*:
+   - Ngẫu nhiên hóa tứ giác lồi + góc xoay `[-44°, +44°]` + hoán vị / đảo CCW đỉnh -> `order_4corners_cw` luôn cho tích có hướng CW dương và giữ đúng tập đỉnh.
+   - Ngẫu nhiên hóa danh sách `ClipManifestItem` đa `split` -> `qa_gate` không bao giờ bỏ sót cặp giao nhau hoặc cách `< min_gap_sec`.
+   - Ngẫu nhiên hóa cấu trúc lồng nhau chứa token `KGAT_*` / URI password có `@` / `Basic` -> `scrub_secrets` bảo đảm chuỗi bí mật **không bao giờ** xuất hiện trong JSON output.
 
-### 7.2. Live Integration Smoke Test (`tests/integration/test_m1_smoke.py`)
-- `@pytest.mark.integration`: đọc 1 clip trong `data/prepared/vn_clips/`, chạy `OnnxNanoDetector` (`yolo11n.onnx`) + `BaselineByteTrack` + `compute_proxy_metrics`, khẳng định không crash, `param_count <= 3_000_000`, `onnx_size_mb <= 10.0`, schema JSON hợp lệ.
+### 7.3. Live Integration Smoke Test (`tests/integration/test_m1_smoke.py`)
+- `@pytest.mark.integration`: đọc 1 clip thật trong `data/prepared/vn_clips/`, chạy `OnnxNanoDetector` (`yolo11n.onnx`) + `BaselineByteTrack` + `compute_proxy_metrics`, khẳng định không crash, `param_count <= 3_000_000`, `onnx_size_mb <= 10.0`, schema JSON hợp lệ.
 
-### 7.3. Lệnh Xác minh Bắt buộc trước khi Đóng M1 (sẽ chạy khi triển khai M1)
-```bash
-.venv/bin/ruff check .
-.venv/bin/ruff format --check .
-.venv/bin/pytest tests/unit -q
-.venv/bin/python -m traffic_vn.data_centric.qa_gate --all
-.venv/bin/python eval/check_detector_parity.py
-.venv/bin/python eval/proxy_metrics.py --out-json eval/results/M1_vn_proxy_baseline.json
-.venv/bin/python eval/bench_visdrone_b0.py --out-json eval/results/M1_visdrone_b0.json
-.venv/bin/pytest tests/integration/test_m1_smoke.py -v
-```
-Sau đó cập nhật kết quả thật từ `M1_vn_proxy_baseline.json`, `M1_visdrone_b0.json`, `lpd/audit_report.json` và `lpr/audit_report.json` vào [STATUS.md](../../../STATUS.md).
+### 7.4. Lệnh Xác minh Cứng — Layer 6 (`./ops/verify.sh` & CI) + Layer 7 (`AGENTS.md`) + Benchmark Gate
+1. **Fast Feedback Loop (< 30s, chạy tại local & trên `.github/workflows/ci.yml` mọi push/PR):**
+   ```bash
+   ./ops/verify.sh
+   # Bên trong chạy tuần tự với set -euo pipefail:
+   #   1) ruff format --check .
+   #   2) ruff check .                  # gồm cả TID251 AGPL & cv2.imshow boundary
+   #   3) mypy src/traffic_vn           # strict = true
+   #   4) pytest tests/unit -q          # gồm hypothesis properties & real-fixture contracts
+   ```
+2. **Layer 7 (`AGENTS.md` tối giản `<= 30` dòng):** Chỉ ghi lệnh `./ops/verify.sh`, bố cục thư mục và nguyên tắc không thể cơ học hóa (không bịa số `STATUS.md`, không trộn dataset Kaggle ngoài allowlist); **cấm** lặp lại rule đã được `ruff`/`mypy`/`pytest` kiểm tra.
+3. **Data QA & M1 Benchmark Exit Gate (chạy trên máy đích RTX 5060 sau khi tải data):**
+   ```bash
+   .venv/bin/python -m traffic_vn.data_centric.qa_gate --all
+   .venv/bin/python eval/check_detector_parity.py
+   .venv/bin/python eval/proxy_metrics.py --out-json eval/results/M1_vn_proxy_baseline.json
+   .venv/bin/python eval/bench_visdrone_b0.py --out-json eval/results/M1_visdrone_b0.json
+   .venv/bin/pytest tests/integration/test_m1_smoke.py -v
+   ```
+   Sau đó cập nhật kết quả thật từ `M1_vn_proxy_baseline.json`, `M1_visdrone_b0.json`, `lpd/audit_report.json` và `lpr/audit_report.json` vào [STATUS.md](../../../STATUS.md).
 
 ---
 

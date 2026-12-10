@@ -63,8 +63,9 @@ flowchart LR
 > *Lưu ý: Repo đang ở trạng thái **`M0 Complete + M1 Spec Ready`**; mã nguồn Python `src/`, `eval/`, `ops/` sẽ được dựng từ `M1` theo bản spec [`docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md`](./docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md).*
 
 ```bash
-# M1 (Sắp tới): Tạo môi trường uv ghim Python 3.12 (tương thích RTX 5060 sm_120)
-uv sync --python 3.12
+# M1 (Sắp tới): Tạo môi trường uv ghim Python 3.12 (tương thích RTX 5060 sm_120) & chạy cổng verify 7 lớp
+uv sync --python 3.12 --extra gpu
+./ops/verify.sh
 
 # M1: Tải video mẫu HD/4K từ VID_1908 và 2 dataset LPD + LPR đã khóa trên Kaggle
 .venv/bin/python -m traffic_vn.data_centric.fetch_datasets --profile m1-smoke
