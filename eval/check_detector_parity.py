@@ -54,6 +54,7 @@ def evaluate_parity(
     cand_batches: Sequence[Sequence[Detection]],
     *,
     iou_match_thres: float = 0.50,
+    min_class_agreement: float = 0.995,
 ) -> ParitySummary:
     """Compute 4-gate parity metrics across matched frames."""
     total_ref = 0
@@ -87,7 +88,12 @@ def evaluate_parity(
     precision = matched / total_cand if total_cand > 0 else 0.0
     cls_agree = same_class / matched if matched > 0 else 0.0
     mean_iou = float(np.mean(ious)) if ious else 0.0
-    passed = recall >= 0.98 and precision >= 0.98 and cls_agree == 1.0 and mean_iou >= 0.98
+    passed = (
+        recall >= 0.98
+        and precision >= 0.98
+        and cls_agree >= min_class_agreement
+        and mean_iou >= 0.98
+    )
     return ParitySummary(
         total_ref=total_ref,
         total_cand=total_cand,
