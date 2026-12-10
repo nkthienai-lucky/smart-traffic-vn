@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -65,20 +66,49 @@ def decode_yolo_onnx_output(
     conf_floor: float = 0.10,
     iou_thres: float = 0.70,
     max_det: int = 500,
+    class_mode: Literal["auto", "coco", "canonical"] = "auto",
     logger: StructuredLogger | None = None,
 ) -> list[Detection]:
-    """Decode single-frame (84, 8400) YOLO ONNX head output into canonical Detections."""
+    """Decode (84, 8400) COCO or (10, 8400) canonical YOLO ONNX output into Detections."""
     arr = np.asarray(raw_output, dtype=np.float32)
     if arr.ndim == 3 and arr.shape[0] == 1:
         arr = arr[0]
-    if arr.ndim != 2 or arr.shape[0] < 12:
+    if arr.ndim != 2:
         raise AppError(
             ErrorCode.CV_MODEL_001,
             f"Unexpected ONNX output tensor shape {raw_output.shape}",
         )
 
-    preds = arr.T  # (8400, 84)
-    cls_scores = preds[:, 4 + _CANONICAL_COCO_COLS]  # (8400, 6)
+    num_channels = arr.shape[0]
+    if class_mode == "auto":
+        if num_channels == 10:
+            resolved_mode: Literal["coco", "canonical"] = "canonical"
+        elif num_channels == 84:
+            resolved_mode = "coco"
+        else:
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"Unsupported YOLO ONNX channel count {num_channels} (expected 10 or 84)",
+            )
+    elif class_mode == "canonical":
+        if num_channels != 10:
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"class_mode='canonical' requires 10 channels (4+6), got {num_channels}",
+            )
+        resolved_mode = "canonical"
+    else:
+        if num_channels != 84:
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"class_mode='coco' requires 84 channels (4+80), got {num_channels}",
+            )
+        resolved_mode = "coco"
+
+    preds = arr.T  # (8400, C+4)
+    cls_scores = (
+        preds[:, 4:10] if resolved_mode == "canonical" else preds[:, 4 + _CANONICAL_COCO_COLS]
+    )
     cls_ids = np.argmax(cls_scores, axis=1)
     confs = cls_scores[np.arange(len(preds)), cls_ids]
 
@@ -147,6 +177,7 @@ class OnnxNanoDetector:
         conf_floor: float = 0.10,
         iou_thres: float = 0.70,
         max_det: int = 500,
+        class_mode: Literal["auto", "coco", "canonical"] = "auto",
         logger: StructuredLogger | None = None,
     ) -> None:
         self._onnx_path = Path(onnx_path)
@@ -154,6 +185,7 @@ class OnnxNanoDetector:
         self._conf_floor = conf_floor
         self._iou_thres = iou_thres
         self._max_det = max_det
+        self._class_mode: Literal["auto", "coco", "canonical"] = class_mode
         self._logger = logger or get_logger("onnx_nano_detector")
 
         self._param_count = count_onnx_params(self._onnx_path)
@@ -223,6 +255,7 @@ class OnnxNanoDetector:
                         conf_floor=self._conf_floor,
                         iou_thres=self._iou_thres,
                         max_det=self._max_det,
+                        class_mode=self._class_mode,
                         logger=self._logger,
                     )
                 )
@@ -248,6 +281,7 @@ class OnnxNanoDetector:
                     conf_floor=self._conf_floor,
                     iou_thres=self._iou_thres,
                     max_det=self._max_det,
+                    class_mode=self._class_mode,
                     logger=self._logger,
                 )
             )

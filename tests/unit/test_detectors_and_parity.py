@@ -123,3 +123,34 @@ def test_four_gate_parity_pass_and_fail() -> None:
     bad = evaluate_parity([[d1]], [[d_wrong_cls]])
     assert not bad.passed
     assert bad.class_agreement == 0.0
+
+
+def test_onnx_decode_canonical_6class_tensor_and_mismatch_error() -> None:
+    tensor = np.zeros((1, 10, 8400), dtype=np.float32)
+    tensor[0, :4, 0] = [320.0, 320.0, 60.0, 80.0]
+    tensor[0, 4 + 0, 0] = 0.91  # canonical 0 -> motorbike
+    tensor[0, :4, 1] = [100.0, 200.0, 80.0, 60.0]
+    tensor[0, 4 + 2, 1] = 0.77  # canonical 2 -> bus
+
+    dets = decode_yolo_onnx_output(
+        tensor,
+        orig_wh=(640, 640),
+        scale=1.0,
+        pad_left=0.0,
+        pad_top=0.0,
+        class_mode="auto",
+    )
+    assert len(dets) == 2
+    assert (dets[0].class_id, dets[0].class_name) == (0, "motorbike")
+    assert (dets[1].class_id, dets[1].class_name) == (2, "bus")
+
+    with pytest.raises(AppError) as err:
+        decode_yolo_onnx_output(
+            tensor,
+            orig_wh=(640, 640),
+            scale=1.0,
+            pad_left=0.0,
+            pad_top=0.0,
+            class_mode="coco",
+        )
+    assert err.value.code == ErrorCode.CV_MODEL_001

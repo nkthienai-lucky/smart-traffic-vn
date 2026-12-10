@@ -5,11 +5,12 @@ from __future__ import annotations
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from ultralytics import YOLO  # type: ignore[attr-defined]
 
-from traffic_vn.data_centric.taxonomy import COCO_TO_CANONICAL
+from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES, COCO_TO_CANONICAL
 from traffic_vn.detectors.base import sanitize_raw_detections
 from traffic_vn.detectors.budget import check_nano_budget
 from traffic_vn.errors import AppError, ErrorCode
@@ -29,6 +30,7 @@ class YOLO11nDetector:
         conf_floor: float = 0.10,
         iou_thres: float = 0.70,
         max_det: int = 500,
+        class_mode: Literal["auto", "coco", "canonical"] = "auto",
         logger: StructuredLogger | None = None,
     ) -> None:
         self._weights = Path(weights)
@@ -53,6 +55,26 @@ class YOLO11nDetector:
             raise AppError(ErrorCode.CV_MODEL_001, "Ultralytics YOLO instance missing .model")
         self._param_count = sum(int(p.numel()) for p in inner.parameters())
         check_nano_budget(self._param_count)
+
+        names = getattr(self._model, "names", None) or {}
+        num_names = len(names)
+        if class_mode == "auto":
+            if num_names == len(CANONICAL_CLASSES):
+                resolved_mode: Literal["coco", "canonical"] = "canonical"
+            elif num_names == 80:
+                resolved_mode = "coco"
+            else:
+                raise AppError(
+                    ErrorCode.CV_MODEL_001,
+                    f"Unsupported YOLO class count {num_names} for auto class_mode",
+                )
+        else:
+            resolved_mode = class_mode
+        self._class_map: dict[int, int] = (
+            {i: i for i in CANONICAL_CLASSES}
+            if resolved_mode == "canonical"
+            else dict(COCO_TO_CANONICAL)
+        )
 
     @property
     def model_name(self) -> str:
@@ -84,7 +106,7 @@ class YOLO11nDetector:
         keep_confs: list[float] = []
         keep_cids: list[int] = []
         for box, conf, raw_cls in zip(xyxy_all, conf_all, cls_all, strict=True):
-            mapped = COCO_TO_CANONICAL.get(int(raw_cls))
+            mapped = self._class_map.get(int(raw_cls))
             if mapped is None:
                 continue
             keep_boxes.append(box)
