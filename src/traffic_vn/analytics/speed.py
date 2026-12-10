@@ -106,10 +106,11 @@ class SlidingWindowSpeedEstimator:
         if bool(np.any(valid)):
             dx = x_arr[None, :] - x_arr[:, None]
             dy = y_arr[None, :] - y_arr[:, None]
-            dists = np.hypot(dx[valid], dy[valid])
-            speeds_kmh = (dists / (dt_mat[valid] / 1000.0)) * 3.6
-            finite_speeds = speeds_kmh[np.isfinite(speeds_kmh)]
-            if finite_speeds.size == 0:
+            dt_s = dt_mat[valid] / 1000.0
+            vx = dx[valid] / dt_s
+            vy = dy[valid] / dt_s
+            finite_mask = np.isfinite(vx) & np.isfinite(vy)
+            if not bool(np.any(finite_mask)):
                 return SpeedSample(
                     track_id=tid,
                     frame_idx=track.frame_idx,
@@ -120,7 +121,9 @@ class SlidingWindowSpeedEstimator:
                     speed_kmh=None,
                     rejected_reason="implausible_speed",
                 )
-            median_kmh = float(np.median(finite_speeds))
+            med_vx = float(np.median(vx[finite_mask]))
+            med_vy = float(np.median(vy[finite_mask]))
+            median_kmh = float(np.hypot(med_vx, med_vy) * 3.6)
         else:
             dt_ms = float(t_arr[-1] - t_arr[0])
             if dt_ms <= 0.0:

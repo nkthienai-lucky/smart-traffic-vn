@@ -58,7 +58,11 @@ class LprCascade:
         exited = self._voter.prune_stale_tracks(
             active_track_ids, cam_id=self._cam_id, frame_id=frame_idx
         )
-        self._trigger.prune_stale_tracks(active_track_ids)
+        self._trigger.prune_stale_tracks(
+            active_track_ids,
+            frame_idx=frame_idx,
+            grace_frames=self._v_cfg.stale_grace_frames,
+        )
         for ex in exited:
             self.total_exited_tracks += 1
             if ex.status == "CONFIRMED":
@@ -110,6 +114,8 @@ class LprCascade:
                 corners = plate.corners_px
                 if corners is None:
                     bx1, by1, bx2, by2 = plate.xyxy
+                    if (bx2 - bx1) * (by2 - by1) < self._v_cfg.min_plate_area_px:
+                        continue
                     corners = ((bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2))
                 try:
                     warped = warp_plate_4corner(

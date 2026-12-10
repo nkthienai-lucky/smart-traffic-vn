@@ -321,3 +321,36 @@ def test_wrong_lane_overspeed_and_illegal_stop_with_anti_fa_and_pruning() -> Non
     assert engine.speed_estimator.active_track_buffer_count() == 0
     assert engine.line_counter.active_track_buffer_count() == 0
     assert engine.violation_fsm.active_track_buffer_count() == 0
+
+
+def test_person_excluded_from_flow_counting_and_vehicle_violations() -> None:
+    cfg = _make_topdown_config().model_copy(
+        update={
+            "lane_zones": [
+                LaneZoneConfig(
+                    zone_id="car_only",
+                    polygon_norm=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+                    allowed_classes=(1, 2, 3),
+                    allowed_direction_world=(0.0, 1.0),
+                    speed_limit_kmh=25.0,
+                )
+            ]
+        }
+    )
+    engine = TrafficAnalyticsEngine(cfg, frame_width=1000, frame_height=1000)
+    all_flow = []
+    all_vios = []
+    # Fast upward person inside car-only lane -> excluded from flow and violations
+    for f in range(10):
+        ts = f * 100
+        y_px = 900.0 - f * 70.0
+        res = engine.process_frame(
+            [_track(99, cx=500.0, bottom_y=y_px, class_id=5, frame_idx=f, ts_ms=ts)],
+            frame_idx=f,
+            ts_ms=ts,
+        )
+        all_flow.extend(res.new_flow_events)
+        all_vios.extend(res.new_violations)
+
+    assert all_flow == []
+    assert all_vios == []

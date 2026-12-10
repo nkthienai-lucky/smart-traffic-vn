@@ -9,7 +9,11 @@ import numpy as np
 import pytest
 
 from eval.check_detector_parity import evaluate_parity
-from traffic_vn.detectors.base import sanitize_raw_detections, validate_detections
+from traffic_vn.detectors.base import (
+    postprocess_traffic_detections,
+    sanitize_raw_detections,
+    validate_detections,
+)
 from traffic_vn.detectors.budget import check_nano_budget
 from traffic_vn.detectors.onnx_adapter import decode_yolo_onnx_output, letterbox_square
 from traffic_vn.errors import AppError, ErrorCode
@@ -173,3 +177,40 @@ def test_onnx_decode_canonical_6class_tensor_and_mismatch_error() -> None:
             class_mode="coco",
         )
     assert err.value.code == ErrorCode.CV_MODEL_001
+
+
+def test_class_aware_nms_and_traffic_postprocess_dedup_and_rider_suppression() -> None:
+    # 1. Class-aware NMS: high-conf person overlapping motorbike must NOT suppress motorbike.
+    tensor = np.zeros((1, 10, 8400), dtype=np.float32)
+    tensor[0, :4, 0] = [300.0, 300.0, 80.0, 140.0]
+    tensor[0, 4 + 5, 0] = 0.90  # person (higher conf)
+    tensor[0, :4, 1] = [300.0, 320.0, 76.0, 120.0]
+    tensor[0, 4 + 0, 1] = 0.78  # motorbike (lower conf, IoU > 0.70 with person)
+    raw_dets = decode_yolo_onnx_output(
+        tensor, orig_wh=(640, 640), scale=1.0, pad_left=0.0, pad_top=0.0, iou_thres=0.45
+    )
+    assert sorted(int(d.class_id) for d in raw_dets) == [0, 5]
+
+    # 2. Traffic post-processing:
+    # - Nested same-class motorbike [rider+bike] vs [bike-only] (IoMin=1.0, IoU~0.44) -> keep 1
+    # - Cross-vehicle car vs truck overlap -> keep higher-conf car
+    # - Seated rider suppressed, sidewalk pedestrian kept
+    outer_moto = Detection(
+        xyxy=(100.0, 100.0, 180.0, 260.0), conf=0.80, class_id=0, class_name="motorbike"
+    )
+    inner_moto = Detection(
+        xyxy=(108.0, 170.0, 172.0, 256.0), conf=0.65, class_id=0, class_name="motorbike"
+    )
+    rider = Detection(xyxy=(110.0, 102.0, 170.0, 220.0), conf=0.88, class_id=5, class_name="person")
+    ped = Detection(xyxy=(420.0, 180.0, 455.0, 280.0), conf=0.82, class_id=5, class_name="person")
+    car = Detection(xyxy=(240.0, 200.0, 380.0, 320.0), conf=0.85, class_id=1, class_name="car")
+    dup_truck = Detection(
+        xyxy=(245.0, 204.0, 376.0, 316.0), conf=0.62, class_id=3, class_name="truck"
+    )
+
+    cleaned = postprocess_traffic_detections([outer_moto, inner_moto, rider, ped, car, dup_truck])
+    assert sorted((int(d.class_id), round(d.conf, 2)) for d in cleaned) == [
+        (0, 0.80),
+        (1, 0.85),
+        (5, 0.82),
+    ]

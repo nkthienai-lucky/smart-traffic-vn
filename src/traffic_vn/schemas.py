@@ -219,7 +219,7 @@ class PerspectiveTrackerConfig(_StrictModel):
     """Configuration for Perspective-Aware C-BIoU + NSA Kalman tracker."""
 
     high_conf: ConfScore = 0.55
-    conf_low: ConfScore = 0.15
+    conf_low: ConfScore = 0.20
     activation_thres: ConfScore = 0.55
     min_consecutive_frames: PositiveInt = 3
     lost_track_buffer_sec: PositiveFloat = 2.0
@@ -230,6 +230,10 @@ class PerspectiveTrackerConfig(_StrictModel):
     min_biou_s2: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.15
     min_biou_s3: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.20
     size_ratio_max: Annotated[float, Field(ge=1.0, allow_inf_nan=False)] | None = 2.5
+    spawn_overlap_iou_max: ConfScore = 0.45
+    dup_track_iou_thres: ConfScore = 0.50
+    dup_track_nested_iou: ConfScore = 0.35
+    dup_track_nested_iomin: ConfScore = 0.85
     perspective_enabled: bool = True
     y_horizon: NormalizedCoord = 0.15
     y_near: NormalizedCoord = 0.95
@@ -347,10 +351,10 @@ class LprTriggerConfig(_StrictModel):
     eligible_class_ids: tuple[CanonicalClassId, ...] = (0, 1, 2, 3)
     roi_x_min: NormalizedCoord = 0.02
     roi_x_max: NormalizedCoord = 0.98
-    roi_y_min: NormalizedCoord = 0.28
-    roi_y_max: NormalizedCoord = 0.98
-    min_moto_w_px: PositiveFloat = 24.0
-    min_moto_h_px: PositiveFloat = 36.0
+    roi_y_min: NormalizedCoord = 0.40
+    roi_y_max: NormalizedCoord = 0.995
+    min_moto_w_px: PositiveFloat = 40.0
+    min_moto_h_px: PositiveFloat = 52.0
     min_moto_w_frac: Annotated[float, Field(ge=0.0, le=0.5, allow_inf_nan=False)] = 0.022
     min_moto_h_frac: Annotated[float, Field(ge=0.0, le=0.5, allow_inf_nan=False)] = 0.032
     min_four_wheel_w_px: PositiveFloat = 48.0
@@ -358,7 +362,7 @@ class LprTriggerConfig(_StrictModel):
     min_four_wheel_w_frac: Annotated[float, Field(ge=0.0, le=0.5, allow_inf_nan=False)] = 0.045
     min_four_wheel_h_frac: Annotated[float, Field(ge=0.0, le=0.5, allow_inf_nan=False)] = 0.035
     min_crop_sharpness: NonNegativeFloat = 15.0
-    cooldown_frames: NonNegativeInt = 4
+    cooldown_frames: NonNegativeInt = 2
     max_lpr_attempts: PositiveInt = 7
 
 
@@ -366,9 +370,10 @@ class TemporalVotingConfig(_StrictModel):
     """Quality-weighted temporal plate voting & hysteresis lock parameters."""
 
     min_valid_votes: PositiveInt = 3
-    min_lock_weight: PositiveFloat = 1.6
+    min_lock_weight: PositiveFloat = 1.1
     consensus_min: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.65
     max_lpr_attempts: PositiveInt = 7
+    stale_grace_frames: NonNegativeInt = 60
     crop_pad_frac: Annotated[float, Field(ge=0.0, le=0.35, allow_inf_nan=False)] = 0.08
     min_plate_area_px: PositiveFloat = 64.0
 
@@ -412,6 +417,7 @@ class CountingLineConfig(_StrictModel):
     p2_norm: CornerPair
     in_label: str = Field(default="in", min_length=1)
     out_label: str = Field(default="out", min_length=1)
+    countable_classes: tuple[CanonicalClassId, ...] = Field(default=(0, 1, 2, 3, 4), min_length=1)
     cooldown_sec: FinitePositiveFloat = 3.0
     min_step_px: FiniteNonNegativeFloat = 1.0
 
@@ -500,6 +506,12 @@ class ViolationRulesConfig(_StrictModel):
     illegal_stop_min_frames: PositiveInt = 5
     overspeed_tolerance_kmh: FiniteNonNegativeFloat = 5.0
     overspeed_min_frames: PositiveInt = 5
+    overspeed_applicable_classes: tuple[CanonicalClassId, ...] = Field(
+        default=(0, 1, 2, 3), min_length=1
+    )
+    lane_applicable_classes: tuple[CanonicalClassId, ...] = Field(
+        default=(0, 1, 2, 3, 4), min_length=1
+    )
     suspect_grace_misses: NonNegativeInt = 1
     resolve_grace_frames: PositiveInt = 5
 

@@ -170,51 +170,52 @@ class ViolationFSM:
                 lane for lane in self._lanes if point_in_polygon(foot_px, lane.poly_px)
             ]
 
-            # Evaluate lane rules (WRONG_WAY and WRONG_LANE).
-            for lane in containing_lanes:
-                # Rule 1: WRONG_WAY
-                if lane.unit_dir is not None:
-                    ww_key: FsmKey = (tid, "WRONG_WAY", lane.cfg.zone_id)
-                    seen_keys_this_frame.add(ww_key)
-                    matched, evidence = self._check_wrong_way(tid, ts_ms, lane.unit_dir)
+            # Evaluate lane rules (WRONG_WAY and WRONG_LANE) only for vehicle classes.
+            if tr.class_id in self._rules.lane_applicable_classes:
+                for lane in containing_lanes:
+                    # Rule 1: WRONG_WAY
+                    if lane.unit_dir is not None:
+                        ww_key: FsmKey = (tid, "WRONG_WAY", lane.cfg.zone_id)
+                        seen_keys_this_frame.add(ww_key)
+                        matched, evidence = self._check_wrong_way(tid, ts_ms, lane.unit_dir)
+                        self._step_entry(
+                            key=ww_key,
+                            matched=matched,
+                            evidence=evidence,
+                            track=tr,
+                            world_xy=world_xy,
+                            speed_kmh=speed_kmh,
+                            plate_text=plate_text,
+                            min_frames=self._rules.wrong_way_min_frames,
+                            min_duration_sec=0.0,
+                            frame_idx=frame_idx,
+                            ts_ms=ts_ms,
+                            out_events=new_events,
+                            out_states=frame_states,
+                        )
+
+                    # Rule 2: WRONG_LANE
+                    wl_key: FsmKey = (tid, "WRONG_LANE", lane.cfg.zone_id)
+                    seen_keys_this_frame.add(wl_key)
+                    wl_matched = tr.class_id not in lane.cfg.allowed_classes
                     self._step_entry(
-                        key=ww_key,
-                        matched=matched,
-                        evidence=evidence,
+                        key=wl_key,
+                        matched=wl_matched,
+                        evidence={
+                            "zone_id": lane.cfg.zone_id,
+                            "allowed_classes": list(lane.cfg.allowed_classes),
+                        },
                         track=tr,
                         world_xy=world_xy,
                         speed_kmh=speed_kmh,
                         plate_text=plate_text,
-                        min_frames=self._rules.wrong_way_min_frames,
-                        min_duration_sec=0.0,
+                        min_frames=self._rules.wrong_lane_min_frames,
+                        min_duration_sec=self._rules.wrong_lane_min_sec,
                         frame_idx=frame_idx,
                         ts_ms=ts_ms,
                         out_events=new_events,
                         out_states=frame_states,
                     )
-
-                # Rule 2: WRONG_LANE
-                wl_key: FsmKey = (tid, "WRONG_LANE", lane.cfg.zone_id)
-                seen_keys_this_frame.add(wl_key)
-                wl_matched = tr.class_id not in lane.cfg.allowed_classes
-                self._step_entry(
-                    key=wl_key,
-                    matched=wl_matched,
-                    evidence={
-                        "zone_id": lane.cfg.zone_id,
-                        "allowed_classes": list(lane.cfg.allowed_classes),
-                    },
-                    track=tr,
-                    world_xy=world_xy,
-                    speed_kmh=speed_kmh,
-                    plate_text=plate_text,
-                    min_frames=self._rules.wrong_lane_min_frames,
-                    min_duration_sec=self._rules.wrong_lane_min_sec,
-                    frame_idx=frame_idx,
-                    ts_ms=ts_ms,
-                    out_events=new_events,
-                    out_states=frame_states,
-                )
 
             # Rule 3: ILLEGAL_STOP
             for ns_zone in self._no_stop_zones:
@@ -247,38 +248,39 @@ class ViolationFSM:
                     out_states=frame_states,
                 )
 
-            # Rule 4: OVERSPEED (single rule per track_id across lanes)
-            os_key: FsmKey = (tid, "OVERSPEED", "overspeed")
-            seen_keys_this_frame.add(os_key)
-            lane_limits = [
-                float(lane.cfg.speed_limit_kmh)
-                for lane in containing_lanes
-                if lane.cfg.speed_limit_kmh is not None
-            ]
-            eff_limit = (
-                min(lane_limits) if lane_limits else float(self._cfg.default_speed_limit_kmh)
-            )
-            os_matched = speed_kmh is not None and speed_kmh > eff_limit + float(
-                self._rules.overspeed_tolerance_kmh
-            )
-            self._step_entry(
-                key=os_key,
-                matched=os_matched,
-                evidence={
-                    "speed_limit_kmh": eff_limit,
-                    "tolerance_kmh": self._rules.overspeed_tolerance_kmh,
-                },
-                track=tr,
-                world_xy=world_xy,
-                speed_kmh=speed_kmh,
-                plate_text=plate_text,
-                min_frames=self._rules.overspeed_min_frames,
-                min_duration_sec=0.0,
-                frame_idx=frame_idx,
-                ts_ms=ts_ms,
-                out_events=new_events,
-                out_states=frame_states,
-            )
+            # Rule 4: OVERSPEED (single rule per track_id for motorized vehicle classes only)
+            if tr.class_id in self._rules.overspeed_applicable_classes:
+                os_key: FsmKey = (tid, "OVERSPEED", "overspeed")
+                seen_keys_this_frame.add(os_key)
+                lane_limits = [
+                    float(lane.cfg.speed_limit_kmh)
+                    for lane in containing_lanes
+                    if lane.cfg.speed_limit_kmh is not None
+                ]
+                eff_limit = (
+                    min(lane_limits) if lane_limits else float(self._cfg.default_speed_limit_kmh)
+                )
+                os_matched = speed_kmh is not None and speed_kmh > eff_limit + float(
+                    self._rules.overspeed_tolerance_kmh
+                )
+                self._step_entry(
+                    key=os_key,
+                    matched=os_matched,
+                    evidence={
+                        "speed_limit_kmh": eff_limit,
+                        "tolerance_kmh": self._rules.overspeed_tolerance_kmh,
+                    },
+                    track=tr,
+                    world_xy=world_xy,
+                    speed_kmh=speed_kmh,
+                    plate_text=plate_text,
+                    min_frames=self._rules.overspeed_min_frames,
+                    min_duration_sec=0.0,
+                    frame_idx=frame_idx,
+                    ts_ms=ts_ms,
+                    out_events=new_events,
+                    out_states=frame_states,
+                )
 
         # Any active track entry not evaluated on this observed frame gets a miss step.
         active_observed_ids = {int(tr.track_id) for tr in tracks if tr.time_since_update == 0}

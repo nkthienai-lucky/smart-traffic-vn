@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 from onnx import TensorProto, helper
 
+from traffic_vn.analytics.homography import load_camera_config
 from traffic_vn.api.app import create_app
 from traffic_vn.errors import ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, scrub_secrets
@@ -24,10 +25,15 @@ from traffic_vn.runtime.backends import (
     normalize_tensor_shape,
 )
 from traffic_vn.runtime.ingest import FFmpegVideoSource
-from traffic_vn.runtime.pipeline import LiveFrameHub
+from traffic_vn.runtime.pipeline import LiveFrameHub, draw_hud_overlay
 from traffic_vn.runtime.rerun_sink import RerunTrafficSink
 from traffic_vn.runtime.storage import SQLiteEventStore
-from traffic_vn.schemas import AnalyticsFrameResult, TelemetrySnapshot
+from traffic_vn.schemas import (
+    AnalyticsFrameResult,
+    TelemetrySnapshot,
+    TrackPlateState,
+    TrackState,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -216,5 +222,69 @@ def test_ws_live_slow_client_drop_logs_cv_api_001(
             ws.receive_text()
         captured = capsys.readouterr().out
         assert ErrorCode.CV_API_001.value in captured
+    finally:
+        store.close()
+
+
+def test_draw_hud_overlay_4k_downscales_to_1280_and_plates_api_returns_total(
+    tmp_path: Path,
+) -> None:
+    cam_cfg = load_camera_config(_REPO_ROOT / "configs/cameras/vid2107_113031.yaml")
+    frame_4k = np.zeros((2160, 3840, 3), dtype=np.uint8)
+    tracks = [
+        TrackState(
+            track_id=10,
+            frame_idx=5,
+            ts_ms=166,
+            xyxy=(1200.0, 800.0, 1500.0, 1200.0),
+            conf=0.9,
+            class_id=1,
+            age_frames=10,
+            time_since_update=0,
+        )
+    ]
+    plates = {
+        10: TrackPlateState(
+            track_id=10,
+            status="CONFIRMED",
+            plate_text="30F96206",
+            conf=0.99,
+            valid_votes=3,
+            consensus_ratio=1.0,
+            locked=True,
+        )
+    }
+    analytics = AnalyticsFrameResult(
+        camera_id=cam_cfg.camera_id,
+        frame_idx=5,
+        ts_ms=166,
+        speeds={},
+        new_flow_events=[],
+        new_violations=[],
+        plate_updates=[],
+        flow_totals={"main_line": {"away_from_cam": {"car": 2}}},
+        active_fsm_states={"t10:OVERSPEED:overspeed": "CONFIRMED"},
+    )
+    hud = draw_hud_overlay(
+        frame_4k,
+        camera_cfg=cam_cfg,
+        tracks=tracks,
+        plate_states=plates,
+        analytics=analytics,
+        fps=55.0,
+        did_detect=True,
+    )
+    assert hud.shape == (720, 1280, 3)
+
+    store = SQLiteEventStore(tmp_path / "plates_total.db")
+    try:
+        store.upsert_confirmed_plates(cam_cfg.camera_id, plates, frame_idx=5)
+        app = create_app(store, camera_id=cam_cfg.camera_id)
+        client = TestClient(app)
+        resp = client.get("/api/v1/plates?limit=10")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total"] == 1
+        assert len(body["items"]) == 1
     finally:
         store.close()

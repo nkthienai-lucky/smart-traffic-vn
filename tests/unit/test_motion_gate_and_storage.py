@@ -238,4 +238,5 @@ def test_lpr_cascade_prune_stale_tracks_works_on_skipped_frames(tmp_path: Path) 
 
     cascade._voter.record_attempt(42, cam_id="unit_cam", frame_id=1)
     assert 42 in cascade.prune_stale_tracks({42}, frame_idx=2)
-    assert cascade.prune_stale_tracks(set(), frame_idx=3) == {}
+    assert 42 in cascade.prune_stale_tracks(set(), frame_idx=3)  # retained during grace window
+    assert cascade.prune_stale_tracks(set(), frame_idx=65) == {}  # evicted after >60 grace frames

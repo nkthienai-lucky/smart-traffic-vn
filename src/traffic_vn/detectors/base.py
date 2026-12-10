@@ -144,3 +144,100 @@ def sanitize_raw_detections(
             context={"filtered_count": invalid_count, "frame_wh": [frame_w, frame_h]},
         )
     return valid
+
+
+_VEHICLE_CLASSES: frozenset[int] = frozenset({0, 1, 2, 3, 4})
+_BIKE_CLASSES: frozenset[int] = frozenset({0, 4})
+
+
+def box_iou_and_iomin(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> tuple[float, float]:
+    """Compute `(IoU, IoMin)` where `IoMin = inter / min(area_a, area_b)`."""
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return (0.0, 0.0)
+    area_a = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+    union = max(1e-6, area_a + area_b - inter)
+    min_area = max(1e-6, min(area_a, area_b))
+    return (inter / union, inter / min_area)
+
+
+def postprocess_traffic_detections(
+    detections: Sequence[Detection],
+    *,
+    same_class_iou_thres: float = 0.45,
+    nested_iou_thres: float = 0.35,
+    nested_iomin_thres: float = 0.80,
+    cross_vehicle_iou_thres: float = 0.50,
+    cross_vehicle_nested_iou: float = 0.40,
+    cross_vehicle_nested_iomin: float = 0.85,
+    suppress_riders: bool = True,
+    rider_min_bike_conf: float = 0.25,
+) -> list[Detection]:
+    """Deduplicate nested/cross-vehicle boxes and suppress motorbike-seated rider boxes."""
+    if not detections:
+        return []
+
+    sorted_dets = sorted(detections, key=lambda d: d.conf, reverse=True)
+    kept: list[Detection] = []
+    for cand in sorted_dets:
+        c_cid = int(cand.class_id)
+        suppressed = False
+        for existing in kept:
+            e_cid = int(existing.class_id)
+            iou, iomin = box_iou_and_iomin(cand.xyxy, existing.xyxy)
+            if c_cid == e_cid:
+                if iou >= same_class_iou_thres or (
+                    iou >= nested_iou_thres and iomin >= nested_iomin_thres
+                ):
+                    suppressed = True
+                    break
+            elif (
+                c_cid in _VEHICLE_CLASSES
+                and e_cid in _VEHICLE_CLASSES
+                and (
+                    iou >= cross_vehicle_iou_thres
+                    or (iou >= cross_vehicle_nested_iou and iomin >= cross_vehicle_nested_iomin)
+                )
+            ):
+                suppressed = True
+                break
+        if not suppressed:
+            kept.append(cand)
+
+    if not suppress_riders:
+        return kept
+
+    bikes = [d for d in kept if int(d.class_id) in _BIKE_CLASSES and d.conf >= rider_min_bike_conf]
+    if not bikes:
+        return kept
+
+    final_dets: list[Detection] = []
+    for det in kept:
+        if int(det.class_id) != 5:
+            final_dets.append(det)
+            continue
+        p_cx = 0.5 * (det.xyxy[0] + det.xyxy[2])
+        p_w = max(1.0, det.xyxy[2] - det.xyxy[0])
+        p_y2 = det.xyxy[3]
+        is_rider = False
+        for bike in bikes:
+            iou, iomin = box_iou_and_iomin(det.xyxy, bike.xyxy)
+            if iou < 0.20 and iomin < 0.45:
+                continue
+            m_cx = 0.5 * (bike.xyxy[0] + bike.xyxy[2])
+            m_w = max(1.0, bike.xyxy[2] - bike.xyxy[0])
+            m_h = max(1.0, bike.xyxy[3] - bike.xyxy[1])
+            if abs(p_cx - m_cx) <= 0.60 * max(m_w, p_w) and p_y2 <= bike.xyxy[3] + 0.15 * m_h:
+                is_rider = True
+                break
+        if not is_rider:
+            final_dets.append(det)
+    return final_dets

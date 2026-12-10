@@ -10,6 +10,7 @@ from typing import Protocol, runtime_checkable
 import numpy as np
 
 from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES
+from traffic_vn.detectors.base import box_iou_and_iomin
 from traffic_vn.schemas import CanonicalClassId, Detection, PerspectiveTrackerConfig, TrackState
 from traffic_vn.tracking.cbiou import linear_match
 from traffic_vn.tracking.kalman_nsa import KalmanConfig, ScaleProportionalKalman
@@ -396,12 +397,49 @@ class PerspectiveCBIoUTracker:
                 if trk.confirmed or trk.time_since_update == 0:
                     next_tracks.append(trk)
 
+            # Deduplicate active confirmed tracks (nested / converged duplicates).
+            active_confirmed = [
+                (idx, trk, ScaleProportionalKalman.mean_to_xyxy(trk.mean, frame_wh))
+                for idx, trk in enumerate(next_tracks)
+                if trk.confirmed and trk.time_since_update == 0
+            ]
+            active_confirmed.sort(
+                key=lambda item: (item[1].hits, item[1].age_frames, item[1].conf),
+                reverse=True,
+            )
+            kept_confirmed_boxes: list[tuple[float, float, float, float]] = []
+            suppressed_idx: set[int] = set()
+            for idx, _trk, box in active_confirmed:
+                dup = False
+                for kept_box in kept_confirmed_boxes:
+                    iou, iomin = box_iou_and_iomin(box, kept_box)
+                    if iou >= self._cfg.dup_track_iou_thres or (
+                        iou >= self._cfg.dup_track_nested_iou
+                        and iomin >= self._cfg.dup_track_nested_iomin
+                    ):
+                        dup = True
+                        break
+                if dup:
+                    suppressed_idx.add(idx)
+                else:
+                    kept_confirmed_boxes.append(box)
+            if suppressed_idx:
+                next_tracks = [t for i, t in enumerate(next_tracks) if i not in suppressed_idx]
+
+            # Guard Stage 4 spawning against active confirmed boxes to stop nested dup births.
+            spawn_guard_boxes = list(kept_confirmed_boxes)
             for di in spawn_idx:
                 det = rem_high_dets[di]
                 if det.conf < self._cfg.activation_thres:
                     continue
+                if any(
+                    iou >= self._cfg.spawn_overlap_iou_max or (iou >= 0.35 and iomin >= 0.80)
+                    for iou, iomin in (box_iou_and_iomin(det.xyxy, gb) for gb in spawn_guard_boxes)
+                ):
+                    continue
                 meas = _xyxy_to_xc_yc_w_h(det.xyxy)
                 mean0, cov0 = self._kf.initiate(meas)
+                spawn_guard_boxes.append(det.xyxy)
                 next_tracks.append(
                     _Tracklet(
                         track_id=self._alloc_id(),

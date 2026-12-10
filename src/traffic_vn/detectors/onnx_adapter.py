@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from traffic_vn.detectors.base import sanitize_raw_detections
+from traffic_vn.detectors.base import postprocess_traffic_detections, sanitize_raw_detections
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, get_logger
 from traffic_vn.schemas import Detection
@@ -148,9 +148,10 @@ def decode_yolo_onnx_output(
 
     nms_boxes = np.stack([x1, y1, bw, bh], axis=1).tolist()
     nms_scores = kept_confs.astype(float).tolist()
-    indices_raw = cv2.dnn.NMSBoxes(
+    indices_raw = cv2.dnn.NMSBoxesBatched(
         nms_boxes,
         nms_scores,
+        kept_cids.astype(int).tolist(),
         score_threshold=conf_floor,
         nms_threshold=iou_thres,
     )
@@ -199,6 +200,7 @@ class OnnxNanoDetector:
         iou_thres: float = 0.70,
         max_det: int = 500,
         class_mode: Literal["auto", "coco", "canonical"] = "auto",
+        traffic_postprocess: bool = False,
         logger: StructuredLogger | None = None,
     ) -> None:
         from traffic_vn.runtime.backends import OnnxTensorRunner
@@ -217,6 +219,7 @@ class OnnxNanoDetector:
         self._iou_thres = iou_thres
         self._max_det = max_det
         self._class_mode: Literal["auto", "coco", "canonical"] = class_mode
+        self._traffic_postprocess = bool(traffic_postprocess)
         self._logger = logger or get_logger("onnx_nano_detector")
 
         if runner is not None:
@@ -278,19 +281,22 @@ class OnnxNanoDetector:
                 chw, scale, pad_l, pad_t = self._preprocess(frame)
                 batch = np.expand_dims(chw, axis=0)
                 raw = self._runner.infer(batch)
+                decoded = decode_yolo_onnx_output(
+                    raw[0],
+                    orig_wh=(w, h),
+                    scale=scale,
+                    pad_left=pad_l,
+                    pad_top=pad_t,
+                    conf_floor=self._conf_floor,
+                    iou_thres=self._iou_thres,
+                    max_det=self._max_det,
+                    class_mode=self._class_mode,
+                    logger=self._logger,
+                )
                 outputs.append(
-                    decode_yolo_onnx_output(
-                        raw[0],
-                        orig_wh=(w, h),
-                        scale=scale,
-                        pad_left=pad_l,
-                        pad_top=pad_t,
-                        conf_floor=self._conf_floor,
-                        iou_thres=self._iou_thres,
-                        max_det=self._max_det,
-                        class_mode=self._class_mode,
-                        logger=self._logger,
-                    )
+                    postprocess_traffic_detections(decoded, same_class_iou_thres=self._iou_thres)
+                    if self._traffic_postprocess
+                    else decoded
                 )
             return outputs
 
@@ -304,18 +310,21 @@ class OnnxNanoDetector:
         batch_arr = np.stack(batch_list, axis=0)
         raw_batch = self._runner.infer(batch_arr)
         for raw_single, (w, h, scale, pad_l, pad_t) in zip(raw_batch, metas, strict=True):
+            decoded = decode_yolo_onnx_output(
+                raw_single,
+                orig_wh=(w, h),
+                scale=scale,
+                pad_left=pad_l,
+                pad_top=pad_t,
+                conf_floor=self._conf_floor,
+                iou_thres=self._iou_thres,
+                max_det=self._max_det,
+                class_mode=self._class_mode,
+                logger=self._logger,
+            )
             outputs.append(
-                decode_yolo_onnx_output(
-                    raw_single,
-                    orig_wh=(w, h),
-                    scale=scale,
-                    pad_left=pad_l,
-                    pad_top=pad_t,
-                    conf_floor=self._conf_floor,
-                    iou_thres=self._iou_thres,
-                    max_det=self._max_det,
-                    class_mode=self._class_mode,
-                    logger=self._logger,
-                )
+                postprocess_traffic_detections(decoded, same_class_iou_thres=self._iou_thres)
+                if self._traffic_postprocess
+                else decoded
             )
         return outputs

@@ -56,6 +56,79 @@ def _peak_rss_mb() -> float:
     return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / 1024.0
 
 
+_HUD_CLASS_COLORS: dict[int, tuple[int, int, int]] = {
+    0: (60, 215, 110),  # motorbike - bright emerald
+    1: (255, 175, 40),  # car - sky blue
+    2: (220, 90, 230),  # bus - magenta
+    3: (0, 155, 255),  # truck - amber orange
+    4: (210, 220, 40),  # bicycle - cyan
+    5: (170, 170, 180),  # person - muted gray
+}
+
+
+def _extract_confirmed_violations(analytics: AnalyticsFrameResult) -> dict[int, str]:
+    violated: dict[int, str] = {}
+    for key, state in analytics.active_fsm_states.items():
+        if state != "CONFIRMED" or not key.startswith("t"):
+            continue
+        parts = key.split(":", 2)
+        if len(parts) >= 2 and parts[0][1:].isdigit():
+            violated.setdefault(int(parts[0][1:]), parts[1])
+    for ev in analytics.new_violations:
+        violated[int(ev.track_id)] = ev.violation_type
+    return violated
+
+
+def _draw_pill_label(
+    canvas: np.ndarray,
+    text: str,
+    x: int,
+    y: int,
+    *,
+    bg_color: tuple[int, int, int],
+    fg_color: tuple[int, int, int],
+    font_scale: float,
+    occupied: list[tuple[int, int, int, int]],
+) -> None:
+    h, w = canvas.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    thickness = max(1, round(font_scale * 2.2))
+    (tw, th), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+    pw, ph = tw + 10, th + baseline + 6
+    px1 = max(2, min(w - pw - 2, x))
+    py1 = max(2, min(h - ph - 2, y - ph))
+
+    for _ in range(4):
+        py2 = py1 + ph
+        px2 = px1 + pw
+        hit = next(
+            (r for r in occupied if not (px2 <= r[0] or px1 >= r[2] or py2 <= r[1] or py1 >= r[3])),
+            None,
+        )
+        if hit is None:
+            break
+        if hit[1] - ph - 2 >= 2:
+            py1 = hit[1] - ph - 2
+        elif hit[3] + ph + 2 <= h - 2:
+            py1 = hit[3] + 2
+        else:
+            break
+
+    px2, py2 = min(w - 2, px1 + pw), min(h - 2, py1 + ph)
+    occupied.append((px1, py1, px2, py2))
+    cv2.rectangle(canvas, (px1, py1), (px2, py2), bg_color, -1)
+    cv2.putText(
+        canvas,
+        text,
+        (px1 + 5, py2 - baseline - 3),
+        font,
+        font_scale,
+        fg_color,
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
 def draw_hud_overlay(
     frame_bgr: np.ndarray,
     *,
@@ -66,41 +139,104 @@ def draw_hud_overlay(
     fps: float,
     did_detect: bool,
 ) -> np.ndarray:
-    """Render headless HUD overlay onto a copy of frame_bgr (never calls cv2.imshow)."""
-    canvas = frame_bgr.copy()
+    """Render readable headless HUD overlay (downscaled to 1280px max width) without imshow."""
+    orig_h, orig_w = frame_bgr.shape[:2]
+    if orig_w > 1280:
+        scale = 1280.0 / float(orig_w)
+        out_h = max(2, int(round(orig_h * scale)))
+        canvas = cv2.resize(frame_bgr, (1280, out_h), interpolation=cv2.INTER_LINEAR)
+    else:
+        scale = 1.0
+        canvas = frame_bgr.copy()
+
     h, w = canvas.shape[:2]
+    font_scale = max(0.44, min(0.68, w / 1920.0 * 0.65))
+    violated_tracks = _extract_confirmed_violations(analytics)
+    occupied: list[tuple[int, int, int, int]] = [(8, 8, min(w - 8, 700), 40)]
 
     for line in camera_cfg.counting_lines:
         p1 = (round(line.p1_norm[0] * w), round(line.p1_norm[1] * h))
         p2 = (round(line.p2_norm[0] * w), round(line.p2_norm[1] * h))
         cv2.line(canvas, p1, p2, (0, 215, 255), 2, cv2.LINE_AA)
+        line_counts = analytics.flow_totals.get(line.line_id, {})
+        out_tot = sum(line_counts.get(line.out_label, {}).values())
+        in_tot = sum(line_counts.get(line.in_label, {}).values())
+        _draw_pill_label(
+            canvas,
+            f"OUT:{out_tot} IN:{in_tot}",
+            p1[0] + 6,
+            p1[1] - 4,
+            bg_color=(20, 24, 34),
+            fg_color=(0, 215, 255),
+            font_scale=font_scale * 0.9,
+            occupied=occupied,
+        )
 
     for tr in tracks:
-        x1, y1, x2, y2 = (round(v) for v in tr.xyxy)
-        color = (60, 220, 60) if tr.time_since_update == 0 else (180, 180, 60)
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
+        x1, y1, x2, y2 = (round(v * scale) for v in tr.xyxy)
+        v_type = violated_tracks.get(int(tr.track_id))
+        if v_type is not None:
+            box_color = (0, 0, 255)
+            thickness = 3
+        elif tr.time_since_update > 0:
+            box_color = (160, 160, 80)
+            thickness = 1
+        else:
+            box_color = _HUD_CLASS_COLORS.get(int(tr.class_id), (60, 220, 60))
+            thickness = 1 if int(tr.class_id) == 5 else 2
+
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), box_color, thickness)
         cls_name = CANONICAL_CLASSES[int(tr.class_id)]
         parts = [f"#{tr.track_id} {cls_name}"]
         sp = analytics.speeds.get(tr.track_id)
-        if sp is not None and sp.speed_kmh is not None:
+        if sp is not None and sp.speed_kmh is not None and int(tr.class_id) != 5:
             parts.append(f"{sp.speed_kmh:.0f}km/h")
-        ps = plate_states.get(tr.track_id)
-        if ps is not None and ps.status == "CONFIRMED" and ps.plate_text:
-            parts.append(f"[{ps.plate_text}]")
-        cv2.putText(
+        if v_type is not None:
+            parts.append(f"[{v_type}]")
+
+        _draw_pill_label(
             canvas,
             " ".join(parts),
-            (x1, max(18, y1 - 6)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
-            color,
-            2,
-            cv2.LINE_AA,
+            x1,
+            y1 - 2,
+            bg_color=(0, 0, 195) if v_type is not None else (18, 22, 30),
+            fg_color=(255, 255, 255) if v_type is not None else box_color,
+            font_scale=font_scale,
+            occupied=occupied,
         )
+        ps = plate_states.get(tr.track_id)
+        if ps is not None and ps.status == "CONFIRMED" and ps.plate_text:
+            _draw_pill_label(
+                canvas,
+                ps.plate_text,
+                x1,
+                y2 + 2,
+                bg_color=(0, 215, 255),
+                fg_color=(10, 10, 10),
+                font_scale=font_scale * 0.95,
+                occupied=occupied,
+            )
 
-    banner = f"{camera_cfg.camera_id} | {fps:.1f} FPS | det={'ON' if did_detect else 'SKIP'}"
-    cv2.rectangle(canvas, (8, 8), (min(w - 8, 520), 38), (20, 20, 20), -1)
-    cv2.putText(canvas, banner, (16, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+    flow_sum = sum(
+        sum(cls_map.values())
+        for dir_map in analytics.flow_totals.values()
+        for cls_map in dir_map.values()
+    )
+    banner = (
+        f"{camera_cfg.camera_id} | {fps:.1f} FPS | det={'ON' if did_detect else 'SKIP'} | "
+        f"trk={len(tracks)} | flow={flow_sum} | vio={len(violated_tracks)}"
+    )
+    cv2.rectangle(canvas, (8, 8), (min(w - 8, 700), 40), (15, 20, 32), -1)
+    cv2.putText(
+        canvas,
+        banner,
+        (16, 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        min(0.62, font_scale * 1.1),
+        (245, 248, 255),
+        2,
+        cv2.LINE_AA,
+    )
     return canvas
 
 
@@ -167,7 +303,10 @@ class EdgeTrafficPipeline:
         self.detector = OnnxNanoDetector(
             runner=veh_runner,
             model_name=Path(resolved_models["vehicle"][0]).stem,
+            conf_floor=0.20,
+            iou_thres=0.45,
             class_mode="canonical",
+            traffic_postprocess=True,
             logger=self._logger,
         )
         self.lpd = OnnxLpdPoseDetector(
@@ -203,6 +342,7 @@ class EdgeTrafficPipeline:
         self._detector_runs = 0
         self._motion_skipped_frames = 0
         self._total_violations = 0
+        self._confirmed_plate_track_ids: set[int] = set()
         self._latencies_ms: list[float] = []
         self._active_backend_desc = (
             f"veh={veh_runner.backend_name}|"
@@ -300,7 +440,10 @@ class EdgeTrafficPipeline:
         p95_ms = float(np.percentile(warm, 95)) if warm else dur_ms
 
         self._total_violations += len(analytics.new_violations)
-        confirmed_count = sum(1 for st in plate_states.values() if st.status == "CONFIRMED")
+        for tid, st in plate_states.items():
+            if st.status == "CONFIRMED" and st.plate_text:
+                self._confirmed_plate_track_ids.add(int(tid))
+        confirmed_count = len(self._confirmed_plate_track_ids)
 
         if self.store is not None:
             self.store.record_flow_events(analytics.new_flow_events)
