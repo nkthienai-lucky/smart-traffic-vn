@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -38,6 +40,7 @@ from traffic_vn.lpr.lpd_onnx_adapter import OnnxLpdPoseDetector  # noqa: E402
 from traffic_vn.lpr.ocr_onnx_adapter import OnnxPlateOcr  # noqa: E402
 from traffic_vn.lpr.pipeline import LprCascade  # noqa: E402
 from traffic_vn.runtime.backends import (  # noqa: E402
+    TensorRunner,
     create_tensor_runner,
     load_edge_profile,
 )
@@ -74,8 +77,9 @@ def _make_detector(engine_path: Path, name: str) -> OnnxNanoDetector:
     det = OnnxNanoDetector(
         runner=runner,
         model_name=name,
-        conf_floor=0.20,
-        iou_thres=0.45,
+        conf_floor=0.15,
+        iou_thres=0.60,
+        conf_floor_by_class={0: 0.16, 1: 0.18, 2: 0.18, 3: 0.18, 4: 0.12, 5: 0.15},
         class_mode="canonical",
         traffic_postprocess=True,
         suppress_riders=False,
@@ -288,6 +292,42 @@ def _eval_visdrone_detector_and_trackers(
     return results
 
 
+class _LockedTensorRunner:
+    """Thread-safe TensorRunner proxy so concurrent stream workers share 1 TRT engine."""
+
+    def __init__(self, inner: TensorRunner) -> None:
+        self._inner = inner
+        self._lock = threading.Lock()
+
+    @property
+    def backend_name(self) -> str:
+        return self._inner.backend_name
+
+    @property
+    def input_name(self) -> str:
+        return self._inner.input_name
+
+    @property
+    def output_name(self) -> str:
+        return self._inner.output_name
+
+    @property
+    def input_shape(self) -> tuple[int | None, ...]:
+        return self._inner.input_shape
+
+    @property
+    def output_shape(self) -> tuple[int | None, ...]:
+        return self._inner.output_shape
+
+    @property
+    def param_count(self) -> int | None:
+        return self._inner.param_count
+
+    def infer(self, batch: np.ndarray) -> np.ndarray:
+        with self._lock:
+            return self._inner.infer(batch)
+
+
 def _bench_4stream_batched(
     *,
     clip_path: Path,
@@ -317,18 +357,21 @@ def _bench_4stream_batched(
     # Warm up B=4 TRT shape
     detector.predict_batch([frames[0]] * 4)
 
-    cascades = []
-    for i in range(4):
-        lpd_i = OnnxLpdPoseDetector(
-            runner=create_tensor_runner(prof.lpd_model_path, "trt_fp16", hard_cap=3_000_000),
-            model_name=Path(prof.lpd_model_path).stem,
+    # Share one LPD + one OCR TRT engine across all 4 async workers to avoid 8x VRAM/context bloat
+    shared_lpd = OnnxLpdPoseDetector(
+        runner=_LockedTensorRunner(
+            create_tensor_runner(prof.lpd_model_path, "trt_fp16", hard_cap=3_000_000)
+        ),
+        model_name=Path(prof.lpd_model_path).stem,
+    )
+    shared_ocr = OnnxPlateOcr(
+        runner=_LockedTensorRunner(
+            create_tensor_runner(prof.ocr_model_path, "trt_fp16", hard_cap=2_000_000)
         )
-        ocr_i = OnnxPlateOcr(
-            runner=create_tensor_runner(prof.ocr_model_path, "trt_fp16", hard_cap=2_000_000)
-        )
-        lpd_i.warmup(1)
-        ocr_i.warmup(1)
-        cascades.append(LprCascade(lpd_i, ocr_i, cam_id=f"cam_{i}"))
+    )
+    shared_lpd.warmup(1)
+    shared_ocr.warmup(1)
+    cascades = [LprCascade(shared_lpd, shared_ocr, cam_id=f"cam_{i}") for i in range(4)]
     workers = [AsyncLprWorker(c) for c in cascades]
     trackers = [PerspectiveCBIoUTracker(_make_tracker_cfg("v2_rs", fps=fps)) for _ in range(4)]
     engines = [TrafficAnalyticsEngine(cam_cfg, frame_width=fw, frame_height=fh) for _ in range(4)]
@@ -356,16 +399,19 @@ def _bench_4stream_batched(
             w.close()
 
     wall_sec = max(1e-6, time.perf_counter() - t_wall0)
+    n_frames = len(frames)
+    frames.clear()
+    gc.collect()
     warm = batch_ms[10:] if len(batch_ms) > 10 else batch_ms
     mean_batch_ms = float(np.mean(warm)) if warm else 0.0
     p95_batch_ms = float(np.percentile(warm, 95)) if warm else 0.0
     return {
         "streams": 4,
-        "frames_per_stream": len(frames),
-        "total_frames_processed": 4 * len(frames),
+        "frames_per_stream": n_frames,
+        "total_frames_processed": 4 * n_frames,
         "wall_sec": round(wall_sec, 3),
-        "aggregate_fps": round(4.0 * len(frames) / wall_sec, 2),
-        "per_stream_fps": round(len(frames) / wall_sec, 2),
+        "aggregate_fps": round(4.0 * n_frames / wall_sec, 2),
+        "per_stream_fps": round(n_frames / wall_sec, 2),
         "batch4_mean_ms": round(mean_batch_ms, 3),
         "batch4_p95_ms": round(p95_batch_ms, 3),
         "async_lpr_errors": [str(w.last_error) if w.last_error else None for w in workers],
@@ -466,6 +512,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         modes_out["rust_vs_python_parity"] = _check_track_parity(seq_map["v2_py"], seq_map["v2_rs"])
         modes_out["det_mean_ms"] = round(float(np.mean(det_lat[15:] or det_lat)), 3)
         dense_ablation[det_key] = modes_out
+    del dense_frames
+    gc.collect()
 
     # 1-stream E2E profiles with LPR ON (Async vs Sync comparison + stride=1 & stride=2)
     base_prof = load_edge_profile("configs/edge_nano_gpu.yaml")

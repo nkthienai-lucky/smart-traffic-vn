@@ -4,7 +4,9 @@ ingest_kind: opencv
 target_width: 1280
 target_height: 720
 detect_stride: 3
-run_lpr_on_detect_only: true
+run_lpr_on_detect_only: false
+enable_lpr: true
+async_lpr: true
 motion_gate:
   enabled: true
   downscale_width: 160
@@ -14,7 +16,7 @@ motion_gate:
   hold_frames: 8
   max_skip_frames: 15
 camera_config_path: configs/cameras/vid1908_img0578.yaml
-vehicle_model_path: models/openvino/yolo11n_vn_e1.xml
+vehicle_model_path: models/openvino/yolo11n_vn_v2_384x640.xml
 lpd_model_path: models/openvino/lpd_pose_4corner.xml
 ocr_model_path: models/openvino/lpr_ocr_nano.xml
 fallback_fp16_paths: {}

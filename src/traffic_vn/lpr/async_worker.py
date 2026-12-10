@@ -18,10 +18,11 @@ class AsyncLprWorker:
         self._cascade = cascade
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._pending: tuple[np.ndarray, list[TrackState], int] | None = None
+        self._pending: tuple[np.ndarray | None, list[TrackState], int] | None = None
         self._states: dict[int, TrackPlateState] = {}
         self._busy = False
         self._stopped = False
+        self._last_prune_frame = -1
         self.last_error: Exception | None = None
         self._thread = threading.Thread(target=self._run, name="AsyncLprWorker", daemon=True)
         self._thread.start()
@@ -39,7 +40,12 @@ class AsyncLprWorker:
             assert item is not None
             frame_bgr, tracks, frame_idx = item
             try:
-                states = self._cascade.process_frame(frame_bgr, tracks, frame_idx=frame_idx)
+                if frame_bgr is None:
+                    states = self._cascade.prune_stale_tracks(
+                        {int(t.track_id) for t in tracks}, frame_idx=frame_idx
+                    )
+                else:
+                    states = self._cascade.process_frame(frame_bgr, tracks, frame_idx=frame_idx)
             except Exception as exc:
                 with self._cond:
                     self.last_error = exc
@@ -51,13 +57,50 @@ class AsyncLprWorker:
                     self._busy = False
                     self._cond.notify_all()
 
-    def submit(self, frame_bgr: np.ndarray, tracks: Sequence[TrackState], frame_idx: int) -> None:
-        """Queue latest frame snapshot without blocking caller (drops stale queued frame)."""
-        if self._stopped or len(tracks) == 0:
-            return
+    def _enqueue(
+        self,
+        item: tuple[np.ndarray | None, list[TrackState], int],
+        frame_idx: int,
+        *,
+        overwrite_full: bool,
+    ) -> None:
         with self._cond:
-            self._pending = (frame_bgr.copy(), list(tracks), int(frame_idx))
+            if self._stopped:
+                return
+            if not overwrite_full and self._pending is not None and self._pending[0] is not None:
+                return
+            self._pending = item
+            self._last_prune_frame = int(frame_idx)
             self._cond.notify()
+
+    def submit(self, frame_bgr: np.ndarray, tracks: Sequence[TrackState], frame_idx: int) -> None:
+        """Queue latest frame snapshot without blocking or copying pixels when 0 tracks qualify."""
+        with self._cond:
+            if self._stopped:
+                return
+            known_ids = set(self._states)
+            last_prune = self._last_prune_frame
+
+        eligible = len(tracks) > 0
+        if eligible:
+            precheck_fn = getattr(self._cascade, "has_eligible_candidates", None)
+            if callable(precheck_fn):
+                h, w = frame_bgr.shape[:2]
+                eligible = bool(precheck_fn(tracks, (w, h), frame_idx=frame_idx))
+
+        if eligible:
+            self._enqueue(
+                (frame_bgr.copy(), list(tracks), int(frame_idx)),
+                frame_idx,
+                overwrite_full=True,
+            )
+            return
+
+        if not known_ids or (int(frame_idx) - last_prune) < 15:
+            return
+        active_ids = {int(t.track_id) for t in tracks}
+        if any(tid not in active_ids for tid in known_ids):
+            self._enqueue((None, list(tracks), int(frame_idx)), frame_idx, overwrite_full=False)
 
     def wait_idle(self, timeout_sec: float = 2.0) -> bool:
         """Wait until pending and in-flight LPR work finishes."""

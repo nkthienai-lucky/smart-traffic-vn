@@ -134,6 +134,46 @@ def test_sqlite_wal_store_idempotency_and_late_plate_update(tmp_path: Path) -> N
         )
         plates = store.query_plates()
         assert len(plates) == 1 and plates[0]["plate_text"] == "29A12345"
+        assert plates[0]["updated_frame_idx"] == 24
+
+        # Unchanged plate state at a later frame must perform zero SQLite writes.
+        changes_before = store._conn.total_changes
+        store.upsert_confirmed_plates(
+            "cam1",
+            {
+                7: TrackPlateState(
+                    track_id=7,
+                    status="CONFIRMED",
+                    plate_text="29A12345",
+                    conf=0.92,
+                    valid_votes=3,
+                    consensus_ratio=1.0,
+                    locked=True,
+                )
+            },
+            frame_idx=50,
+        )
+        assert store._conn.total_changes == changes_before
+        assert store.query_plates()[0]["updated_frame_idx"] == 24
+
+        # Changed vote count / conf must persist the new update cleanly.
+        store.upsert_confirmed_plates(
+            "cam1",
+            {
+                7: TrackPlateState(
+                    track_id=7,
+                    status="CONFIRMED",
+                    plate_text="29A12345",
+                    conf=0.95,
+                    valid_votes=4,
+                    consensus_ratio=1.0,
+                    locked=True,
+                )
+            },
+            frame_idx=60,
+        )
+        assert store._conn.total_changes > changes_before
+        assert store.query_plates()[0]["updated_frame_idx"] == 60
 
         for idx in range(3):
             store.record_telemetry(
@@ -163,7 +203,8 @@ def test_sqlite_wal_store_idempotency_and_late_plate_update(tmp_path: Path) -> N
 
 def test_adaptive_stride_preserves_tentative_tracks_until_confirmation() -> None:
     tracker = create_tracker(None, effective_fps=30.0)
-    det = Detection(xyxy=(100.0, 200.0, 160.0, 300.0), conf=0.9, class_id=1, class_name="car")
+    # Use conf in [activation_thres, fast_confirm_conf) so track requires 3 hits across skips.
+    det = Detection(xyxy=(100.0, 200.0, 160.0, 300.0), conf=0.58, class_id=1, class_name="car")
 
     # Frame 0 detect (hits=1), frames 1 & 2 stride skip, frame 3 detect (hits=2),
     # frames 4 & 5 stride skip, frame 6 detect (hits=3 -> confirms!).

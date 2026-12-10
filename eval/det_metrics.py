@@ -95,8 +95,9 @@ def compute_coco_ap(
                     fp[p_idx] = 1.0
                     continue
                 ious = _compute_iou_matrix(p_box[None, :], gt_arr)[0]
-                best_gt = int(np.argmax(ious))
-                if ious[best_gt] >= iou_thr and not matched_flags[img_idx][best_gt]:
+                avail_ious = np.where(matched_flags[img_idx], -1.0, ious)
+                best_gt = int(np.argmax(avail_ious))
+                if avail_ious[best_gt] >= iou_thr:
                     matched_flags[img_idx][best_gt] = True
                     tp[p_idx] = 1.0
                 else:

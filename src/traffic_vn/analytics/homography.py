@@ -43,14 +43,26 @@ def load_camera_config(yaml_path: str | Path) -> CameraCalibrationConfig:
         ) from exc
 
 
+def as_polygon_array(polygon: Sequence[tuple[float, float]] | np.ndarray) -> np.ndarray:
+    """Return contiguous `(-1, 1, 2)` float32 contour array suitable for OpenCV pointPolygonTest."""
+    if (
+        isinstance(polygon, np.ndarray)
+        and polygon.dtype == np.float32
+        and polygon.ndim == 3
+        and polygon.shape[1:] == (1, 2)
+    ):
+        return polygon
+    return np.asarray(polygon, dtype=np.float32).reshape((-1, 1, 2))
+
+
 def point_in_polygon(
     pt: tuple[float, float],
-    polygon: Sequence[tuple[float, float]],
+    polygon: Sequence[tuple[float, float]] | np.ndarray,
 ) -> bool:
     """Return True if a 2D point lies inside or on the boundary of a polygon."""
     if len(polygon) < 3:
         return False
-    poly_arr = np.asarray(polygon, dtype=np.float32).reshape((-1, 1, 2))
+    poly_arr = as_polygon_array(polygon)
     return float(cv2.pointPolygonTest(poly_arr, (float(pt[0]), float(pt[1])), False)) >= 0.0
 
 
@@ -232,6 +244,11 @@ class HomographyProjector:
             (pt[0] * float(self.frame_width), pt[1] * float(self.frame_height))
             for pt in config.speed_roi_norm
         ]
+        self._speed_roi_arr: np.ndarray = (
+            as_polygon_array(self._speed_roi_px)
+            if len(self._speed_roi_px) >= 3
+            else np.empty((0, 1, 2), dtype=np.float32)
+        )
 
     @property
     def matrix(self) -> np.ndarray:
@@ -278,9 +295,9 @@ class HomographyProjector:
 
     def is_in_speed_roi(self, u: float, v: float) -> bool:
         """Return True if pixel lies in speed_roi_norm (or True if no ROI configured)."""
-        if len(self._speed_roi_px) < 3:
+        if len(self._speed_roi_arr) < 3:
             return True
-        return point_in_polygon((u, v), self._speed_roi_px)
+        return point_in_polygon((u, v), self._speed_roi_arr)
 
     def evaluate_point(
         self,

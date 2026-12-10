@@ -74,6 +74,7 @@ pub fn linear_match(
     min_biou: f64,
     size_ratio_max: Option<f64>,
     extra_disallow: Option<&[bool]>,
+    extra_cost: Option<&[f64]>,
 ) -> Result<(Vec<(usize, usize)>, Vec<usize>, Vec<usize>), String> {
     let n = boxes_a.len();
     let m = boxes_b.len();
@@ -126,7 +127,8 @@ pub fn linear_match(
                 }
             }
             invalid[idx] = rej;
-            cost[idx] = if rej { DISALLOWED_COST } else { 1.0 - biou };
+            let add_c = extra_cost.map_or(0.0, |ec| ec[idx]);
+            cost[idx] = if rej { DISALLOWED_COST } else { (1.0 - biou) + add_c };
         }
     }
 

@@ -44,6 +44,102 @@ class LazyLprTrigger:
         min_h = max(self._cfg.min_four_wheel_h_px, self._cfg.min_four_wheel_h_frac * frame_h)
         return bw >= min_w and bh >= min_h
 
+    def _track_passes_precheck(
+        self,
+        tr: TrackState,
+        *,
+        locked_tids: frozenset[int] | None,
+        plate_states: Mapping[int, TrackPlateState] | None,
+        attempts_map: Mapping[int, int],
+        last_attempt_map: Mapping[int, int],
+        frame_w: int,
+        frame_h: int,
+        frame_idx: int,
+    ) -> int | None:
+        if tr.time_since_update > 0 or tr.class_id not in self._eligible_set:
+            return None
+        if locked_tids is not None:
+            if tr.track_id in locked_tids:
+                return None
+        elif plate_states is not None:
+            state = plate_states.get(tr.track_id)
+            if state is not None and state.locked:
+                return None
+        attempts = attempts_map.get(tr.track_id, 0)
+        if attempts >= self._cfg.max_lpr_attempts:
+            return None
+        last_f = last_attempt_map.get(tr.track_id)
+        if last_f is not None and (frame_idx - last_f) < self._cfg.cooldown_frames:
+            return None
+        x1, y1, x2, y2 = tr.xyxy
+        bw = x2 - x1
+        bh = y2 - y1
+        if not self._box_meets_resolution_min(tr.class_id, bw, bh, frame_w, frame_h):
+            return None
+        cx_norm = (0.5 * (x1 + x2)) / float(frame_w)
+        y2_norm = y2 / float(frame_h)
+        if not (
+            self._cfg.roi_x_min <= cx_norm <= self._cfg.roi_x_max
+            and self._cfg.roi_y_min <= y2_norm <= self._cfg.roi_y_max
+        ):
+            return None
+        return attempts
+
+    def has_eligible_from_snapshot(
+        self,
+        tracks: Sequence[TrackState],
+        frame_wh: tuple[int, int],
+        frame_idx: int,
+        *,
+        locked_tids: frozenset[int],
+        attempts_map: Mapping[int, int],
+        last_attempt_map: Mapping[int, int],
+    ) -> bool:
+        """Pure read-only precheck against an immutable snapshot (thread-safe for callers)."""
+        frame_w, frame_h = frame_wh
+        if frame_w <= 1 or frame_h <= 1:
+            return False
+        return any(
+            self._track_passes_precheck(
+                tr,
+                locked_tids=locked_tids,
+                plate_states=None,
+                attempts_map=attempts_map,
+                last_attempt_map=last_attempt_map,
+                frame_w=frame_w,
+                frame_h=frame_h,
+                frame_idx=frame_idx,
+            )
+            is not None
+            for tr in tracks
+        )
+
+    def has_eligible_candidates(
+        self,
+        tracks: Sequence[TrackState],
+        plate_states: Mapping[int, TrackPlateState],
+        frame_wh: tuple[int, int],
+        frame_idx: int,
+    ) -> bool:
+        """Pure read-only precheck avoiding unnecessary full-frame pixel copies."""
+        frame_w, frame_h = frame_wh
+        if frame_w <= 1 or frame_h <= 1:
+            return False
+        return any(
+            self._track_passes_precheck(
+                tr,
+                locked_tids=None,
+                plate_states=plate_states,
+                attempts_map=self._attempts,
+                last_attempt_map=self._last_attempt,
+                frame_w=frame_w,
+                frame_h=frame_h,
+                frame_idx=frame_idx,
+            )
+            is not None
+            for tr in tracks
+        )
+
     def select_candidates(
         self,
         tracks: Sequence[TrackState],
@@ -64,33 +160,20 @@ class LazyLprTrigger:
             self._last_seen[tr.track_id] = max(self._last_seen.get(tr.track_id, 0), frame_idx)
             self.eligible_track_observations += 1
 
-            state = plate_states.get(tr.track_id)
-            if state is not None and state.locked:
+            attempts = self._track_passes_precheck(
+                tr,
+                locked_tids=None,
+                plate_states=plate_states,
+                attempts_map=self._attempts,
+                last_attempt_map=self._last_attempt,
+                frame_w=frame_w,
+                frame_h=frame_h,
+                frame_idx=frame_idx,
+            )
+            if attempts is None:
                 continue
-
-            attempts = self._attempts.get(tr.track_id, 0)
-            if attempts >= self._cfg.max_lpr_attempts:
-                continue
-
-            last_f = self._last_attempt.get(tr.track_id)
-            if last_f is not None and (frame_idx - last_f) < self._cfg.cooldown_frames:
-                continue
-
             x1, y1, x2, y2 = tr.xyxy
-            bw = x2 - x1
-            bh = y2 - y1
-            if not self._box_meets_resolution_min(tr.class_id, bw, bh, frame_w, frame_h):
-                continue
-
-            cx_norm = (0.5 * (x1 + x2)) / float(frame_w)
-            y2_norm = y2 / float(frame_h)
-            if not (
-                self._cfg.roi_x_min <= cx_norm <= self._cfg.roi_x_max
-                and self._cfg.roi_y_min <= y2_norm <= self._cfg.roi_y_max
-            ):
-                continue
-
-            eligible.append((attempts, -(bw * bh), tr))
+            eligible.append((attempts, -((x2 - x1) * (y2 - y1)), tr))
 
         eligible.sort(key=lambda item: (item[0], item[1]))
         cap = int(self._cfg.max_candidates_per_frame)

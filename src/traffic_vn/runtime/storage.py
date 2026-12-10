@@ -90,6 +90,7 @@ class SQLiteEventStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._closed = False
+        self._persisted_plates: dict[tuple[str, int], tuple[str, int, float]] = {}
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -200,23 +201,33 @@ class SQLiteEventStore:
         *,
         frame_idx: int,
     ) -> None:
-        """Upsert confirmed track license plates into confirmed_plates table."""
-        rows = [
-            (
-                camera_id,
-                int(st.track_id),
-                st.plate_text,
-                float(st.conf),
-                float(st.consensus_ratio),
-                int(st.valid_votes),
-                int(frame_idx),
-            )
-            for st in plate_states.values()
-            if st.status == "CONFIRMED" and st.plate_text
-        ]
-        if not rows:
-            return
+        """Upsert confirmed track license plates into confirmed_plates table when dirty."""
         with self._lock:
+            dirty_rows: list[tuple[str, int, str, float, float, int, int]] = []
+            updates: list[tuple[tuple[str, int], tuple[str, int, float]]] = []
+            for st in plate_states.values():
+                if st.status != "CONFIRMED" or not st.plate_text:
+                    continue
+                tid = int(st.track_id)
+                key = (camera_id, tid)
+                sig = (st.plate_text, int(st.valid_votes), round(float(st.conf), 4))
+                if self._persisted_plates.get(key) == sig:
+                    continue
+                dirty_rows.append(
+                    (
+                        camera_id,
+                        tid,
+                        st.plate_text,
+                        float(st.conf),
+                        float(st.consensus_ratio),
+                        int(st.valid_votes),
+                        int(frame_idx),
+                    )
+                )
+                updates.append((key, sig))
+
+            if not dirty_rows:
+                return
             self._conn.executemany(
                 """
                 INSERT INTO confirmed_plates (
@@ -230,9 +241,11 @@ class SQLiteEventStore:
                     valid_votes = excluded.valid_votes,
                     updated_frame_idx = excluded.updated_frame_idx
                 """,
-                rows,
+                dirty_rows,
             )
             self._conn.commit()
+            for key, sig in updates:
+                self._persisted_plates[key] = sig
 
     def record_telemetry(self, snap: TelemetrySnapshot) -> None:
         """Insert a single telemetry snapshot row."""

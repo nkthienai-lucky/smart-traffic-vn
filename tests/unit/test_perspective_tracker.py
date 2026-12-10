@@ -226,3 +226,46 @@ def test_rust_perspective_tracker_exact_parity_with_python() -> None:
     # Cross-class compatible recovery should keep single stable ID across {0,4} and {1,2,3}
     assert len(moto_ids) == 1
     assert len(car_ids) == 1
+
+
+def test_tracker_oru_occlusion_recovery_tentative_coast_and_rust_parity() -> None:
+    cfg_py = PerspectiveTrackerConfig(use_rust_core=False, instant_confirm_conf=0.80)
+    cfg_rs = PerspectiveTrackerConfig(use_rust_core=True, instant_confirm_conf=0.80)
+    t_py = PerspectiveCBIoUTracker(cfg_py)
+    t_rs = PerspectiveCBIoUTracker(cfg_rs)
+    assert t_rs._rust_core is not None
+
+    max_diff = 0.0
+    ids_seen: set[int] = set()
+    # Frame 0: tentative at conf=0.58; F1: missed; F2: low-conf 0.35 continuation;
+    # F3: confirmed; F4..8: steady; F9..12: 4-frame occlusion; F13..18: ORU re-entry.
+    for fi in range(19):
+        ts = fi * 33
+        if fi == 0:
+            dets = [_det(100.0, 300.0, 160.0, 390.0, conf=0.58, cid=0)]
+        elif fi == 1:
+            dets = []  # tentative coasting keeps track alive
+        elif fi == 2:
+            dets = [_det(112.0, 302.0, 172.0, 392.0, conf=0.35, cid=0)]  # Stage 4b tentative cont
+        elif 3 <= fi <= 8:
+            x = 100.0 + fi * 6.0
+            y = 300.0 + fi * 1.0
+            dets = [_det(x, y, x + 60.0, y + 90.0, conf=0.70, cid=0)]
+        elif 9 <= fi <= 12:
+            dets = []  # 4-frame occlusion gap
+        else:
+            x = 100.0 + fi * 6.0
+            y = 300.0 + fi * 1.0
+            conf = 0.38 if fi == 13 else 0.72  # Stage 3a-ext recovery at tsu=5 then steady
+            dets = [_det(x, y, x + 60.0, y + 90.0, conf=conf, cid=0)]
+        rp = t_py.update(dets, frame_idx=fi, ts_ms=ts, frame_wh=(1280, 720))
+        rr = t_rs.update(dets, frame_idx=fi, ts_ms=ts, frame_wh=(1280, 720))
+        assert len(rp) == len(rr)
+        for a, b in zip(rp, rr, strict=True):
+            assert a.track_id == b.track_id
+            assert a.class_id == b.class_id
+            max_diff = max(max_diff, max(abs(u - v) for u, v in zip(a.xyxy, b.xyxy, strict=True)))
+            ids_seen.add(a.track_id)
+
+    assert max_diff < 1e-10
+    assert len(ids_seen) == 1

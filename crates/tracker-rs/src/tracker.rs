@@ -15,6 +15,13 @@ pub struct PerspectiveConfig {
     pub conf_low: f64,
     pub activation_thres: f64,
     pub min_consecutive_frames: usize,
+    pub instant_confirm_conf: f64,
+    pub fast_confirm_conf: f64,
+    pub tentative_max_miss: usize,
+    pub stage3_max_tsu: usize,
+    pub ocm_weight: f64,
+    pub lost_vel_damping: f64,
+    pub enable_oru: bool,
     pub lost_track_buffer_frames: usize,
     pub beta_1: f64,
     pub b_base: f64,
@@ -44,6 +51,11 @@ struct Tracklet {
     mean: [f64; 8],
     cov: [[f64; 8]; 8],
     last_obs_xy: (f64, f64),
+    last_obs_xywh: [f64; 4],
+    last_obs_frame: usize,
+    last_obs_mean: [f64; 8],
+    last_obs_cov: [[f64; 8]; 8],
+    obs_history: Vec<(usize, f64, f64)>,
     obs_vel_xy: (f64, f64),
     conf: f64,
     hits: usize,
@@ -123,12 +135,25 @@ impl RustPerspectiveTracker {
             .collect()
     }
 
-    fn direction_disallow_mask(&self, tracks: &[&Tracklet], dets: &[&DetItem]) -> Option<Vec<bool>> {
-        if !self.cfg.direction_gate_enabled || tracks.is_empty() || dets.is_empty() {
-            return None;
+    fn direction_cost_and_mask(
+        &self,
+        tracks: &[&Tracklet],
+        dets: &[&DetItem],
+    ) -> (Option<Vec<f64>>, Option<Vec<bool>>) {
+        if tracks.is_empty() || dets.is_empty() {
+            return (None, None);
+        }
+        let need_ocm = self.cfg.ocm_weight > 0.0;
+        let need_gate = self.cfg.direction_gate_enabled;
+        if !need_ocm && !need_gate {
+            return (None, None);
         }
         let m = dets.len();
-        let mut mask = vec![false; tracks.len() * m];
+        let n = tracks.len();
+        let mut extra_cost = if need_ocm { Some(vec![0.0_f64; n * m]) } else { None };
+        let mut mask = if need_gate { Some(vec![false; n * m]) } else { None };
+        let hard_cos_limit = self.cfg.cos_thres.min(-0.75);
+
         for (ti, trk) in tracks.iter().enumerate() {
             if trk.hits < self.cfg.min_consecutive_frames {
                 continue;
@@ -154,29 +179,87 @@ impl RustPerspectiveTracker {
                 let dx = det_cx - px;
                 let dy = det_cy - py;
                 let disp = dx.hypot(dy);
-                if disp > 0.25 * w_trk {
-                    let cos_sim = (vx * dx + vy * dy) / (speed * disp);
-                    if cos_sim < self.cfg.cos_thres {
-                        mask[ti * m + di] = true;
+                if disp <= 0.25 * w_trk {
+                    continue;
+                }
+                let cos_sim = (vx * dx + vy * dy) / (speed * disp);
+                if let Some(ec) = extra_cost.as_mut() {
+                    if disp > 0.35 * w_trk && cos_sim < 0.0 {
+                        ec[ti * m + di] = self.cfg.ocm_weight * (-cos_sim);
+                    }
+                }
+                if let Some(mk) = mask.as_mut() {
+                    if disp > 0.60 * w_trk && speed >= 4.0 && cos_sim < hard_cos_limit {
+                        mk[ti * m + di] = true;
                     }
                 }
             }
         }
-        Some(mask)
+        (extra_cost, mask)
     }
 
-    fn apply_match_update(&self, trk: &mut Tracklet, det: &DetItem) {
+    #[inline]
+    fn should_confirm(&self, hits: usize, conf: f64) -> bool {
+        if hits >= self.cfg.min_consecutive_frames {
+            return true;
+        }
+        if conf >= self.cfg.instant_confirm_conf && hits >= 1 {
+            return true;
+        }
+        conf >= self.cfg.fast_confirm_conf && hits >= 2
+    }
+
+    fn apply_match_update(
+        &self,
+        trk: &mut Tracklet,
+        det: &DetItem,
+        frame_idx: usize,
+        count_hit: bool,
+    ) {
         let meas = xyxy_to_meas(det.xyxy);
-        let (mean_new, cov_new) = self.kf.update(&trk.mean, &trk.cov, meas, det.conf);
+        let gap = frame_idx.saturating_sub(trk.last_obs_frame);
+        let (mean_new, cov_new) = if self.cfg.enable_oru && gap >= 2 {
+            let mut m_oru = trk.last_obs_mean;
+            let mut c_oru = trk.last_obs_cov;
+            let [x0, y0, w0, h0] = trk.last_obs_xywh;
+            let dx = meas[0] - x0;
+            let dy = meas[1] - y0;
+            let dw = meas[2] - w0;
+            let dh = meas[3] - h0;
+            let inv_gap = 1.0 / (gap as f64);
+            for step_k in 1..gap {
+                let frac = (step_k as f64) * inv_gap;
+                let (mp, cp) = self.kf.predict(&m_oru, &c_oru, false);
+                let z_virt = [x0 + frac * dx, y0 + frac * dy, w0 + frac * dw, h0 + frac * dh];
+                let (mu, cu) = self.kf.update(&mp, &cp, z_virt, det.conf);
+                m_oru = mu;
+                c_oru = cu;
+            }
+            let (mp, cp) = self.kf.predict(&m_oru, &c_oru, false);
+            self.kf.update(&mp, &cp, meas, det.conf)
+        } else {
+            self.kf.update(&trk.mean, &trk.cov, meas, det.conf)
+        };
         trk.mean = mean_new;
         trk.cov = cov_new;
         let nx = meas[0];
         let ny = meas[1];
-        let (ox, oy) = trk.last_obs_xy;
-        trk.obs_vel_xy = (nx - ox, ny - oy);
+        trk.obs_history.push((frame_idx, nx, ny));
+        if trk.obs_history.len() > 3 {
+            trk.obs_history.remove(0);
+        }
+        let (ref_f, ox, oy) = trk.obs_history[0];
+        let dt = frame_idx.saturating_sub(ref_f).max(1) as f64;
+        trk.obs_vel_xy = ((nx - ox) / dt, (ny - oy) / dt);
         trk.last_obs_xy = (nx, ny);
+        trk.last_obs_xywh = meas;
+        trk.last_obs_frame = frame_idx;
+        trk.last_obs_mean = mean_new;
+        trk.last_obs_cov = cov_new;
         trk.conf = det.conf;
-        trk.hits += 1;
+        if count_hit {
+            trk.hits += 1;
+        }
         trk.time_since_update = 0;
 
         for k in 0..NUM_CLASSES {
@@ -192,7 +275,7 @@ impl RustPerspectiveTracker {
             }
         }
         trk.class_id = best_cid;
-        if trk.hits >= self.cfg.min_consecutive_frames {
+        if count_hit && self.should_confirm(trk.hits, det.conf) {
             trk.confirmed = true;
         }
     }
@@ -228,11 +311,16 @@ impl RustPerspectiveTracker {
             let old = std::mem::take(&mut self.tracks_by_cls[cid]);
             let mut kept = Vec::with_capacity(old.len());
             for mut trk in old {
-                let (m_p, c_p) = self.kf.predict(&trk.mean, &trk.cov, !is_stride_skip);
+                let is_lost = !is_stride_skip;
+                if is_lost && trk.time_since_update >= 3 {
+                    trk.mean[4] *= self.cfg.lost_vel_damping;
+                    trk.mean[5] *= self.cfg.lost_vel_damping;
+                }
+                let (m_p, c_p) = self.kf.predict(&trk.mean, &trk.cov, is_lost);
                 trk.mean = m_p;
                 trk.cov = c_p;
                 trk.age_frames += 1;
-                if !is_stride_skip {
+                if is_lost {
                     trk.time_since_update += 1;
                 }
                 if is_stride_skip {
@@ -252,7 +340,7 @@ impl RustPerspectiveTracker {
                         trk.time_since_update,
                     ));
                     kept.push(trk);
-                } else if !trk.confirmed && trk.time_since_update <= 1 {
+                } else if !trk.confirmed && trk.time_since_update <= self.cfg.tentative_max_miss {
                     kept.push(trk);
                 }
             }
@@ -264,11 +352,16 @@ impl RustPerspectiveTracker {
     pub fn update(
         &mut self,
         detections: &[DetTuple],
+        frame_idx: usize,
         frame_wh: Option<(usize, usize)>,
     ) -> Result<Vec<TrackStateTuple>, String> {
         let mut all_tracks: Vec<Tracklet> = Vec::new();
         for cid in 0..NUM_CLASSES {
             for mut trk in std::mem::take(&mut self.tracks_by_cls[cid]) {
+                if trk.time_since_update >= 3 {
+                    trk.mean[4] *= self.cfg.lost_vel_damping;
+                    trk.mean[5] *= self.cfg.lost_vel_damping;
+                }
                 let (m_p, c_p) = self.kf.predict(&trk.mean, &trk.cov, trk.time_since_update > 0);
                 trk.mean = m_p;
                 trk.cov = c_p;
@@ -300,13 +393,14 @@ impl RustPerspectiveTracker {
         let mut kept_flag = vec![false; all_tracks.len()];
         let mut unmatched_conf_idx: Vec<usize> = Vec::new();
         let mut unmatched_high_dets: Vec<DetItem> = Vec::new();
+        let match_high_floor = self.cfg.high_conf.min(self.cfg.activation_thres);
 
         for cid in 0..NUM_CLASSES {
             let high_dets: Vec<&DetItem> =
-                dets_by_cls[cid].iter().filter(|d| d.conf >= self.cfg.high_conf).collect();
+                dets_by_cls[cid].iter().filter(|d| d.conf >= match_high_floor).collect();
             let low_dets: Vec<&DetItem> = dets_by_cls[cid]
                 .iter()
-                .filter(|d| d.conf >= self.cfg.conf_low && d.conf < self.cfg.high_conf)
+                .filter(|d| d.conf >= self.cfg.conf_low && d.conf < match_high_floor)
                 .collect();
 
             let mut conf_act: Vec<usize> = Vec::new();
@@ -338,10 +432,11 @@ impl RustPerspectiveTracker {
                     self.cfg.min_biou_s1,
                     self.cfg.size_ratio_max,
                     None,
+                    None,
                 )?;
                 for (ti_loc, di_loc) in m1 {
                     let ti = conf_act[ti_loc];
-                    self.apply_match_update(&mut all_tracks[ti], high_dets[di_loc]);
+                    self.apply_match_update(&mut all_tracks[ti], high_dets[di_loc], frame_idx, true);
                     kept_flag[ti] = true;
                 }
                 (rem_a, rem_b)
@@ -359,7 +454,7 @@ impl RustPerspectiveTracker {
                 let t_refs: Vec<&Tracklet> = s2_trks.iter().map(|&i| &all_tracks[i]).collect();
                 let ba = self.perspective_betas(&t_boxes, frame_wh);
                 let bb = self.perspective_betas(&d_boxes, frame_wh);
-                let mask = self.direction_disallow_mask(&t_refs, &s2_dets);
+                let (ocm, mask) = self.direction_cost_and_mask(&t_refs, &s2_dets);
                 let (m2, rem_a, rem_b) = linear_match(
                     &t_boxes,
                     &d_boxes,
@@ -368,10 +463,11 @@ impl RustPerspectiveTracker {
                     self.cfg.min_biou_s2,
                     self.cfg.size_ratio_max,
                     mask.as_deref(),
+                    ocm.as_deref(),
                 )?;
                 for (ti_loc, di_loc) in m2 {
                     let ti = s2_trks[ti_loc];
-                    self.apply_match_update(&mut all_tracks[ti], s2_dets[di_loc]);
+                    self.apply_match_update(&mut all_tracks[ti], s2_dets[di_loc], frame_idx, true);
                     kept_flag[ti] = true;
                 }
                 (rem_a, rem_b)
@@ -379,26 +475,30 @@ impl RustPerspectiveTracker {
                 ((0..s2_trks.len()).collect(), (0..s2_dets.len()).collect())
             };
 
-            // Stage 3
-            let mut s3_trks: Vec<usize> = Vec::new();
+            // Stage 3a (tsu <= 2) + Stage 3a-ext (2 < tsu <= stage3_max_tsu)
+            let mut s3_recent: Vec<usize> = Vec::new();
+            let mut s3_ext: Vec<usize> = Vec::new();
             let mut still_lost: Vec<usize> = Vec::new();
             for &i_loc in &rem_s2_t {
                 let ti = s2_trks[i_loc];
-                if all_tracks[ti].time_since_update <= 2 {
-                    s3_trks.push(ti);
+                let tsu = all_tracks[ti].time_since_update;
+                if tsu <= 2 {
+                    s3_recent.push(ti);
+                } else if tsu <= self.cfg.stage3_max_tsu {
+                    s3_ext.push(ti);
                 } else {
                     still_lost.push(ti);
                 }
             }
-            let mut matched_s3 = vec![false; s3_trks.len()];
-            if !s3_trks.is_empty() && !low_dets.is_empty() {
-                let t_boxes: Vec<[f64; 4]> = s3_trks.iter().map(|&i| pred_boxes[i]).collect();
-                let d_boxes: Vec<[f64; 4]> = low_dets.iter().map(|d| d.xyxy).collect();
-                let t_refs: Vec<&Tracklet> = s3_trks.iter().map(|&i| &all_tracks[i]).collect();
+            let mut rem_low_dets: Vec<&DetItem> = low_dets;
+            if !s3_recent.is_empty() && !rem_low_dets.is_empty() {
+                let t_boxes: Vec<[f64; 4]> = s3_recent.iter().map(|&i| pred_boxes[i]).collect();
+                let d_boxes: Vec<[f64; 4]> = rem_low_dets.iter().map(|d| d.xyxy).collect();
+                let t_refs: Vec<&Tracklet> = s3_recent.iter().map(|&i| &all_tracks[i]).collect();
                 let ba = self.perspective_betas(&t_boxes, frame_wh);
                 let bb = self.perspective_betas(&d_boxes, frame_wh);
-                let mask = self.direction_disallow_mask(&t_refs, &low_dets);
-                let (m3, _, _) = linear_match(
+                let (ocm, mask) = self.direction_cost_and_mask(&t_refs, &rem_low_dets);
+                let (m3, rem_t3, rem_d3) = linear_match(
                     &t_boxes,
                     &d_boxes,
                     &ba,
@@ -406,29 +506,60 @@ impl RustPerspectiveTracker {
                     self.cfg.min_biou_s3,
                     self.cfg.size_ratio_max,
                     mask.as_deref(),
+                    ocm.as_deref(),
                 )?;
                 for (ti_loc, di_loc) in m3 {
-                    let ti = s3_trks[ti_loc];
-                    self.apply_match_update(&mut all_tracks[ti], low_dets[di_loc]);
+                    let ti = s3_recent[ti_loc];
+                    self.apply_match_update(&mut all_tracks[ti], rem_low_dets[di_loc], frame_idx, true);
                     kept_flag[ti] = true;
-                    matched_s3[ti_loc] = true;
                 }
+                for i_loc in rem_t3 {
+                    unmatched_conf_idx.push(s3_recent[i_loc]);
+                }
+                rem_low_dets = rem_d3.into_iter().map(|j| rem_low_dets[j]).collect();
+            } else {
+                unmatched_conf_idx.extend(s3_recent);
             }
-            for (pos, &ti) in s3_trks.iter().enumerate() {
-                if !matched_s3[pos] {
-                    unmatched_conf_idx.push(ti);
+
+            if !s3_ext.is_empty() && !rem_low_dets.is_empty() {
+                let t_boxes: Vec<[f64; 4]> = s3_ext.iter().map(|&i| pred_boxes[i]).collect();
+                let d_boxes: Vec<[f64; 4]> = rem_low_dets.iter().map(|d| d.xyxy).collect();
+                let t_refs: Vec<&Tracklet> = s3_ext.iter().map(|&i| &all_tracks[i]).collect();
+                let ba = self.perspective_betas(&t_boxes, frame_wh);
+                let bb = self.perspective_betas(&d_boxes, frame_wh);
+                let (ocm, mask) = self.direction_cost_and_mask(&t_refs, &rem_low_dets);
+                let (m3e, rem_t3e, rem_d3e) = linear_match(
+                    &t_boxes,
+                    &d_boxes,
+                    &ba,
+                    &bb,
+                    self.cfg.min_biou_s3.max(0.25),
+                    self.cfg.size_ratio_max,
+                    mask.as_deref(),
+                    ocm.as_deref(),
+                )?;
+                for (ti_loc, di_loc) in m3e {
+                    let ti = s3_ext[ti_loc];
+                    self.apply_match_update(&mut all_tracks[ti], rem_low_dets[di_loc], frame_idx, true);
+                    kept_flag[ti] = true;
                 }
+                for i_loc in rem_t3e {
+                    unmatched_conf_idx.push(s3_ext[i_loc]);
+                }
+                rem_low_dets = rem_d3e.into_iter().map(|j| rem_low_dets[j]).collect();
+            } else {
+                unmatched_conf_idx.extend(s3_ext);
             }
             unmatched_conf_idx.extend(still_lost);
 
             // Stage 4
             let rem_high_dets: Vec<&DetItem> = rem_high_s2.into_iter().map(|j| s2_dets[j]).collect();
-            if !tent_pool.is_empty() && !rem_high_dets.is_empty() {
+            let mut rem_tent_idx: Vec<usize> = if !tent_pool.is_empty() && !rem_high_dets.is_empty() {
                 let t_boxes: Vec<[f64; 4]> = tent_pool.iter().map(|&i| pred_boxes[i]).collect();
                 let d_boxes: Vec<[f64; 4]> = rem_high_dets.iter().map(|d| d.xyxy).collect();
                 let ba = vec![self.cfg.beta_1; t_boxes.len()];
                 let bb = vec![self.cfg.beta_1; d_boxes.len()];
-                let (m4, _, rem_det4) = linear_match(
+                let (m4, rem_tent, rem_det4) = linear_match(
                     &t_boxes,
                     &d_boxes,
                     &ba,
@@ -436,18 +567,50 @@ impl RustPerspectiveTracker {
                     self.cfg.min_biou_s1,
                     self.cfg.size_ratio_max,
                     None,
+                    None,
                 )?;
                 for (ti_loc, di_loc) in m4 {
                     let ti = tent_pool[ti_loc];
-                    self.apply_match_update(&mut all_tracks[ti], rem_high_dets[di_loc]);
+                    self.apply_match_update(&mut all_tracks[ti], rem_high_dets[di_loc], frame_idx, true);
                     kept_flag[ti] = true;
                 }
                 for di_loc in rem_det4 {
                     unmatched_high_dets.push(rem_high_dets[di_loc].clone());
                 }
+                rem_tent.into_iter().map(|i| tent_pool[i]).collect()
             } else {
                 for d in rem_high_dets {
                     unmatched_high_dets.push(d.clone());
+                }
+                tent_pool
+            };
+
+            // Stage 4b: low-conf continuation & tentative coasting
+            if !rem_tent_idx.is_empty() && !rem_low_dets.is_empty() {
+                let t_boxes: Vec<[f64; 4]> = rem_tent_idx.iter().map(|&i| pred_boxes[i]).collect();
+                let d_boxes: Vec<[f64; 4]> = rem_low_dets.iter().map(|d| d.xyxy).collect();
+                let ba = vec![self.cfg.beta_1; t_boxes.len()];
+                let bb = vec![self.cfg.beta_1; d_boxes.len()];
+                let (m4b, rem_t4b, _) = linear_match(
+                    &t_boxes,
+                    &d_boxes,
+                    &ba,
+                    &bb,
+                    self.cfg.min_biou_s3.max(0.35),
+                    self.cfg.size_ratio_max,
+                    None,
+                    None,
+                )?;
+                for (ti_loc, di_loc) in m4b {
+                    let ti = rem_tent_idx[ti_loc];
+                    self.apply_match_update(&mut all_tracks[ti], rem_low_dets[di_loc], frame_idx, false);
+                    kept_flag[ti] = true;
+                }
+                rem_tent_idx = rem_t4b.into_iter().map(|i| rem_tent_idx[i]).collect();
+            }
+            for ti in rem_tent_idx {
+                if all_tracks[ti].time_since_update <= self.cfg.tentative_max_miss {
+                    kept_flag[ti] = true;
                 }
             }
         }
@@ -471,7 +634,8 @@ impl RustPerspectiveTracker {
                     }
                 }
             }
-            if let Some(dir_mask) = self.direction_disallow_mask(&t_refs, &d_refs) {
+            let (cc_ocm, dir_opt) = self.direction_cost_and_mask(&t_refs, &d_refs);
+            if let Some(dir_mask) = dir_opt {
                 for (idx, v) in dir_mask.into_iter().enumerate() {
                     if v {
                         compat_disallow[idx] = true;
@@ -489,10 +653,11 @@ impl RustPerspectiveTracker {
                 min_biou_cc,
                 self.cfg.size_ratio_max,
                 Some(&compat_disallow),
+                cc_ocm.as_deref(),
             )?;
             for (ti_loc, di_loc) in m_cc {
                 let ti = unmatched_conf_idx[ti_loc];
-                self.apply_match_update(&mut all_tracks[ti], &unmatched_high_dets[di_loc]);
+                self.apply_match_update(&mut all_tracks[ti], &unmatched_high_dets[di_loc], frame_idx, true);
                 kept_flag[ti] = true;
             }
             unmatched_conf_idx = rem_t_cc.into_iter().map(|i| unmatched_conf_idx[i]).collect();
@@ -595,12 +760,17 @@ impl RustPerspectiveTracker {
                 mean: mean0,
                 cov: cov0,
                 last_obs_xy: (meas[0], meas[1]),
+                last_obs_xywh: meas,
+                last_obs_frame: frame_idx,
+                last_obs_mean: mean0,
+                last_obs_cov: cov0,
+                obs_history: vec![(frame_idx, meas[0], meas[1])],
                 obs_vel_xy: (0.0, 0.0),
                 conf: det.conf,
                 hits: 1,
                 age_frames: 1,
                 time_since_update: 0,
-                confirmed: self.cfg.min_consecutive_frames <= 1,
+                confirmed: self.should_confirm(1, det.conf),
                 class_votes: votes,
             });
         }

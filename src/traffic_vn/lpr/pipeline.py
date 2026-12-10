@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import threading
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 
@@ -41,6 +42,10 @@ class LprCascade:
         self._v_cfg = voting_cfg or TemporalVotingConfig()
         self._trigger = LazyLprTrigger(trigger_cfg)
         self._voter = TemporalPlateVoter(self._v_cfg, logger=self._logger)
+        self._snapshot_lock = threading.Lock()
+        self._locked_tids_snap: frozenset[int] = frozenset()
+        self._attempts_snap: dict[int, int] = {}
+        self._last_attempt_snap: dict[int, int] = {}
 
         self.single_frame_reads = 0
         self.single_frame_regex_valid = 0
@@ -68,7 +73,39 @@ class LprCascade:
             if ex.status == "CONFIRMED":
                 self.exited_confirmed_tracks += 1
             self.exited_flips += ex.flip_count
-        return self._voter.active_states()
+        states = self._voter.active_states()
+        self._refresh_precheck_snapshot(states)
+        return states
+
+    def _refresh_precheck_snapshot(self, states: Mapping[int, TrackPlateState]) -> None:
+        locked = frozenset(int(tid) for tid, st in states.items() if st.locked)
+        attempts = dict(self._trigger._attempts)
+        last_att = dict(self._trigger._last_attempt)
+        with self._snapshot_lock:
+            self._locked_tids_snap = locked
+            self._attempts_snap = attempts
+            self._last_attempt_snap = last_att
+
+    def has_eligible_candidates(
+        self,
+        tracks: Sequence[TrackState],
+        frame_wh: tuple[int, int],
+        *,
+        frame_idx: int,
+    ) -> bool:
+        """Read-only snapshot check avoiding races and full-frame copies when LPR will skip all."""
+        with self._snapshot_lock:
+            locked = self._locked_tids_snap
+            attempts = self._attempts_snap
+            last_att = self._last_attempt_snap
+        return self._trigger.has_eligible_from_snapshot(
+            tracks,
+            frame_wh,
+            frame_idx,
+            locked_tids=locked,
+            attempts_map=attempts,
+            last_attempt_map=last_att,
+        )
 
     def process_frame(
         self,
@@ -158,7 +195,9 @@ class LprCascade:
             if not accepted_read:
                 self._voter.record_attempt(tr.track_id, cam_id=self._cam_id, frame_id=frame_idx)
 
-        return self._voter.active_states()
+        states = self._voter.active_states()
+        self._refresh_precheck_snapshot(states)
+        return states
 
     def summary_metrics(self) -> dict[str, float | int]:
         """Compute LPR cascade telemetry and proxy rates for current & exited tracks."""

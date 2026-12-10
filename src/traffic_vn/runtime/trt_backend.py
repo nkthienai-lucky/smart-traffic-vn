@@ -120,9 +120,12 @@ class TrtTensorRunner:
         self._host_in: torch.Tensor | None = None
         self._host_u8: torch.Tensor | None = None
         self._gpu_u8: torch.Tensor | None = None
+        self._host_batch_u8: torch.Tensor | None = None
+        self._gpu_batch_u8: torch.Tensor | None = None
         self._host_out: torch.Tensor | None = None
         self._letterbox_canvas: torch.Tensor | None = None
         self._letterbox_key: tuple[int, ...] | None = None
+        self._coco_idx_tensor: torch.Tensor | None = None
 
     @property
     def backend_name(self) -> str:
@@ -326,22 +329,21 @@ class TrtTensorRunner:
                 details={"engine_path": str(self._engine_path)},
             ) from exc
 
-    def _decode_gpu_predictions(
+    def _decode_gpu_batch_single_sync(
         self,
-        raw_tensor: torch.Tensor,
+        raw_batch: torch.Tensor,
         *,
-        scale: float,
-        pad_left: float,
-        pad_top: float,
+        metas: Sequence[tuple[float, int, int, int, int]],
         conf_floor: float,
         iou_thres: float,
         max_det: int,
         class_mode: Literal["auto", "coco", "canonical"],
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        arr = raw_tensor[0] if raw_tensor.ndim == 3 and raw_tensor.shape[0] == 1 else raw_tensor
-        num_channels = int(arr.shape[0])
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Vectorized cross-batch GPU decode + 1 batched_nms + single D2H sync."""
+        n_batch = int(raw_batch.shape[0])
+        num_channels = int(raw_batch.shape[1])
         if class_mode == "auto":
-            resolved = "canonical" if num_channels == 10 else "coco"
+            resolved: Literal["coco", "canonical"] = "canonical" if num_channels == 10 else "coco"
         else:
             resolved = class_mode
         if resolved == "canonical" and num_channels != 10:
@@ -355,48 +357,77 @@ class TrtTensorRunner:
                 f"class_mode='coco' requires 84 channels (4+80), got {num_channels}",
             )
 
-        preds = arr.transpose(0, 1).to(dtype=torch.float32)  # (N_anc, C+4)
+        preds = raw_batch.transpose(1, 2).to(dtype=torch.float32)  # (B, N_anc, C)
         if resolved == "canonical":
-            cls_scores = preds[:, 4:10]
+            cls_scores = preds[:, :, 4:10]
         else:
-            coco_idx = torch.tensor(_CANONICAL_COCO_INDICES, device=preds.device, dtype=torch.long)
-            cls_scores = preds[:, 4 + coco_idx]
-        confs, cids = torch.max(cls_scores, dim=1)
+            if self._coco_idx_tensor is None or self._coco_idx_tensor.device != preds.device:
+                self._coco_idx_tensor = torch.tensor(
+                    _CANONICAL_COCO_INDICES, device=preds.device, dtype=torch.long
+                )
+            cls_scores = preds[:, :, 4 + self._coco_idx_tensor]
+
+        confs, cids = torch.max(cls_scores, dim=2)
         keep_mask = confs >= conf_floor
-        if not bool(torch.any(keep_mask)):
-            return (
-                np.empty((0, 4), dtype=np.float32),
-                np.empty((0,), dtype=np.float32),
-                np.empty((0,), dtype=np.int64),
+        b_idx, a_idx = torch.nonzero(keep_mask, as_tuple=True)
+        if b_idx.numel() == 0:
+            self._stream.synchronize()
+            return [
+                (
+                    np.empty((0, 4), dtype=np.float32),
+                    np.empty((0,), dtype=np.float32),
+                    np.empty((0,), dtype=np.int64),
+                )
+                for _ in range(n_batch)
+            ]
+
+        sel_boxes = preds[b_idx, a_idx, :4]
+        sel_confs = confs[b_idx, a_idx]
+        sel_cids = cids[b_idx, a_idx]
+        cx = sel_boxes[:, 0]
+        cy = sel_boxes[:, 1]
+        hw = 0.5 * sel_boxes[:, 2]
+        hh = 0.5 * sel_boxes[:, 3]
+        xyxy_lb = torch.stack([cx - hw, cy - hh, cx + hw, cy + hh], dim=1)
+        nms_keys = b_idx * 16 + sel_cids
+        keep_nms = batched_nms(xyxy_lb, sel_confs, nms_keys, float(iou_thres))
+
+        kept_b = b_idx[keep_nms].to(dtype=torch.float32).unsqueeze(1)
+        kept_xyxy = xyxy_lb[keep_nms]
+        kept_cf = sel_confs[keep_nms].unsqueeze(1)
+        kept_cd = sel_cids[keep_nms].to(dtype=torch.float32).unsqueeze(1)
+        packed_gpu = torch.cat([kept_b, kept_xyxy, kept_cf, kept_cd], dim=1)
+        packed_cpu = packed_gpu.cpu().numpy()
+        self._stream.synchronize()
+
+        out_list: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        b_col = packed_cpu[:, 0].astype(np.int64)
+        for b_i, (sc, _, _, pl, pt) in enumerate(metas):
+            rows = packed_cpu[b_col == b_i]
+            if len(rows) > max_det:
+                rows = rows[:max_det]
+            if len(rows) == 0:
+                out_list.append(
+                    (
+                        np.empty((0, 4), dtype=np.float32),
+                        np.empty((0,), dtype=np.float32),
+                        np.empty((0,), dtype=np.int64),
+                    )
+                )
+                continue
+            unlb = np.empty((len(rows), 4), dtype=np.float32)
+            unlb[:, 0] = (rows[:, 1] - float(pl)) / sc
+            unlb[:, 1] = (rows[:, 2] - float(pt)) / sc
+            unlb[:, 2] = (rows[:, 3] - float(pl)) / sc
+            unlb[:, 3] = (rows[:, 4] - float(pt)) / sc
+            out_list.append(
+                (
+                    unlb,
+                    rows[:, 5].astype(np.float32, copy=True),
+                    rows[:, 6].astype(np.int64),
+                )
             )
-
-        kept_boxes = preds[keep_mask, :4]
-        kept_confs = confs[keep_mask]
-        kept_cids = cids[keep_mask]
-        cx = kept_boxes[:, 0]
-        cy = kept_boxes[:, 1]
-        half_w = 0.5 * kept_boxes[:, 2]
-        half_h = 0.5 * kept_boxes[:, 3]
-        xyxy_lb = torch.stack([cx - half_w, cy - half_h, cx + half_w, cy + half_h], dim=1)
-        keep_idx = batched_nms(xyxy_lb, kept_confs, kept_cids, float(iou_thres))
-        if keep_idx.numel() > max_det:
-            keep_idx = keep_idx[:max_det]
-
-        sel_xyxy = xyxy_lb[keep_idx]
-        unlb = torch.stack(
-            [
-                (sel_xyxy[:, 0] - pad_left) / scale,
-                (sel_xyxy[:, 1] - pad_top) / scale,
-                (sel_xyxy[:, 2] - pad_left) / scale,
-                (sel_xyxy[:, 3] - pad_top) / scale,
-            ],
-            dim=1,
-        )
-        return (
-            unlb.cpu().numpy(),
-            kept_confs[keep_idx].cpu().numpy(),
-            kept_cids[keep_idx].cpu().numpy(),
-        )
+        return out_list
 
     def infer_batch_bgr_letterbox(
         self,
@@ -455,6 +486,7 @@ class TrtTensorRunner:
                     metas[0][2],
                     metas[0][3],
                     metas[0][4],
+                    int(pad_value),
                 )
                 if (
                     self._letterbox_canvas is None
@@ -470,24 +502,44 @@ class TrtTensorRunner:
                     )
                     self._letterbox_key = key if all_same else None
 
-                if n_frames == 1:
+                if all_same:
                     _, nw, nh, left, top = metas[0]
-                    u8_shape = (nh, nw, 3)
-                    if self._host_u8 is None or tuple(self._host_u8.shape) != u8_shape:
-                        self._host_u8 = torch.empty(u8_shape, dtype=torch.uint8, pin_memory=True)
-                        self._gpu_u8 = torch.empty(u8_shape, dtype=torch.uint8, device=self._device)
-                    assert self._gpu_u8 is not None
-                    self._host_u8.copy_(torch.from_numpy(resized_list[0]))
-                    self._gpu_u8.copy_(self._host_u8, non_blocking=True)
-                    roi = self._gpu_u8.flip(-1).permute(2, 0, 1).to(dtype=self._input_dtype)
-                    roi.mul_(1.0 / 255.0)
-                    self._letterbox_canvas[0, :, top : top + nh, left : left + nw] = roi
+                    b_shape = (n_frames, nh, nw, 3)
+                    if self._host_batch_u8 is None or tuple(self._host_batch_u8.shape) != b_shape:
+                        self._host_batch_u8 = torch.empty(
+                            b_shape, dtype=torch.uint8, pin_memory=True
+                        )
+                        self._gpu_batch_u8 = torch.empty(
+                            b_shape, dtype=torch.uint8, device=self._device
+                        )
+                    assert self._gpu_batch_u8 is not None
+                    host_np = self._host_batch_u8.numpy()
+                    for b_i, res_arr in enumerate(resized_list):
+                        host_np[b_i] = res_arr
+                    self._gpu_batch_u8.copy_(self._host_batch_u8, non_blocking=True)
+                    roi_b = (
+                        self._gpu_batch_u8.flip(-1)
+                        .permute(0, 3, 1, 2)
+                        .to(dtype=self._input_dtype)
+                        .mul_(1.0 / 255.0)
+                    )
+                    self._letterbox_canvas[:, :, top : top + nh, left : left + nw] = roi_b
                 else:
                     for b_i, (res_arr, (_, nw, nh, left, top)) in enumerate(
                         zip(resized_list, metas, strict=True)
                     ):
-                        u8_gpu = torch.from_numpy(res_arr).to(self._device, non_blocking=True)
-                        roi = u8_gpu.flip(-1).permute(2, 0, 1).to(dtype=self._input_dtype)
+                        u8_shape = (nh, nw, 3)
+                        if self._host_u8 is None or tuple(self._host_u8.shape) != u8_shape:
+                            self._host_u8 = torch.empty(
+                                u8_shape, dtype=torch.uint8, pin_memory=True
+                            )
+                            self._gpu_u8 = torch.empty(
+                                u8_shape, dtype=torch.uint8, device=self._device
+                            )
+                        assert self._gpu_u8 is not None
+                        self._host_u8.copy_(torch.from_numpy(res_arr))
+                        self._gpu_u8.copy_(self._host_u8, non_blocking=False)
+                        roi = self._gpu_u8.flip(-1).permute(2, 0, 1).to(dtype=self._input_dtype)
                         roi.mul_(1.0 / 255.0)
                         self._letterbox_canvas[b_i, :, top : top + nh, left : left + nw] = roi
 
@@ -508,22 +560,14 @@ class TrtTensorRunner:
                 if not ok:
                     raise RuntimeError("TensorRT execute_async_v3 returned False")
 
-                results: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-                for b_i, (sc, _, _, pl, pt) in enumerate(metas):
-                    results.append(
-                        self._decode_gpu_predictions(
-                            out_buf[b_i],
-                            scale=sc,
-                            pad_left=float(pl),
-                            pad_top=float(pt),
-                            conf_floor=conf_floor,
-                            iou_thres=iou_thres,
-                            max_det=max_det,
-                            class_mode=class_mode,
-                        )
-                    )
-                self._stream.synchronize()
-                return results
+                return self._decode_gpu_batch_single_sync(
+                    out_buf,
+                    metas=metas,
+                    conf_floor=conf_floor,
+                    iou_thres=iou_thres,
+                    max_det=max_det,
+                    class_mode=class_mode,
+                )
         except AppError:
             raise
         except Exception as exc:

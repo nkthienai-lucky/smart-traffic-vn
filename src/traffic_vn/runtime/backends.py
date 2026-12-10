@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+import cv2
 import numpy as np
 import yaml
 from pydantic import ValidationError
@@ -16,6 +19,27 @@ from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.schemas import EdgeProfileConfig, EdgeRuntimeBackend
 
 _TRT_BACKENDS = frozenset({"trt_fp16", "trt_int8"})
+_OV_CORE: Any | None = None
+_OV_CORE_LOCK = threading.Lock()
+
+
+def _get_ov_core() -> Any:
+    """Return a process-wide cached OpenVINO Core with safe disk compile cache."""
+    global _OV_CORE
+    with _OV_CORE_LOCK:
+        if _OV_CORE is not None:
+            return _OV_CORE
+        import openvino as ov
+
+        core = ov.Core()
+        try:
+            cache_dir = Path("models/openvino/.ov_cache").resolve()
+            os.makedirs(cache_dir, exist_ok=True)
+            core.set_property({"CACHE_DIR": str(cache_dir)})
+        except Exception:
+            pass
+        _OV_CORE = core
+        return _OV_CORE
 
 
 @runtime_checkable
@@ -185,11 +209,12 @@ class OpenVinoTensorRunner:
                 )
 
         try:
-            import openvino as ov
-
-            core = ov.Core()
+            core = _get_ov_core()
             model = core.read_model(str(path))
-            compiled = core.compile_model(model, device_name)
+            try:
+                compiled = core.compile_model(model, device_name, {"PERFORMANCE_HINT": "LATENCY"})
+            except Exception:
+                compiled = core.compile_model(model, device_name)
         except Exception as exc:
             raise AppError(
                 ErrorCode.CV_MODEL_001,
@@ -197,9 +222,13 @@ class OpenVinoTensorRunner:
                 details={"model_path": str(path), "device": device_name},
             ) from exc
 
+        self._model_path = path
         self._device_name = device_name
         self._compiled = compiled
         self._request = compiled.create_infer_request()
+        self._bgr_request: Any | None = None
+        self._bgr_canvas: np.ndarray | None = None
+        self._bgr_key: tuple[int, ...] | None = None
 
         in_port = compiled.input(0)
         out_port = compiled.output(0)
@@ -261,6 +290,93 @@ class OpenVinoTensorRunner:
             raise AppError(
                 ErrorCode.CV_MODEL_002,
                 f"OpenVINO inference failed: {exc}",
+                details={"backend": self.backend_name},
+            ) from exc
+
+    def _ensure_bgr_request(self) -> Any:
+        if self._bgr_request is not None:
+            return self._bgr_request
+        import openvino as ov
+
+        core = _get_ov_core()
+        model = core.read_model(str(self._model_path))
+        ppp = ov.preprocess.PrePostProcessor(model)
+        ppp.input(0).tensor().set_element_type(ov.Type.u8).set_layout(ov.Layout("NHWC"))
+        ppp.input(0).preprocess().reverse_channels().convert_element_type(ov.Type.f32).scale(255.0)
+        ppp.input(0).model().set_layout(ov.Layout("NCHW"))
+        built = ppp.build()
+        try:
+            compiled = core.compile_model(built, self._device_name, {"PERFORMANCE_HINT": "LATENCY"})
+        except Exception:
+            compiled = core.compile_model(built, self._device_name)
+        self._bgr_request = compiled.create_infer_request()
+        return self._bgr_request
+
+    def infer_bgr_letterbox(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        imgsz: int | tuple[int, int] = 640,
+        pad_value: int = 114,
+    ) -> tuple[np.ndarray, float, float, float]:
+        """Zero-copy uint8 NHWC PrePostProcessor OpenVINO letterbox inference."""
+        target_h, target_w = (
+            (int(imgsz), int(imgsz)) if isinstance(imgsz, int) else (int(imgsz[0]), int(imgsz[1]))
+        )
+        if len(self._input_shape) == 4:
+            exp_h, exp_w = self._input_shape[2], self._input_shape[3]
+            if (exp_h is not None and target_h != exp_h) or (
+                exp_w is not None and target_w != exp_w
+            ):
+                raise AppError(
+                    ErrorCode.CV_MODEL_002,
+                    f"Letterbox ({target_h}, {target_w}) mismatches OpenVINO {self._input_shape}",
+                )
+
+        orig_h, orig_w = frame_bgr.shape[:2]
+        scale = min(target_h / orig_h, target_w / orig_w)
+        new_unpad_w = round(orig_w * scale)
+        new_unpad_h = round(orig_h * scale)
+        left = round(((target_w - new_unpad_w) / 2.0) - 0.1)
+        top = round(((target_h - new_unpad_h) / 2.0) - 0.1)
+
+        roi = (
+            cv2.resize(frame_bgr, (new_unpad_w, new_unpad_h), interpolation=cv2.INTER_LINEAR)
+            if (orig_w, orig_h) != (new_unpad_w, new_unpad_h)
+            else frame_bgr
+        )
+
+        key = (target_h, target_w, new_unpad_w, new_unpad_h, left, top, int(pad_value))
+        if (
+            self._bgr_canvas is None
+            or self._bgr_canvas.shape != (1, target_h, target_w, 3)
+            or self._bgr_key != key
+        ):
+            self._bgr_canvas = np.full((1, target_h, target_w, 3), int(pad_value), dtype=np.uint8)
+            self._bgr_key = key
+
+        self._bgr_canvas[0, top : top + new_unpad_h, left : left + new_unpad_w, :] = roi
+
+        try:
+            import openvino as ov
+
+            req = self._ensure_bgr_request()
+            ov_tensor = ov.Tensor(self._bgr_canvas, shared_memory=True)
+            req.set_input_tensor(ov_tensor)
+            req.infer()
+            out = req.get_output_tensor(0).data
+            return (
+                np.asarray(out, dtype=np.float32).copy(),
+                scale,
+                float(left),
+                float(top),
+            )
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError(
+                ErrorCode.CV_MODEL_002,
+                f"OpenVINO BGR letterbox inference failed: {exc}",
                 details={"backend": self.backend_name},
             ) from exc
 

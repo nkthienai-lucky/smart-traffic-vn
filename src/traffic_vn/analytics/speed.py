@@ -114,14 +114,12 @@ class SlidingWindowSpeedEstimator:
 
         min_pair_ms = self._cfg.min_pair_dt_sec * 1000.0
         dt_mat = t_arr[None, :] - t_arr[:, None]
-        valid = dt_mat >= min_pair_ms
+        row_idx, col_idx = np.nonzero(dt_mat >= min_pair_ms)
 
-        if bool(np.any(valid)):
-            dx = x_arr[None, :] - x_arr[:, None]
-            dy = y_arr[None, :] - y_arr[:, None]
-            dt_s = dt_mat[valid] / 1000.0
-            vx = dx[valid] / dt_s
-            vy = dy[valid] / dt_s
+        if row_idx.size > 0:
+            dt_s = dt_mat[row_idx, col_idx] / 1000.0
+            vx = (x_arr[col_idx] - x_arr[row_idx]) / dt_s
+            vy = (y_arr[col_idx] - y_arr[row_idx]) / dt_s
             finite_mask = np.isfinite(vx) & np.isfinite(vy)
             if not bool(np.any(finite_mask)):
                 return SpeedSample.model_construct(

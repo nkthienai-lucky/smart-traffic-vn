@@ -244,6 +244,7 @@ def linear_match(
     min_biou: float = 0.20,
     size_ratio_max: float | None = 2.5,
     extra_disallow_mask: np.ndarray | None = None,
+    extra_cost: np.ndarray | None = None,
 ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
     """Match two (N, 4)/(M, 4) XYXY box sets via gated finite Hungarian assignment."""
     arr_a = _validate_boxes(boxes_a, "boxes_a")
@@ -263,6 +264,10 @@ def linear_match(
         invalid_mask = invalid_mask | extra_disallow_mask
 
     cost = 1.0 - biou
+    if extra_cost is not None:
+        if extra_cost.shape != (n, m):
+            raise ValueError(f"extra_cost must have shape {(n, m)}, got {extra_cost.shape}")
+        cost = cost + extra_cost
     cost[invalid_mask] = _DISALLOWED_COST
     row_ind, col_ind = linear_sum_assignment(cost)
 

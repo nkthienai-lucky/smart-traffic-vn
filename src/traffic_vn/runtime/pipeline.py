@@ -40,16 +40,24 @@ from traffic_vn.schemas import (
 )
 from traffic_vn.tracking.factory import create_tracker
 
+_NVML_HANDLE: Any | None = None
+_NVML_UNAVAILABLE = False
+
 
 def _sample_vram_mb() -> float:
+    global _NVML_HANDLE, _NVML_UNAVAILABLE
+    if _NVML_UNAVAILABLE:
+        return 0.0
     try:
         import pynvml
 
-        pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        if _NVML_HANDLE is None:
+            pynvml.nvmlInit()
+            _NVML_HANDLE = pynvml.nvmlDeviceGetHandleByIndex(0)
+        info = pynvml.nvmlDeviceGetMemoryInfo(_NVML_HANDLE)
         return float(info.used) / (1024.0 * 1024.0)
     except Exception:
+        _NVML_UNAVAILABLE = True
         return 0.0
 
 
@@ -335,8 +343,9 @@ class EdgeTrafficPipeline:
         self.detector = OnnxNanoDetector(
             runner=veh_runner,
             model_name=Path(resolved_models["vehicle"][0]).stem,
-            conf_floor=0.20,
-            iou_thres=0.45,
+            conf_floor=0.15,
+            iou_thres=0.60,
+            conf_floor_by_class={0: 0.16, 1: 0.18, 2: 0.18, 3: 0.18, 4: 0.12, 5: 0.15},
             class_mode="canonical",
             traffic_postprocess=True,
             suppress_riders=False,

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -218,6 +219,7 @@ class OnnxNanoDetector:
         class_mode: Literal["auto", "coco", "canonical"] = "auto",
         traffic_postprocess: bool = False,
         suppress_riders: bool = False,
+        conf_floor_by_class: Mapping[int, float] | None = None,
         logger: StructuredLogger | None = None,
     ) -> None:
         from traffic_vn.runtime.backends import OnnxTensorRunner
@@ -232,6 +234,16 @@ class OnnxNanoDetector:
             self._onnx_path.stem if self._onnx_path is not None else "nano_vehicle"
         )
         self._conf_floor = conf_floor
+        self._conf_floor_by_class: dict[int, float] = (
+            {int(k): float(v) for k, v in conf_floor_by_class.items()}
+            if conf_floor_by_class
+            else {}
+        )
+        self._decode_conf_floor = (
+            min(float(conf_floor), min(self._conf_floor_by_class.values()))
+            if self._conf_floor_by_class
+            else float(conf_floor)
+        )
         self._iou_thres = iou_thres
         self._max_det = max_det
         self._class_mode: Literal["auto", "coco", "canonical"] = class_mode
@@ -251,7 +263,12 @@ class OnnxNanoDetector:
         elif len(in_shape) == 4 and isinstance(in_shape[2], int) and isinstance(in_shape[3], int):
             self._imgsz_hw = (int(in_shape[2]), int(in_shape[3]))
         else:
-            self._imgsz_hw = (640, 640)
+            runner_path_raw = getattr(self._runner, "_model_path", None) or getattr(
+                self._runner, "_engine_path", None
+            )
+            runner_path = Path(runner_path_raw) if runner_path_raw is not None else None
+            meta_hw = self._read_meta_imgsz_hw(self._onnx_path or runner_path)
+            self._imgsz_hw = meta_hw if meta_hw is not None else (640, 640)
         self._imgsz = self._imgsz_hw
 
         self._param_count = self._runner.param_count or 0
@@ -263,6 +280,41 @@ class OnnxNanoDetector:
         self._input_name = self._runner.input_name
         self._output_name = self._runner.output_name
         self._active_provider = self._runner.backend_name
+
+    @staticmethod
+    def _read_meta_imgsz_hw(model_path: Path | None) -> tuple[int, int] | None:
+        if model_path is None:
+            return None
+        meta_path = model_path.with_name(f"{model_path.name}.meta.json")
+        if not meta_path.is_file():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            hw = meta.get("imgsz_hw")
+            if (
+                isinstance(hw, list)
+                and len(hw) == 2
+                and all(isinstance(v, int) and v > 0 for v in hw)
+            ):
+                return (int(hw[0]), int(hw[1]))
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def _filter_and_postprocess(self, decoded: list[Detection]) -> list[Detection]:
+        if self._conf_floor_by_class:
+            decoded = [
+                d
+                for d in decoded
+                if d.conf >= self._conf_floor_by_class.get(int(d.class_id), self._conf_floor)
+            ]
+        if not self._traffic_postprocess:
+            return decoded
+        return postprocess_traffic_detections(
+            decoded,
+            same_class_iou_thres=max(0.60, float(self._iou_thres)),
+            suppress_riders=self._suppress_riders,
+        )
 
     @property
     def model_name(self) -> str:
@@ -317,7 +369,7 @@ class OnnxNanoDetector:
             batch_res = gpu_batch_fn(
                 frames_bgr,
                 imgsz=self._imgsz_hw,
-                conf_floor=self._conf_floor,
+                conf_floor=self._decode_conf_floor,
                 iou_thres=self._iou_thres,
                 max_det=self._max_det,
                 class_mode=self._class_mode,
@@ -333,15 +385,7 @@ class OnnxNanoDetector:
                     fh,
                     logger=self._logger,
                 )
-                outputs.append(
-                    postprocess_traffic_detections(
-                        decoded,
-                        same_class_iou_thres=self._iou_thres,
-                        suppress_riders=self._suppress_riders,
-                    )
-                    if self._traffic_postprocess
-                    else decoded
-                )
+                outputs.append(self._filter_and_postprocess(decoded))
             return outputs
 
         outputs = []
@@ -360,21 +404,13 @@ class OnnxNanoDetector:
                     scale=scale,
                     pad_left=pad_l,
                     pad_top=pad_t,
-                    conf_floor=self._conf_floor,
+                    conf_floor=self._decode_conf_floor,
                     iou_thres=self._iou_thres,
                     max_det=self._max_det,
                     class_mode=self._class_mode,
                     logger=self._logger,
                 )
-                outputs.append(
-                    postprocess_traffic_detections(
-                        decoded,
-                        same_class_iou_thres=self._iou_thres,
-                        suppress_riders=self._suppress_riders,
-                    )
-                    if self._traffic_postprocess
-                    else decoded
-                )
+                outputs.append(self._filter_and_postprocess(decoded))
             return outputs
 
         metas: list[tuple[int, int, float, float, float]] = []
@@ -393,19 +429,11 @@ class OnnxNanoDetector:
                 scale=scale,
                 pad_left=pad_l,
                 pad_top=pad_t,
-                conf_floor=self._conf_floor,
+                conf_floor=self._decode_conf_floor,
                 iou_thres=self._iou_thres,
                 max_det=self._max_det,
                 class_mode=self._class_mode,
                 logger=self._logger,
             )
-            outputs.append(
-                postprocess_traffic_detections(
-                    decoded,
-                    same_class_iou_thres=self._iou_thres,
-                    suppress_riders=self._suppress_riders,
-                )
-                if self._traffic_postprocess
-                else decoded
-            )
+            outputs.append(self._filter_and_postprocess(decoded))
         return outputs

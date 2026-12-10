@@ -46,6 +46,7 @@ def train_vehicle_detector(
         epochs=cfg.epochs,
         batch=cfg.batch,
         amp=cfg.amp,
+        optimizer=cfg.optimizer,
         close_mosaic=cfg.close_mosaic,
         lr0=cfg.lr0,
         cos_lr=cfg.cos_lr,

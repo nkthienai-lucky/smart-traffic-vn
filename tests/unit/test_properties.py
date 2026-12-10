@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import string
 from typing import Any
 
 import numpy as np
@@ -108,10 +109,10 @@ def test_property_qa_gate_catches_every_insufficient_temporal_gap(
 @settings(max_examples=50)
 @given(
     secret=st.text(
-        alphabet=st.characters(min_codepoint=48, max_codepoint=122),
+        alphabet=string.ascii_letters + string.digits,
         min_size=10,
         max_size=24,
-    ).filter(lambda s: s.isalnum()),
+    ),
 )
 def test_property_scrub_secrets_never_leaks_tokens_in_nested_payloads(secret: str) -> None:
     kgat = f"KGAT_{secret}"

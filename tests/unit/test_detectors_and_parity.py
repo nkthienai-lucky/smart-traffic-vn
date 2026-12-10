@@ -265,3 +265,32 @@ def test_onnx_detector_traffic_postprocess_keeps_persons_when_suppress_riders_fa
     )
     preds = det.predict(np.zeros((640, 640, 3), dtype=np.uint8))
     assert sorted(int(d.class_id) for d in preds) == [0, 5]
+
+
+def test_postprocess_preserves_bicycle_and_det_metrics_unmatched_gt(tmp_path: Path) -> None:
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from eval.det_metrics import compute_coco_ap
+
+    moto = Detection(
+        xyxy=(100.0, 100.0, 170.0, 220.0), conf=0.75, class_id=0, class_name="motorbike"
+    )
+    bike = Detection(xyxy=(104.0, 108.0, 166.0, 218.0), conf=0.22, class_id=4, class_name="bicycle")
+    car = Detection(xyxy=(300.0, 150.0, 420.0, 260.0), conf=0.82, class_id=1, class_name="car")
+    bike_near_car = Detection(
+        xyxy=(310.0, 165.0, 375.0, 255.0), conf=0.14, class_id=4, class_name="bicycle"
+    )
+    kept = postprocess_traffic_detections([moto, bike, car, bike_near_car])
+    assert sorted(int(d.class_id) for d in kept) == [0, 1, 4, 4]
+
+    # Two overlapping GTs of class 0; pred1 closer to GT0, pred2 overlaps both -> must match GT1.
+    gt = [[(0, (10.0, 10.0, 50.0, 50.0)), (0, (16.0, 10.0, 56.0, 50.0))]]
+    preds = [
+        [
+            Detection(xyxy=(11.0, 10.0, 51.0, 50.0), conf=0.90, class_id=0, class_name="motorbike"),
+            Detection(xyxy=(12.0, 10.0, 52.0, 50.0), conf=0.70, class_id=0, class_name="motorbike"),
+        ]
+    ]
+    res = compute_coco_ap(gt, preds, class_names={0: "motorbike"})
+    assert res["mAP50"] == pytest.approx(1.0)

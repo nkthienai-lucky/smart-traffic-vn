@@ -204,6 +204,7 @@ class VehicleTrainConfig(_StrictModel):
     epochs: PositiveInt = 50
     batch: PositiveInt = 16
     amp: bool = True
+    optimizer: str = "SGD"
     close_mosaic: NonNegativeInt = 10
     lr0: PositiveFloat = 0.005
     cos_lr: bool = False
@@ -225,9 +226,16 @@ class PerspectiveTrackerConfig(_StrictModel):
     """Configuration for Perspective-Aware C-BIoU + NSA Kalman tracker."""
 
     high_conf: ConfScore = 0.45
-    conf_low: ConfScore = 0.18
-    activation_thres: ConfScore = 0.40
+    conf_low: ConfScore = 0.16
+    activation_thres: ConfScore = 0.55
     min_consecutive_frames: PositiveInt = 3
+    instant_confirm_conf: ConfScore = 0.90
+    fast_confirm_conf: ConfScore = 0.60
+    tentative_max_miss: NonNegativeInt = 1
+    stage3_max_tsu: PositiveInt = 5
+    ocm_weight: NonNegativeFloat = 0.18
+    lost_vel_damping: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.90
+    enable_oru: bool = True
     lost_track_buffer_sec: PositiveFloat = 2.0
     effective_fps: PositiveFloat = 30.0
     beta_1: NonNegativeFloat = 0.15

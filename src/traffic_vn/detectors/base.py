@@ -170,7 +170,7 @@ def sanitize_raw_detections(
     return valid
 
 
-_VEHICLE_CLASSES: frozenset[int] = frozenset({0, 1, 2, 3, 4})
+_FOUR_WHEELER_CLASSES: frozenset[int] = frozenset({1, 2, 3})
 _BIKE_CLASSES: frozenset[int] = frozenset({0, 4})
 
 
@@ -196,12 +196,12 @@ def box_iou_and_iomin(
 def postprocess_traffic_detections(
     detections: Sequence[Detection],
     *,
-    same_class_iou_thres: float = 0.45,
-    nested_iou_thres: float = 0.35,
-    nested_iomin_thres: float = 0.80,
-    cross_vehicle_iou_thres: float = 0.50,
-    cross_vehicle_nested_iou: float = 0.40,
-    cross_vehicle_nested_iomin: float = 0.85,
+    same_class_iou_thres: float = 0.60,
+    nested_iou_thres: float = 0.40,
+    nested_iomin_thres: float = 0.90,
+    cross_vehicle_iou_thres: float = 0.72,
+    cross_vehicle_nested_iou: float = 0.60,
+    cross_vehicle_nested_iomin: float = 0.90,
     suppress_riders: bool = True,
     rider_min_bike_conf: float = 0.25,
 ) -> list[Detection]:
@@ -228,7 +228,7 @@ def postprocess_traffic_detections(
     kept_idx: list[int] = []
     for i in range(n):
         c_cid = cids[i]
-        c_is_veh = c_cid in _VEHICLE_CLASSES
+        c_is_four_wheeler = c_cid in _FOUR_WHEELER_CLASSES
         iou_row = iou_mat[i]
         iomin_row = iomin_mat[i]
         suppressed = False
@@ -244,8 +244,8 @@ def postprocess_traffic_detections(
                     suppressed = True
                     break
             elif (
-                c_is_veh
-                and e_cid in _VEHICLE_CLASSES
+                c_is_four_wheeler
+                and e_cid in _FOUR_WHEELER_CLASSES
                 and (
                     iou >= cross_vehicle_iou_thres
                     or (

@@ -10,7 +10,11 @@ from typing import Any
 
 import numpy as np
 
-from traffic_vn.analytics.homography import HomographyProjector, point_in_polygon
+from traffic_vn.analytics.homography import (
+    HomographyProjector,
+    as_polygon_array,
+    point_in_polygon,
+)
 from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES
 from traffic_vn.schemas import (
     CameraCalibrationConfig,
@@ -47,6 +51,7 @@ class _RuleEntry:
 class _LanePolygonPx:
     cfg: LaneZoneConfig
     poly_px: list[Point2D]
+    poly_arr: np.ndarray
     unit_dir: Point2D | None
 
 
@@ -54,6 +59,7 @@ class _LanePolygonPx:
 class _NoStopPolygonPx:
     cfg: NoStopZoneConfig
     poly_px: list[Point2D]
+    poly_arr: np.ndarray
 
 
 def _serialize_key(key: FsmKey) -> str:
@@ -84,21 +90,26 @@ class ViolationFSM:
                 dx, dy = lane.allowed_direction_world
                 norm = math.hypot(dx, dy)
                 unit_dir = (dx / norm, dy / norm)
+            poly_px = [(p[0] * self._w, p[1] * self._h) for p in lane.polygon_norm]
             self._lanes.append(
                 _LanePolygonPx(
                     cfg=lane,
-                    poly_px=[(p[0] * self._w, p[1] * self._h) for p in lane.polygon_norm],
+                    poly_px=poly_px,
+                    poly_arr=as_polygon_array(poly_px),
                     unit_dir=unit_dir,
                 )
             )
 
-        self._no_stop_zones: list[_NoStopPolygonPx] = [
-            _NoStopPolygonPx(
-                cfg=zone,
-                poly_px=[(p[0] * self._w, p[1] * self._h) for p in zone.polygon_norm],
+        self._no_stop_zones: list[_NoStopPolygonPx] = []
+        for zone in config.no_stop_zones:
+            poly_px = [(p[0] * self._w, p[1] * self._h) for p in zone.polygon_norm]
+            self._no_stop_zones.append(
+                _NoStopPolygonPx(
+                    cfg=zone,
+                    poly_px=poly_px,
+                    poly_arr=as_polygon_array(poly_px),
+                )
             )
-            for zone in config.no_stop_zones
-        ]
 
         self._entries: dict[FsmKey, _RuleEntry] = {}
         self._world_trajectories: dict[int, deque[tuple[int, float, float]]] = {}
@@ -154,7 +165,12 @@ class ViolationFSM:
                 continue
 
             foot_px = HomographyProjector.footpoint_from_xyxy(tr.xyxy)
-            world_xy = self._projector.pixel_to_world(foot_px[0], foot_px[1])
+            speed_sample = speeds.get(tid)
+            world_xy = (
+                speed_sample.world_xy_m
+                if speed_sample is not None and speed_sample.world_xy_m is not None
+                else self._projector.pixel_to_world(foot_px[0], foot_px[1])
+            )
             if world_xy is not None:
                 self._append_world_trajectory(tid, ts_ms, world_xy)
 
@@ -163,11 +179,10 @@ class ViolationFSM:
                 if plate_states and tid in plate_states and plate_states[tid].status == "CONFIRMED"
                 else None
             )
-            speed_sample = speeds.get(tid)
             speed_kmh = speed_sample.speed_kmh if speed_sample is not None else None
 
             containing_lanes = [
-                lane for lane in self._lanes if point_in_polygon(foot_px, lane.poly_px)
+                lane for lane in self._lanes if point_in_polygon(foot_px, lane.poly_arr)
             ]
 
             # Evaluate lane rules (WRONG_WAY and WRONG_LANE) only for vehicle classes.
@@ -221,7 +236,7 @@ class ViolationFSM:
             for ns_zone in self._no_stop_zones:
                 if tr.class_id not in ns_zone.cfg.applicable_classes:
                     continue
-                if not point_in_polygon(foot_px, ns_zone.poly_px):
+                if not point_in_polygon(foot_px, ns_zone.poly_arr):
                     continue
                 ns_key: FsmKey = (tid, "ILLEGAL_STOP", ns_zone.cfg.zone_id)
                 seen_keys_this_frame.add(ns_key)

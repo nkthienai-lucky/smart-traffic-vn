@@ -21,6 +21,7 @@ from traffic_vn.logging_utils import StructuredLogger, scrub_secrets
 from traffic_vn.runtime.backends import (
     OnnxTensorRunner,
     OpenVinoTensorRunner,
+    _get_ov_core,
     load_edge_profile,
     normalize_tensor_shape,
 )
@@ -47,6 +48,7 @@ def test_load_both_edge_profile_yamls() -> None:
     assert cpu_cfg.backend == "openvino_cpu"
     assert cpu_cfg.detect_stride == 3
     assert cpu_cfg.motion_gate.enabled is True
+    assert cpu_cfg.async_lpr is True
     assert cpu_cfg.target_width == 1280 and cpu_cfg.target_height == 720
 
 
@@ -88,6 +90,16 @@ def test_normalize_tensor_shape_and_openvino_ort_parity(tmp_path: Path) -> None:
     y_ov = ov_runner.infer(x)
     assert y_ort.shape == y_ov.shape == (1, 2, 32, 32)
     assert float(np.max(np.abs(y_ort - y_ov))) < 1e-4
+
+    # Singleton ov.Core reuse + PrePostProcessor infer_bgr_letterbox exact parity
+    assert _get_ov_core() is _get_ov_core()
+    bgr = np.random.default_rng(11).integers(0, 256, size=(32, 32, 3), dtype=np.uint8)
+    y_bgr, scale, pad_l, pad_t = ov_runner.infer_bgr_letterbox(bgr, imgsz=32)
+    assert scale == 1.0 and pad_l == 0.0 and pad_t == 0.0
+    nchw_ref = (cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) / 255.0)[
+        None, ...
+    ]
+    assert float(np.max(np.abs(y_bgr - ov_runner.infer(nchw_ref)))) < 1e-4
 
 
 def test_fastapi_rest_ws_and_503_handling(tmp_path: Path) -> None:
@@ -401,5 +413,66 @@ def test_async_lpr_worker_non_blocking_latest_frame() -> None:
         assert worker.last_error is None
         states = worker.latest_states()
         assert 7 in states and states[7].plate_text == "59A-123.45"
+    finally:
+        worker.close()
+
+
+def test_async_lpr_worker_snapshot_precheck_and_zero_copy_stale_prune() -> None:
+    import time
+    from typing import cast
+
+    from traffic_vn.lpr.async_worker import AsyncLprWorker
+    from traffic_vn.lpr.lpd_onnx_adapter import OnnxLpdPoseDetector
+    from traffic_vn.lpr.ocr_onnx_adapter import OnnxPlateOcr
+    from traffic_vn.lpr.pipeline import LprCascade
+
+    class _FakeLpd:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def predict(self, veh_crop: np.ndarray) -> list[Any]:
+            del veh_crop
+            self.calls += 1
+            time.sleep(0.005)
+            return []
+
+    class _FakeOcr:
+        def predict_with_probs(self, warped: np.ndarray) -> tuple[Any, np.ndarray]:
+            raise AssertionError("OCR should not be called when LPD returns empty")
+
+    cascade = LprCascade(
+        cast(OnnxLpdPoseDetector, _FakeLpd()),
+        cast(OnnxPlateOcr, _FakeOcr()),
+        cam_id="conc_cam",
+    )
+    worker = AsyncLprWorker(cascade)
+    try:
+        frame = np.random.default_rng(42).integers(0, 256, size=(720, 1280, 3), dtype=np.uint8)
+        trks = [
+            TrackState(
+                track_id=i,
+                frame_idx=0,
+                ts_ms=0,
+                xyxy=(300.0 + i * 80.0, 380.0, 420.0 + i * 80.0, 620.0),
+                conf=0.9,
+                class_id=0,
+                age_frames=3,
+                time_since_update=0,
+            )
+            for i in range(1, 5)
+        ]
+        for fi in range(30):
+            worker.submit(frame, trks, frame_idx=fi)
+            time.sleep(0.001)
+        assert worker.wait_idle(2.0)
+        assert worker.last_error is None
+        assert len(worker.latest_states()) > 0
+
+        # Track exit: advance past stale_grace_frames (60) without eligible tracks so prune runs.
+        for fi in range(100, 200, 16):
+            worker.submit(frame, [], frame_idx=fi)
+        assert worker.wait_idle(2.0)
+        assert worker.last_error is None
+        assert worker.latest_states() == {}
     finally:
         worker.close()
