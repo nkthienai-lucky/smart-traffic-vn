@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 
 from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES
 from traffic_vn.detectors.base import BaseDetector
-from traffic_vn.schemas import Detection
 
 _IOU_THRESHOLDS = np.linspace(0.50, 0.95, 10, dtype=np.float64)
 _RECALL_POINTS = np.linspace(0.0, 1.0, 101, dtype=np.float64)
@@ -43,17 +43,21 @@ def _ap_101(recalls: np.ndarray, precisions: np.ndarray) -> float:
 
 def compute_coco_ap(
     ground_truths: Sequence[Sequence[tuple[int, tuple[float, float, float, float]]]],
-    predictions: Sequence[Sequence[Detection]],
+    predictions: Sequence[Sequence[Any]],
+    *,
+    class_names: Mapping[int, str] | None = None,
 ) -> dict[str, object]:
     """Compute COCO mAP50, mAP50-95, and per-class AP50 from XYXY pixel boxes."""
     if len(ground_truths) != len(predictions):
         raise ValueError("ground_truths and predictions must have equal image counts")
 
+    active_classes = class_names if class_names is not None else CANONICAL_CLASSES
+    name_to_id = {name: cid for cid, name in active_classes.items()}
     per_class_ap50: dict[str, float] = {}
     ap50_vals: list[float] = []
     ap50_95_vals: list[float] = []
 
-    for cid, cname in CANONICAL_CLASSES.items():
+    for cid, cname in active_classes.items():
         gt_by_img: dict[int, np.ndarray] = {}
         total_gt = 0
         pred_records: list[tuple[float, int, np.ndarray]] = []
@@ -64,7 +68,11 @@ def compute_coco_ap(
                 gt_by_img[img_idx] = np.asarray(c_gts, dtype=np.float64)
                 total_gt += len(c_gts)
             for d in det_list:
-                if int(d.class_id) == cid:
+                d_cid = getattr(d, "class_id", None)
+                if d_cid is None:
+                    p_cls = getattr(d, "plate_class", None)
+                    d_cid = name_to_id.get(str(p_cls), -1)
+                if int(d_cid) == cid:
                     box_arr = np.asarray(d.xyxy, dtype=np.float64)
                     pred_records.append((float(d.conf), img_idx, box_arr))
 
@@ -116,11 +124,12 @@ def compute_coco_ap(
 
 def evaluate_yolo_val_split(
     dataset_dir: Path,
-    detector: BaseDetector,
+    detector: BaseDetector | Any,
     *,
     split: str = "val",
+    class_names: Mapping[int, str] | None = None,
 ) -> dict[str, object]:
-    """Run BaseDetector over a YOLO image/label split and compute Silver-Val COCO AP."""
+    """Run detector over a YOLO image/label split and compute Silver-Val COCO AP."""
     img_dir = dataset_dir / "images" / split
     lbl_dir = dataset_dir / "labels" / split
     img_paths = sorted(
@@ -132,7 +141,7 @@ def evaluate_yolo_val_split(
         raise FileNotFoundError(f"No images found under {img_dir}")
 
     gt_all: list[list[tuple[int, tuple[float, float, float, float]]]] = []
-    pred_all: list[list[Detection]] = []
+    pred_all: list[list[Any]] = []
     detector.warmup(2)
 
     for img_path in img_paths:
@@ -155,6 +164,6 @@ def evaluate_yolo_val_split(
                 y2 = (cy + 0.5 * bh) * h
                 gt_boxes.append((cid, (x1, y1, x2, y2)))
         gt_all.append(gt_boxes)
-        pred_all.append(detector.predict(frame))
+        pred_all.append(list(detector.predict(frame)))
 
-    return compute_coco_ap(gt_all, pred_all)
+    return compute_coco_ap(gt_all, pred_all, class_names=class_names)
