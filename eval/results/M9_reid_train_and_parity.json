@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "8c75879",
+  "created_at_iso": "2026-12-10T15:27:01.648935Z",
+  "param_count_pt": 1934157,
+  "param_count_onnx": 1163928,
+  "onnx_size_mb": 4.5929,
+  "engine_size_mb": 3.5857,
+  "train_tracklet_ids": 1483,
+  "val_tracklet_ids": 80,
+  "rkd_crops": 6000,
+  "final_loss": 2.4178,
+  "val_rank1": 0.95,
+  "val_pos_neg_cos_margin": 0.3524,
+  "val_collapsed": false,
+  "parity_pt_vs_onnx_min_cos": 1.0,
+  "parity_pt_vs_onnx_mean_cos": 1.0,
+  "parity_trt_fp16_vs_onnx_min_cos": 0.999997,
+  "parity_trt_fp16_vs_onnx_mean_cos": 0.999998,
+  "parity_openvino_vs_onnx_min_cos": 1.0,
+  "parity_openvino_vs_onnx_mean_cos": 1.0,
+  "passed": true
+}

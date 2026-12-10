@@ -23,6 +23,26 @@ COCO_TO_CANONICAL: dict[int, int] = {
 }
 
 
+_CLASS_NAME_ALIASES: dict[str, str] = {
+    "motorcycle": "motorbike",
+    "moto": "motorbike",
+    "motor": "motorbike",
+    "bike": "bicycle",
+    "pedestrian": "person",
+}
+
+
 def map_coco_class(coco_id: int) -> int | None:
     """Map a COCO class ID to the canonical class ID, or None if out of scope."""
     return COCO_TO_CANONICAL.get(coco_id)
+
+
+def normalize_canonical_class_name(name: str) -> str:
+    """Normalize external/cross-repo class strings into the canonical 6-class taxonomy."""
+    key = name.strip().lower()
+    mapped = _CLASS_NAME_ALIASES.get(key, key)
+    if mapped not in CANONICAL_NAME_TO_ID:
+        raise ValueError(
+            f"Unknown class name {name!r}; expected one of {tuple(CANONICAL_NAME_TO_ID)}"
+        )
+    return mapped

@@ -749,3 +749,95 @@ class PrecisionGateReport(_StrictModel):
     calibration_split: Literal["train"] = "train"
     records: list[PrecisionGateRecord]
     all_passed: bool
+
+
+class ReidConfig(_StrictModel):
+    """Configuration for All-Nano OSNet-AIN x0.5 Dual-Part Re-ID & Lazy Quality Gate."""
+
+    input_hw: tuple[PositiveInt, PositiveInt] = (256, 192)
+    emb_dim: PositiveInt = 512
+    max_keyframes_per_track: PositiveInt = 6
+    min_area_motorbike_px: FinitePositiveFloat = 600.0
+    min_area_vehicle_px: FinitePositiveFloat = 1200.0
+    max_occlusion_iou: ConfScore = 0.45
+    max_border_truncation: ConfScore = 0.25
+    viewpoint_angle_deg: Annotated[float, Field(gt=0.0, le=180.0, allow_inf_nan=False)] = 35.0
+    aspect_ratio_shift: FinitePositiveFloat = 0.25
+    alt_proto_cos_thres: ConfScore = 0.72
+    alt_proto_min_quality: ConfScore = 0.60
+    sharpness_ref: FinitePositiveFloat = 180.0
+
+
+def _default_d_max_nominal() -> dict[CanonicalClassName, FinitePositiveFloat]:
+    return {
+        "motorbike": 2.2,
+        "bicycle": 2.2,
+        "person": 2.2,
+        "car": 4.5,
+        "bus": 7.0,
+        "truck": 7.0,
+    }
+
+
+def _default_d_max_occluded() -> dict[CanonicalClassName, FinitePositiveFloat]:
+    return {
+        "motorbike": 3.5,
+        "bicycle": 3.5,
+        "person": 3.5,
+        "car": 6.5,
+        "bus": 9.5,
+        "truck": 9.5,
+    }
+
+
+class MtmcConfig(_StrictModel):
+    """Configuration for Multi-Modal LPR + Visual Re-ID + ST Graph MTMC association."""
+
+    d_max_nominal_m: dict[CanonicalClassName, FinitePositiveFloat] = Field(
+        default_factory=_default_d_max_nominal
+    )
+    d_max_occluded_m: dict[CanonicalClassName, FinitePositiveFloat] = Field(
+        default_factory=_default_d_max_occluded
+    )
+    window_sec: FinitePositiveFloat = 120.0
+    tau_visual: ConfScore = 0.19
+    tau_fuzzy_ocr: ConfScore = 0.38
+    min_plate_vis_sanity: ConfScore = 0.30
+    clone_vis_ceiling: ConfScore = 0.25
+    use_rust_gallery: bool = True
+    alpha_qe: FinitePositiveFloat = 3.0
+    qe_min_quality: ConfScore = 0.65
+    offline_k1: PositiveInt = 20
+    offline_k2: PositiveInt = 6
+    offline_lambda: ConfScore = 0.30
+
+
+class GlobalTrackLink(_StrictModel):
+    """Cross-camera MTMC assignment link for a local camera tracklet."""
+
+    global_id: str = Field(min_length=1)
+    camera_id: str = Field(min_length=1)
+    track_id: NonNegativeInt
+    class_name: CanonicalClassName
+    plate_text: str | None = None
+    match_tier: Literal["NEW", "TIER1_PLATE", "TIER1_5_FUZZY_OCR", "TIER2_VISUAL_ST"]
+    match_cost: FiniteNonNegativeFloat
+    visual_sim: Annotated[float, Field(ge=-1.0, le=1.0, allow_inf_nan=False)]
+    st_penalty: ConfScore
+    first_seen_ms: NonNegativeInt
+    last_seen_ms: NonNegativeInt
+
+
+class PlateAnomalyEvent(_StrictModel):
+    """Duplicate-plate clone or physically impossible cross-camera teleportation alert."""
+
+    anomaly_id: str = Field(min_length=1)
+    plate_text: str = Field(min_length=1)
+    cam_a: str = Field(min_length=1)
+    track_a: NonNegativeInt
+    cam_b: str = Field(min_length=1)
+    track_b: NonNegativeInt
+    ts_a_ms: NonNegativeInt
+    ts_b_ms: NonNegativeInt
+    reason: str = Field(min_length=1)
+    visual_sim: Annotated[float, Field(ge=-1.0, le=1.0, allow_inf_nan=False)]

@@ -22,6 +22,8 @@ class ErrorCode(StrEnum):
     CV_CALIB_001 = "CV_CALIB_001"
     CV_DATA_001 = "CV_DATA_001"
     CV_API_001 = "CV_API_001"
+    CV_REID_001 = "CV_REID_001"
+    CV_MTMC_001 = "CV_MTMC_001"
 
 
 Severity = Literal["P0", "P1", "P2", "P3"]
@@ -49,6 +51,8 @@ ERROR_META: dict[ErrorCode, ErrorMeta] = {
     ErrorCode.CV_CALIB_001: ErrorMeta("P2", False, None),
     ErrorCode.CV_DATA_001: ErrorMeta("P1", False, None),
     ErrorCode.CV_API_001: ErrorMeta("P2", True, 503),
+    ErrorCode.CV_REID_001: ErrorMeta("P1", False, None),
+    ErrorCode.CV_MTMC_001: ErrorMeta("P2", False, None),
 }
 
 

@@ -1,10 +1,12 @@
 //! Pure-Rust PyO3 Perspective-Aware C-BIoU + NSA Kalman tracker crate.
 
 pub mod cbiou;
+pub mod gallery;
 pub mod kalman;
 pub mod lsap;
 pub mod tracker;
 
+use gallery::PyRustVectorGallery;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -169,5 +171,6 @@ impl PyRustPerspectiveTracker {
 #[pymodule]
 fn traffic_vn_tracker_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRustPerspectiveTracker>()?;
+    m.add_class::<PyRustVectorGallery>()?;
     Ok(())
 }

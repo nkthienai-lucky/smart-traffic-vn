@@ -1,0 +1,148 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "8c75879",
+  "created_at_iso": "2026-12-10T15:49:35.027489Z",
+  "model_and_runtime": {
+    "model_name": "OSNetAinDualPart (x0.5, 256x192)",
+    "param_count": 1163928,
+    "onnx_size_mb": 4.5929,
+    "engine_size_mb": 3.5857,
+    "val_rank1": 0.95,
+    "val_pos_neg_cos_margin": 0.3524,
+    "parity_gate_passed": true,
+    "parity_trt_fp16_min_cos": 0.999997,
+    "parity_openvino_min_cos": 1.0,
+    "trt_fp16_b1_mean_ms": 3.432,
+    "trt_fp16_b1_p95_ms": 3.793,
+    "trt_fp16_b16_batch_mean_ms": 22.076,
+    "trt_fp16_b16_per_crop_ms": 1.3798,
+    "trt_fp16_b16_p95_ms": 23.998,
+    "openvino_cpu_b1_mean_ms": 7.443,
+    "openvino_cpu_b1_p95_ms": 9.166,
+    "openvino_cpu_b8_batch_mean_ms": 68.082,
+    "openvino_cpu_b8_per_crop_ms": 8.5102,
+    "openvino_cpu_b8_p95_ms": 71.57
+  },
+  "rust_simd_gallery_bench": {
+    "n_1000": {
+      "rust_p50_ms": 1.1808,
+      "rust_p95_ms": 1.3167,
+      "python_p50_ms": 15.1522,
+      "python_p95_ms": 16.2202,
+      "speedup_p95": 12.32,
+      "max_abs_diff": 1.1920928955078125e-07
+    },
+    "n_10000": {
+      "rust_p50_ms": 11.3234,
+      "rust_p95_ms": 12.5862,
+      "python_p50_ms": 158.2369,
+      "python_p95_ms": 256.146,
+      "speedup_p95": 20.35,
+      "max_abs_diff": 1.341104507446289e-07
+    }
+  },
+  "synthehicle_mtmc": {
+    "frame_step": 3,
+    "overall": {
+      "online": {
+        "idf1": 0.3708,
+        "mota": 0.5597,
+        "hota": 0.3348,
+        "total_idsw": 373
+      },
+      "offline": {
+        "idf1": 0.4487,
+        "mota": 0.559,
+        "hota": 0.3707,
+        "total_idsw": 402
+      },
+      "reid_forward_passes": 2501,
+      "reid_skip_ratio": 0.9168
+    },
+    "scenes": {
+      "Town01-N-day": {
+        "num_cameras": 6,
+        "num_tracklets": 323,
+        "reid_forward_passes": 1409,
+        "reid_skip_ratio": 0.9249,
+        "online_assoc_total_ms": 722.47,
+        "online_assoc_p95_ms": 5.8758,
+        "offline_assoc_total_ms": 8449.27,
+        "online": {
+          "idf1": 0.387,
+          "idp": 0.4594,
+          "idr": 0.3343,
+          "mota": 0.5924,
+          "hota": 0.3588,
+          "deta": 0.4947,
+          "assa": 0.2619,
+          "total_idsw": 182,
+          "within_cam_idsw": 66,
+          "cross_cam_idsw": 116
+        },
+        "offline": {
+          "idf1": 0.5159,
+          "idp": 0.6125,
+          "idr": 0.4456,
+          "mota": 0.5917,
+          "hota": 0.4181,
+          "deta": 0.4945,
+          "assa": 0.3552,
+          "total_idsw": 200,
+          "within_cam_idsw": 69,
+          "cross_cam_idsw": 131
+        }
+      },
+      "Town01-O-day": {
+        "num_cameras": 4,
+        "num_tracklets": 240,
+        "reid_forward_passes": 1092,
+        "reid_skip_ratio": 0.9059,
+        "online_assoc_total_ms": 518.61,
+        "online_assoc_p95_ms": 5.0843,
+        "offline_assoc_total_ms": 3418.09,
+        "online": {
+          "idf1": 0.3491,
+          "idp": 0.4629,
+          "idr": 0.2802,
+          "mota": 0.5157,
+          "hota": 0.3026,
+          "deta": 0.4467,
+          "assa": 0.206,
+          "total_idsw": 191,
+          "within_cam_idsw": 78,
+          "cross_cam_idsw": 113
+        },
+        "offline": {
+          "idf1": 0.3582,
+          "idp": 0.4749,
+          "idr": 0.2875,
+          "mota": 0.5151,
+          "hota": 0.3069,
+          "deta": 0.4479,
+          "assa": 0.2113,
+          "total_idsw": 202,
+          "within_cam_idsw": 77,
+          "cross_cam_idsw": 125
+        }
+      }
+    }
+  },
+  "vn_multimodal_lpr_fusion": {
+    "total_vn_handover_pairs": 36,
+    "confirmed_plate_pairs": 8,
+    "ocr_fuzzy_1char_injected": 4,
+    "visual_only_recall": 0.8889,
+    "multimodal_lpr_recall": 0.9722,
+    "lpr_recall_lift_pt": 8.33,
+    "match_tier_breakdown": {
+      "TIER2_VISUAL_ST": 27,
+      "TIER1_PLATE": 4,
+      "NEW": 1,
+      "TIER1_5_FUZZY_OCR": 4
+    },
+    "clone_attacks_injected": 5,
+    "clone_false_merges": 0,
+    "anomalies_flagged": 5
+  }
+}

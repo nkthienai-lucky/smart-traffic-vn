@@ -37,6 +37,15 @@ def _iter_python_files() -> list[Path]:
 def _check_runtime_heavy_imports(rel: str, mod_or_alias: str) -> None:
     is_restricted_runtime = (
         (rel.startswith("src/traffic_vn/lpr/") and rel != "src/traffic_vn/lpr/ocr_model.py")
+        or (
+            rel.startswith("src/traffic_vn/reid/")
+            and rel
+            not in {
+                "src/traffic_vn/reid/osnet_model.py",
+                "src/traffic_vn/reid/train_reid.py",
+            }
+        )
+        or rel.startswith("src/traffic_vn/mtmc/")
         or rel.startswith("src/traffic_vn/analytics/")
         or rel.startswith("src/traffic_vn/tracking/")
         or rel
@@ -51,9 +60,15 @@ def _check_runtime_heavy_imports(rel: str, mod_or_alias: str) -> None:
         or rel.startswith("src/traffic_vn/api/")
     )
     if is_restricted_runtime and (
-        mod_or_alias in {"torch", "tensorrt"}
-        or mod_or_alias.startswith(("torch.", "tensorrt."))
-        or mod_or_alias in {"traffic_vn.lpr.ocr_model", "traffic_vn.runtime.trt_backend"}
+        mod_or_alias in {"torch", "tensorrt", "torchvision"}
+        or mod_or_alias.startswith(("torch.", "tensorrt.", "torchvision."))
+        or mod_or_alias
+        in {
+            "traffic_vn.lpr.ocr_model",
+            "traffic_vn.runtime.trt_backend",
+            "traffic_vn.reid.osnet_model",
+            "traffic_vn.reid.train_reid",
+        }
     ):
         # Allow lazy factory import of trt_backend strictly inside backends.py create_tensor_runner
         if (
@@ -92,6 +107,8 @@ def test_ultralytics_and_imshow_import_boundaries() -> None:
                 if mod == "ultralytics" or mod.startswith("ultralytics."):
                     assert rel in _ALLOWED_ULTRALYTICS, f"Disallowed ultralytics import in {rel}"
                 _check_runtime_heavy_imports(rel, mod)
+                for alias in node.names:
+                    _check_runtime_heavy_imports(rel, f"{mod}.{alias.name}" if mod else alias.name)
                 if (
                     "teacher_labeler" in mod
                     or "train_vehicle" in mod

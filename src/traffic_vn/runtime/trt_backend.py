@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import tensorrt as trt
 import torch
-from torchvision.ops import batched_nms  # type: ignore[import-untyped]
+from torchvision.ops import batched_nms
 
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.runtime.backends import normalize_tensor_shape

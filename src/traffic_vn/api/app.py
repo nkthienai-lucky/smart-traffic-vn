@@ -219,6 +219,26 @@ def create_app(
         except sqlite3.Error as exc:
             return _db_error_response(exc)
 
+    @app.get("/api/v1/global-tracks", response_model=None)
+    def get_global_tracks(
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any] | JSONResponse:
+        try:
+            total = int(store.row_counts().get("global_tracks", 0))
+            return {"total": total, "items": store.query_global_tracks(limit=limit)}
+        except sqlite3.Error as exc:
+            return _db_error_response(exc)
+
+    @app.get("/api/v1/plate-anomalies", response_model=None)
+    def get_plate_anomalies(
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any] | JSONResponse:
+        try:
+            total = int(store.row_counts().get("plate_anomalies", 0))
+            return {"total": total, "items": store.query_plate_anomalies(limit=limit)}
+        except sqlite3.Error as exc:
+            return _db_error_response(exc)
+
     @app.get("/api/v1/stream.mjpeg")
     async def stream_mjpeg(
         max_frames: int | None = Query(default=None, ge=1, le=10000),
