@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "git_sha": "21690c3",
-  "created_at_iso": "2026-12-10T07:21:32.999988Z",
+  "git_sha": "63b4378",
+  "created_at_iso": "2026-12-10T09:12:57.101206Z",
   "calibration_note": "approximate_urban_lane_3_5m \u2014 approximate visual calibration, not laser GT",
   "clips": {
     "vid1908_img0577_test_01": {
@@ -9,23 +9,22 @@
       "calibration_mode": "approximate_urban_lane_3_5m",
       "split": "test",
       "frames": 300,
-      "cond_norm": 4.61,
+      "cond_norm": 3.6,
       "reproj_rmse_m": 0.0,
-      "valid_speed_samples": 2586,
-      "speed_p50_kmh": 48.32,
-      "speed_p95_kmh": 57.82,
-      "speed_max_kmh": 63.68,
+      "valid_speed_samples": 1816,
+      "speed_p50_kmh": 28.05,
+      "speed_p95_kmh": 32.72,
+      "speed_max_kmh": 35.43,
       "implausible_speed_over_160_count": 0,
       "rejected_counts": {
-        "insufficient_window": 771,
-        "outside_roi": 7006
+        "insufficient_window": 512,
+        "outside_roi": 3822
       },
       "flow_totals": {
         "main_line": {
           "toward_cam": {},
           "away_from_cam": {
-            "person": 25,
-            "motorbike": 31,
+            "motorbike": 27,
             "car": 1
           }
         }
@@ -33,34 +32,33 @@
       "violations_by_type": {},
       "confirmed_plates_on_violations": 0,
       "late_plate_updates": 0,
-      "analytics_avg_ms_per_frame": 2.378,
-      "analytics_p95_ms": 3.196,
-      "e2e_fps": 24.36,
+      "analytics_avg_ms_per_frame": 1.661,
+      "analytics_p95_ms": 2.176,
+      "e2e_fps": 33.92,
       "peak_vram_mb": 745.1,
-      "peak_rss_mb": 2415.49
+      "peak_rss_mb": 2424.55
     },
     "vid1908_img0578_val_01": {
       "camera_id": "vid1908_img0578",
       "calibration_mode": "approximate_urban_lane_3_5m",
       "split": "val",
       "frames": 300,
-      "cond_norm": 5.51,
+      "cond_norm": 4.21,
       "reproj_rmse_m": 0.0,
-      "valid_speed_samples": 837,
-      "speed_p50_kmh": 40.78,
-      "speed_p95_kmh": 50.07,
-      "speed_max_kmh": 55.14,
+      "valid_speed_samples": 455,
+      "speed_p50_kmh": 27.69,
+      "speed_p95_kmh": 33.56,
+      "speed_max_kmh": 36.26,
       "implausible_speed_over_160_count": 0,
       "rejected_counts": {
-        "insufficient_window": 277,
-        "outside_roi": 3937
+        "insufficient_window": 183,
+        "outside_roi": 2847
       },
       "flow_totals": {
         "main_line": {
           "toward_cam": {},
           "away_from_cam": {
-            "person": 5,
-            "motorbike": 8,
+            "motorbike": 5,
             "car": 1
           }
         }
@@ -68,85 +66,79 @@
       "violations_by_type": {},
       "confirmed_plates_on_violations": 0,
       "late_plate_updates": 0,
-      "analytics_avg_ms_per_frame": 1.036,
-      "analytics_p95_ms": 1.832,
-      "e2e_fps": 38.06,
+      "analytics_avg_ms_per_frame": 0.787,
+      "analytics_p95_ms": 1.35,
+      "e2e_fps": 46.37,
       "peak_vram_mb": 745.1,
-      "peak_rss_mb": 2415.49
+      "peak_rss_mb": 2424.55
     },
     "vid2107_105650_val_01": {
       "camera_id": "vid2107_105650",
       "calibration_mode": "approximate_urban_lane_3_5m",
       "split": "val",
       "frames": 300,
-      "cond_norm": 4.46,
+      "cond_norm": 3.51,
       "reproj_rmse_m": 0.0,
-      "valid_speed_samples": 251,
-      "speed_p50_kmh": 36.41,
-      "speed_p95_kmh": 69.32,
-      "speed_max_kmh": 75.1,
+      "valid_speed_samples": 176,
+      "speed_p50_kmh": 28.26,
+      "speed_p95_kmh": 39.95,
+      "speed_max_kmh": 41.3,
       "implausible_speed_over_160_count": 0,
       "rejected_counts": {
-        "outside_roi": 6732,
-        "insufficient_window": 84
+        "outside_roi": 4836,
+        "insufficient_window": 60
       },
       "flow_totals": {
         "main_line": {
           "toward_cam": {},
           "away_from_cam": {
-            "person": 1,
             "motorbike": 1
           }
         }
       },
-      "violations_by_type": {
-        "OVERSPEED": 2
-      },
-      "confirmed_plates_on_violations": 1,
+      "violations_by_type": {},
+      "confirmed_plates_on_violations": 0,
       "late_plate_updates": 0,
-      "analytics_avg_ms_per_frame": 0.948,
-      "analytics_p95_ms": 1.31,
-      "e2e_fps": 53.14,
+      "analytics_avg_ms_per_frame": 0.763,
+      "analytics_p95_ms": 1.14,
+      "e2e_fps": 53.63,
       "peak_vram_mb": 745.1,
-      "peak_rss_mb": 2415.49
+      "peak_rss_mb": 2424.55
     },
     "vid2107_113031_test_01": {
       "camera_id": "vid2107_113031",
       "calibration_mode": "approximate_urban_lane_3_5m",
       "split": "test",
       "frames": 300,
-      "cond_norm": 5.59,
+      "cond_norm": 4.38,
       "reproj_rmse_m": 0.0,
-      "valid_speed_samples": 786,
-      "speed_p50_kmh": 48.61,
-      "speed_p95_kmh": 67.2,
-      "speed_max_kmh": 73.34,
+      "valid_speed_samples": 479,
+      "speed_p50_kmh": 34.31,
+      "speed_p95_kmh": 45.88,
+      "speed_max_kmh": 51.83,
       "implausible_speed_over_160_count": 0,
       "rejected_counts": {
-        "outside_roi": 1005,
-        "insufficient_window": 265
+        "outside_roi": 651,
+        "insufficient_window": 168
       },
       "flow_totals": {
         "main_line": {
           "toward_cam": {},
           "away_from_cam": {
             "truck": 3,
-            "person": 5,
-            "motorbike": 9,
+            "motorbike": 6,
             "car": 2
           }
         }
       },
-      "violations_by_type": {
-        "OVERSPEED": 11
-      },
-      "confirmed_plates_on_violations": 5,
+      "violations_by_type": {},
+      "confirmed_plates_on_violations": 0,
       "late_plate_updates": 0,
-      "analytics_avg_ms_per_frame": 0.75,
-      "analytics_p95_ms": 1.1,
-      "e2e_fps": 49.08,
+      "analytics_avg_ms_per_frame": 0.592,
+      "analytics_p95_ms": 0.914,
+      "e2e_fps": 60.07,
       "peak_vram_mb": 745.1,
-      "peak_rss_mb": 2415.49
+      "peak_rss_mb": 2424.55
     }
   }
 }

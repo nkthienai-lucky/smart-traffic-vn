@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "git_sha": "21690c3",
-  "created_at_iso": "2026-12-10T07:20:34.421000Z",
+  "git_sha": "63b4378",
+  "created_at_iso": "2026-12-10T09:11:53.568535Z",
   "speed_benchmark": {
     "overall_near_field_mae_kmh": 0.207,
     "overall_near_field_rmse_kmh": 0.297,
@@ -25,14 +25,14 @@
         "fps": 10,
         "true_kmh": 60.0,
         "samples": 14,
-        "mae_kmh": 0.414,
+        "mae_kmh": 0.415,
         "rmse_kmh": 0.53
       },
       {
         "fps": 10,
         "true_kmh": 80.0,
         "samples": 10,
-        "mae_kmh": 0.319,
+        "mae_kmh": 0.318,
         "rmse_kmh": 0.347
       },
       {
@@ -40,7 +40,7 @@
         "true_kmh": 100.0,
         "samples": 7,
         "mae_kmh": 0.922,
-        "rmse_kmh": 0.942
+        "rmse_kmh": 0.943
       },
       {
         "fps": 15,
@@ -60,7 +60,7 @@
         "fps": 15,
         "true_kmh": 60.0,
         "samples": 21,
-        "mae_kmh": 0.305,
+        "mae_kmh": 0.304,
         "rmse_kmh": 0.343
       },
       {
@@ -68,7 +68,7 @@
         "true_kmh": 80.0,
         "samples": 15,
         "mae_kmh": 0.231,
-        "rmse_kmh": 0.275
+        "rmse_kmh": 0.276
       },
       {
         "fps": 15,
@@ -95,8 +95,8 @@
         "fps": 30,
         "true_kmh": 60.0,
         "samples": 42,
-        "mae_kmh": 0.069,
-        "rmse_kmh": 0.086
+        "mae_kmh": 0.068,
+        "rmse_kmh": 0.085
       },
       {
         "fps": 30,
@@ -109,7 +109,7 @@
         "fps": 30,
         "true_kmh": 100.0,
         "samples": 21,
-        "mae_kmh": 0.363,
+        "mae_kmh": 0.362,
         "rmse_kmh": 0.455
       }
     ],

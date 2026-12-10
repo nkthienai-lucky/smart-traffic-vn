@@ -103,10 +103,10 @@ uv sync --python 3.12 --extra gpu
 |---|---|---|
 | **M2 Vehicle Det (`YOLO11n_vn_e1`)** | VN Silver Val `mAP50`: `0.3533 -> 0.4938` (`+14.05 pt`); `motorbike`: **`0.3541 -> 0.6719`** (`+31.78 pt`); `10.17 MiB` ONNX (`2.64M` params) | [M2_detector_ablation.json](./eval/results/M2_detector_ablation.json) |
 | **M2 Tracking (`Perspective C-BIoU+NSA`)** | `VisDrone 10 FPS HOTA`: `17.65% -> 19.82%` (`E1`), giảm VN Proxy Frag & Ghost trên cả 4 clip | [M2_tracker_ablation.json](./eval/results/M2_tracker_ablation.json) |
-| **M3 4-Corner LPD + Nano OCR Voting** | `LPD mAP50 = 0.9844` (`2.68M`); Tilt `±25°` OCR **`0.3000 -> 0.5800`** (`+28.0 pt`); Voting `VN-Regex = 0.9920`; Lazy LPR giảm `94.62–99.55%` | [M3_lpd_ablation.json](./eval/results/M3_lpd_ablation.json) · [M3_lpr_ablation.json](./eval/results/M3_lpr_ablation.json) |
+| **M3 4-Corner LPD + Nano OCR Voting** | `LPD mAP50 = 0.9844` (`2.68M`); Tilt `±25°` OCR **`0.3000 -> 0.5800`** (`+28.0 pt`); Voting `VN-Regex = 0.9920`; Lazy LPR giảm `95.95–99.54%` | [M3_lpd_ablation.json](./eval/results/M3_lpd_ablation.json) · [M3_lpr_ablation.json](./eval/results/M3_lpr_ablation.json) |
 | **M4 Homography Speed & Violation FSM** | Synthetic GT (`10/15/30 FPS`, jitter `±1.5px`): `MAE = 0.207 km/h`; Far-field guard chặn `30/30` (0 tốc độ ảo `> 160 km/h`); FSM `P=1.0, R=1.0` | [M4_speed_and_fsm_synthetic_eval.json](./eval/results/M4_speed_and_fsm_synthetic_eval.json) · [M4_vn_analytics_replay.json](./eval/results/M4_vn_analytics_replay.json) |
 | **M5 Edge Profiles & 1,800-Frame Soak** | GPU (`NVDEC+TRT FP16`): `55.88–84.71 FPS` (`19.35 MiB` engines); CPU (`OpenVINO+Stride=3+MotionGate`): `60.95–80.61 FPS`; Soak `1,800` frames **`0.0 MiB` RSS/VRAM drift** | [M5_edge_profiles_benchmark.json](./eval/results/M5_edge_profiles_benchmark.json) · [M5_soak_test.json](./eval/results/M5_soak_test.json) |
-| **M6 Full 4-Clip E2E (`VID_2107` & `VID_1908`)** | **`8/8` runs PASS** (4 clips × GPU `39.68–79.08 FPS` & CPU `38.73–180.30 FPS`); SQLite WAL + FastAPI REST/WS JPEG + Rerun `.rrd` (`4.4–5.5 MiB/clip`) | [M6_e2e_verification.json](./eval/results/M6_e2e_verification.json) |
+| **M6 Full 4-Clip E2E (`VID_2107` & `VID_1908`)** | **`8/8` runs PASS** (4 clips × GPU `48.00–83.91 FPS` & CPU `43.65–180.80 FPS`); SQLite WAL + FastAPI REST/WS JPEG + Rerun `.rrd` (`4.4–5.4 MiB/clip`) | [M6_e2e_verification.json](./eval/results/M6_e2e_verification.json) |
 
 ---
 
