@@ -1,0 +1,101 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "000a711",
+  "created_at_iso": "2026-12-10T06:57:59.453771Z",
+  "alphabet_size": 37,
+  "static_val": {
+    "raw_resize_baseline": {
+      "samples": 1292,
+      "exact_match": 0.5929,
+      "exact_match_1line": 0.7152,
+      "exact_match_2line": 0.5533,
+      "cer": 0.1231,
+      "vn_regex_valid_rate": 0.9466
+    },
+    "rectify_4corner_raw_ctc": {
+      "samples": 1292,
+      "exact_match": 0.6803,
+      "exact_match_1line": 0.7595,
+      "exact_match_2line": 0.6547,
+      "cer": 0.1153,
+      "vn_regex_valid_rate": 0.9574
+    },
+    "rectify_4corner_plus_vn_grammar": {
+      "samples": 1292,
+      "exact_match": 0.6811,
+      "exact_match_1line": 0.7627,
+      "exact_match_2line": 0.6547,
+      "cer": 0.1159,
+      "vn_regex_valid_rate": 0.9644
+    },
+    "readable_h20": {
+      "raw_resize_baseline": {
+        "samples": 989,
+        "exact_match": 0.64,
+        "exact_match_1line": 0.8333,
+        "exact_match_2line": 0.6038,
+        "cer": 0.0946,
+        "vn_regex_valid_rate": 0.9494
+      },
+      "rectify_4corner_raw_ctc": {
+        "samples": 989,
+        "exact_match": 0.7472,
+        "exact_match_1line": 0.9038,
+        "exact_match_2line": 0.7179,
+        "cer": 0.0826,
+        "vn_regex_valid_rate": 0.9646
+      },
+      "rectify_4corner_plus_vn_grammar": {
+        "samples": 989,
+        "exact_match": 0.7482,
+        "exact_match_1line": 0.9103,
+        "exact_match_2line": 0.7179,
+        "cer": 0.0831,
+        "vn_regex_valid_rate": 0.9717
+      }
+    },
+    "gpu_latency_p50_ms": 4.045,
+    "gpu_latency_p95_ms": 13.267,
+    "cpu_latency_p95_ms": 2.339,
+    "param_count": 1473269,
+    "onnx_size_mb": 5.63
+  },
+  "perspective_tilt_stress_25deg": {
+    "lpd_detection_rate": 0.804,
+    "axis_crop_plus_ocr": {
+      "samples": 250,
+      "exact_match": 0.3,
+      "exact_match_1line": 0.3962,
+      "exact_match_2line": 0.2741,
+      "cer": 0.3507,
+      "vn_regex_valid_rate": 0.788
+    },
+    "four_corner_warp_plus_split_ocr": {
+      "samples": 250,
+      "exact_match": 0.58,
+      "exact_match_1line": 0.5849,
+      "exact_match_2line": 0.5787,
+      "cer": 0.2645,
+      "vn_regex_valid_rate": 0.784
+    }
+  },
+  "temporal_voting_noisy_track_stress": {
+    "single_frame": {
+      "samples": 250,
+      "exact_match": 0.684,
+      "exact_match_1line": 0.7736,
+      "exact_match_2line": 0.6599,
+      "cer": 0.1271,
+      "vn_regex_valid_rate": 0.972
+    },
+    "quality_weighted_temporal_voting": {
+      "samples": 250,
+      "exact_match": 0.7,
+      "exact_match_1line": 0.7736,
+      "exact_match_2line": 0.6802,
+      "cer": 0.1212,
+      "vn_regex_valid_rate": 0.992,
+      "mean_flip_rate": 0.424
+    }
+  }
+}

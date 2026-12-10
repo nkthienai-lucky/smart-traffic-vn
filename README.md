@@ -2,7 +2,7 @@
 
 **All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal Voting, Homography Speed & Data-Centric CV**
 
-> **Trạng thái:** `M2 Complete (Data-Centric YOLO11n_vn_e1 +14.05 mAP50, Perspective C-BIoU+NSA +2.17 HOTA @ 10 FPS & Apache-2.0 ONNX Contract Verified; M3 Planned)`  
+> **Trạng thái:** `M3 Complete (4-Corner Nano LPD mAP50=0.9844, ResNet-Lite CRNN + 4-Corner Rectify +28.0 pt Tilt Gain, Temporal Voting 99.2% VN-Regex & 95–99.5% Lazy Call Reduction; M4 Planned)`  
 > Dự án thứ hai (**Project 2**) trong không gian [`AI-Engineer-CV`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap), triển khai theo mô hình **Independent Polyrepo** nằm ngang hàng với [`edge-mtmc-tracker`](https://github.com/nkthienai-lucky/edge-mtmc-tracker) (`M0–M7 Complete`).
 
 **`smart-traffic-vn`** giải quyết trực diện các bài toán đặc thù của **giao thông đường phố Việt Nam** trên phần cứng **Edge giới hạn tài nguyên**:
@@ -60,7 +60,7 @@ flowchart LR
 
 ## Lộ trình Quickstart dự kiến (Triển khai từ M1–M5)
 
-> *Lưu ý: Đã hoàn thành **`M1–M2`** (cổng verify 7 lớp, Data QA, `YOLO11n_vn_e1` Fine-Tune, `OnnxEndToEndNanoDetector` & `PerspectiveCBIoUTracker`); xem đặc tả `M1` tại [`docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md`](./docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md) và `M2` tại [`docs/superpowers/specs/2026-12-10-m2-data-centric-nano-ft-and-perspective-tracker-design.md`](./docs/superpowers/specs/2026-12-10-m2-data-centric-nano-ft-and-perspective-tracker-design.md).*
+> *Lưu ý: Đã hoàn thành **`M1–M3`** (cổng verify 7 lớp, Data QA, `YOLO11n_vn_e1` Fine-Tune, `PerspectiveCBIoUTracker`, `YOLO11n-pose` 4-Corner LPD, `NanoPlateCRNN` OCR + Lazy Best-Zone Temporal Voting); xem đặc tả `M1–M3` trong `docs/superpowers/specs/`.*
 
 ```bash
 # M1: Tạo môi trường uv ghim Python 3.12 (tương thích RTX 5060 sm_120) & chạy cổng verify 7 lớp
@@ -75,8 +75,13 @@ uv sync --python 3.12 --extra gpu
 .venv/bin/python -m traffic_vn.data_centric.train_vehicle --config configs/train/yolo11n_vn_e1.yaml
 .venv/bin/python eval/bench_m2_ablation.py
 
-# M3 (Sắp tới): 4-Corner Nano LPD, Perspective Warp, Nano LPR OCR & Temporal Voting
-# M4–M5: Homography Speed, Edge Runtime (GPU TRT FP16 & CPU/NPU OpenVINO/ORT)
+# M3: Train 4-Corner Nano LPD + Nano OCR, kiểm tra parity & chạy ablation/cascade LPR
+.venv/bin/python -m traffic_vn.data_centric.train_lpd --config configs/train/lpd_pose_yolo11n.yaml
+.venv/bin/python -m traffic_vn.data_centric.train_ocr --config configs/train/ocr_crnn_nano.yaml
+.venv/bin/python eval/check_lpd_parity.py && .venv/bin/python eval/check_ocr_parity.py
+.venv/bin/python eval/bench_m3_lpr.py
+
+# M4–M5 (Sắp tới): Homography Speed Calibration & Edge Runtime (GPU TRT FP16 & CPU/NPU OpenVINO/ORT)
 ```
 
 ---
@@ -93,7 +98,8 @@ uv sync --python 3.12 --extra gpu
 | **[04 — Algorithms & Nano Models](./docs/04-ALGORITHMS-AND-NANO-MODELS.md)** | Thiết kế toán học & mô hình: `YOLO11n`/`DEIMv2-Nano`, Perspective `C-BIoU + NSA Kalman`, 4-Corner LPD + Warp, `CCT-XS`/`CRNN-Nano` + Temporal Voting, Homography Speed |
 | **[05 — Edge Optimization & Error Conventions](./docs/05-EDGE-OPTIMIZATION-AND-ERROR-CONVENTIONS.md)** | Tối ưu GPU (`TRT FP16/INT8`) vs CPU/NPU (`ONNX/OpenVINO` + Adaptive Stride), mã lỗi `CV_*`, JSON log & Runbooks |
 | **[M1 Spec — Env, Data QA & Nano Baseline](./docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md)** | Đặc tả triển khai chi tiết Milestone `M1` (đã hoàn thành): `uv` `3.12`, Drive/Kaggle QA, `BaseDetector`, `BaselineByteTrack`, `Proxy Metrics` & `VisDrone B0` |
-| **[M2 Spec — Data-Centric FT & Perspective Tracker](./docs/superpowers/specs/2026-12-10-m2-data-centric-nano-ft-and-perspective-tracker-design.md)** | Đặc tả triển khai Milestone `M2` (đã audit): Public Drive HTTP ingest, `Hard-Case Miner`, Teacher-Student `YOLO11n` FT (`E1`), `Apache-2.0` ONNX contract & `Perspective C-BIoU + NSA` |
+| **[M2 Spec — Data-Centric FT & Perspective Tracker](./docs/superpowers/specs/2026-12-10-m2-data-centric-nano-ft-and-perspective-tracker-design.md)** | Đặc tả triển khai Milestone `M2` (đã hoàn thành): Public Drive HTTP ingest, `Hard-Case Miner`, Teacher-Student `YOLO11n` FT (`E1`), `Apache-2.0` ONNX contract & `Perspective C-BIoU + NSA` |
+| **[M3 Spec — 4-Corner LPD, Warp & Nano OCR](./docs/superpowers/specs/2026-12-10-m3-4corner-lpd-warp-nano-ocr-voting-design.md)** | Đặc tả triển khai Milestone `M3` (đã hoàn thành): `YOLO11n-pose` 4-Corner LPD, Perspective Warp + 2-Line Split, `NanoPlateCRNN` 1.47M clean runtime, Lazy Trigger & Temporal Voting |
 
 ### Architecture Decision Records (ADRs)
 
