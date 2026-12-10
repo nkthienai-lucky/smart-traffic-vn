@@ -2,7 +2,7 @@
 
 **All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal Voting, Homography Speed & Data-Centric CV**
 
-> **Trạng thái:** `M1 Complete (Guardrails, Data QA, 4-Gate ONNX Parity & Baseline B0 Verified; M2 Planned)`  
+> **Trạng thái:** `M2 Complete (Data-Centric YOLO11n_vn_e1 +14.05 mAP50, Perspective C-BIoU+NSA +2.17 HOTA @ 10 FPS & Apache-2.0 ONNX Contract Verified; M3 Planned)`  
 > Dự án thứ hai (**Project 2**) trong không gian [`AI-Engineer-CV`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap), triển khai theo mô hình **Independent Polyrepo** nằm ngang hàng với [`edge-mtmc-tracker`](https://github.com/nkthienai-lucky/edge-mtmc-tracker) (`M0–M7 Complete`).
 
 **`smart-traffic-vn`** giải quyết trực diện các bài toán đặc thù của **giao thông đường phố Việt Nam** trên phần cứng **Edge giới hạn tài nguyên**:
@@ -60,21 +60,23 @@ flowchart LR
 
 ## Lộ trình Quickstart dự kiến (Triển khai từ M1–M5)
 
-> *Lưu ý: Đã hoàn thành **`M1`** (cổng verify 7 lớp, Data QA, 4-Gate ONNX Parity & Baseline `B0`); xem đặc tả `M1` tại [`docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md`](./docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md).*
+> *Lưu ý: Đã hoàn thành **`M1–M2`** (cổng verify 7 lớp, Data QA, `YOLO11n_vn_e1` Fine-Tune, `OnnxEndToEndNanoDetector` & `PerspectiveCBIoUTracker`); xem đặc tả `M1` tại [`docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md`](./docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md) và `M2` tại [`docs/superpowers/specs/2026-12-10-m2-data-centric-nano-ft-and-perspective-tracker-design.md`](./docs/superpowers/specs/2026-12-10-m2-data-centric-nano-ft-and-perspective-tracker-design.md).*
 
 ```bash
-# M1 (Sắp tới): Tạo môi trường uv ghim Python 3.12 (tương thích RTX 5060 sm_120) & chạy cổng verify 7 lớp
+# M1: Tạo môi trường uv ghim Python 3.12 (tương thích RTX 5060 sm_120) & chạy cổng verify 7 lớp
 uv sync --python 3.12 --extra gpu
 ./ops/verify.sh
 
-# M1: Tải video mẫu HD/4K từ VID_1908 và 2 dataset LPD + LPR đã khóa trên Kaggle
-.venv/bin/python -m traffic_vn.data_centric.fetch_datasets --profile m1-smoke
+# M2: Tải corpus Google Drive public, mine hard frames, teacher auto-label, fine-tune & ablation
+.venv/bin/python -m traffic_vn.data_centric.fetch_datasets --profile m2-corpus --download-mode auto --delete-raw-after-slice
+.venv/bin/python -m traffic_vn.data_centric.hard_case_miner --max-train 1200 --max-val 300
+.venv/bin/python -m traffic_vn.data_centric.teacher_labeler --weights models/yolo11l.pt --imgsz 1280
+.venv/bin/python -m traffic_vn.data_centric.qa_gate --all --require-m2
+.venv/bin/python -m traffic_vn.data_centric.train_vehicle --config configs/train/yolo11n_vn_e1.yaml
+.venv/bin/python eval/bench_m2_ablation.py
 
-# M2–M3: Fine-tune Nano Vehicle Detector, Nano 4-Corner LPD & Nano LPR OCR
-.venv/bin/python -m traffic_vn.data_centric.train --stage all-nano
-
-# M4–M5: Chạy Edge Pipeline (GPU TRT FP16 hoặc CPU/NPU ONNX/OpenVINO)
-.venv/bin/python -m traffic_vn.runtime.run --config configs/edge_nano_gpu.yaml
+# M3 (Sắp tới): 4-Corner Nano LPD, Perspective Warp, Nano LPR OCR & Temporal Voting
+# M4–M5: Homography Speed, Edge Runtime (GPU TRT FP16 & CPU/NPU OpenVINO/ORT)
 ```
 
 ---

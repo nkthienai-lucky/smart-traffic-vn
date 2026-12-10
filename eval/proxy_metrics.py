@@ -10,11 +10,11 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
@@ -25,8 +25,8 @@ import numpy as np  # noqa: E402
 
 from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES  # noqa: E402
 from traffic_vn.detectors.base import BaseDetector  # noqa: E402
-from traffic_vn.schemas import Detection, ProxyMetricsReport, TrackState  # noqa: E402
-from traffic_vn.tracking.baseline_bytetrack import BaselineByteTrack  # noqa: E402
+from traffic_vn.schemas import Detection, ProxyMetricsReport, TrackerConfig, TrackState  # noqa: E402
+from traffic_vn.tracking.factory import create_tracker  # noqa: E402
 
 
 @dataclass(slots=True)
@@ -173,34 +173,53 @@ def compute_proxy_metrics(
     }
 
 
-def _read_clip_frames(
-    clip_path: Path,
-    max_frames: int | None = None,
-) -> tuple[list[np.ndarray], float, tuple[int, int]]:
+def _probe_clip_stream(clip_path: Path) -> tuple[float, tuple[int, int]]:
     cap = cv2.VideoCapture(str(clip_path))
     if not cap.isOpened():
         raise FileNotFoundError(f"Cannot open clip: {clip_path}")
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    frames: list[np.ndarray] = []
-    while max_frames is None or len(frames) < max_frames:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        frames.append(frame)
     cap.release()
-    return frames, fps, (w, h)
+    return fps, (w, h)
+
+
+def _iter_clip_frames(
+    clip_path: Path,
+    *,
+    max_frames: int | None = None,
+    step: int = 1,
+) -> Iterator[tuple[int, int, np.ndarray]]:
+    cap = cv2.VideoCapture(str(clip_path))
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Cannot open clip: {clip_path}")
+    orig_idx = 0
+    sampled_idx = 0
+    try:
+        while max_frames is None or orig_idx < max_frames:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if orig_idx % step == 0:
+                yield sampled_idx, orig_idx, frame
+                sampled_idx += 1
+            orig_idx += 1
+    finally:
+        cap.release()
 
 
 def _run_detector_and_tracker(
     detector: BaseDetector,
-    frames: Sequence[np.ndarray],
+    clip_path: Path,
     *,
     frame_wh: tuple[int, int],
     native_fps: float,
     target_fps: float | None,
     onnx_size_mb: float,
+    max_frames: int | None = None,
+    tracker_kind: Literal["baseline_bytetrack", "cbiou_nsa", "perspective_cbiou_nsa"] = (
+        "baseline_bytetrack"
+    ),
 ) -> dict[str, Any]:
     step = 1 if target_fps is None else max(1, round(native_fps / target_fps))
     effective_fps = native_fps if target_fps is None else native_fps / step
@@ -213,11 +232,12 @@ def _run_detector_and_tracker(
     per_frame_dets: list[list[Detection]] = []
     per_frame_tracks: list[list[TrackState]] = []
 
-    tracker = BaselineByteTrack(effective_fps=effective_fps)
+    tracker = create_tracker(TrackerConfig(kind=tracker_kind), effective_fps=effective_fps)
     peak_vram = vram_before
 
-    for sampled_idx, orig_idx in enumerate(range(0, len(frames), step)):
-        frame = frames[orig_idx]
+    for sampled_idx, orig_idx, frame in _iter_clip_frames(
+        clip_path, max_frames=max_frames, step=step
+    ):
         t0 = time.perf_counter()
         dets = detector.predict(frame)
         det_lat_ms.append((time.perf_counter() - t0) * 1000.0)
@@ -251,7 +271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
     from traffic_vn.detectors.yolo_adapter import YOLO11nDetector
 
-    parser = argparse.ArgumentParser(description="Run M1 VN Traffic Proxy Metrics baseline.")
+    parser = argparse.ArgumentParser(description="Run VN Traffic Proxy Metrics baseline.")
     parser.add_argument(
         "--manifest",
         type=Path,
@@ -259,6 +279,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--weights", type=Path, default=Path("models/yolo11n.pt"))
     parser.add_argument("--onnx", type=Path, default=Path("models/yolo11n.onnx"))
+    parser.add_argument(
+        "--class-mode",
+        choices=["auto", "coco", "canonical"],
+        default="auto",
+    )
+    parser.add_argument(
+        "--tracker",
+        choices=["baseline_bytetrack", "cbiou_nsa", "perspective_cbiou_nsa"],
+        default="baseline_bytetrack",
+    )
+    parser.add_argument("--splits", nargs="+", default=["val", "test"])
     parser.add_argument("--max-frames", type=int, default=300)
     parser.add_argument(
         "--out-json",
@@ -267,42 +298,55 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    clips = json.loads(args.manifest.read_text(encoding="utf-8"))
-    pt_det = YOLO11nDetector(weights=args.weights, device="cuda:0")
+    allowed_splits = set(args.splits)
+    clips = [
+        c
+        for c in json.loads(args.manifest.read_text(encoding="utf-8"))
+        if c.get("split") in allowed_splits
+    ]
+    pt_det = YOLO11nDetector(weights=args.weights, device="cuda:0", class_mode=args.class_mode)
     if not args.onnx.is_file():
         pt_det.export_onnx(args.onnx)
     onnx_mb = args.onnx.stat().st_size / (1024.0 * 1024.0)
-    onnx_cpu_det = OnnxNanoDetector(args.onnx, providers=["CPUExecutionProvider"])
+    onnx_cpu_det = OnnxNanoDetector(
+        args.onnx, providers=["CPUExecutionProvider"], class_mode=args.class_mode
+    )
 
     runs: dict[str, dict[str, Any]] = {}
     for clip in clips:
         clip_id = str(clip["clip_id"])
         clip_path = args.manifest.parent / f"{clip_id}.mp4"
-        frames, fps, frame_wh = _read_clip_frames(clip_path, max_frames=args.max_frames)
+        fps, frame_wh = _probe_clip_stream(clip_path)
 
         runs[f"{clip_id}_gpu_native"] = _run_detector_and_tracker(
             pt_det,
-            frames,
+            clip_path,
             frame_wh=frame_wh,
             native_fps=fps,
             target_fps=None,
             onnx_size_mb=onnx_mb,
+            max_frames=args.max_frames,
+            tracker_kind=args.tracker,
         )
         runs[f"{clip_id}_gpu_10fps"] = _run_detector_and_tracker(
             pt_det,
-            frames,
+            clip_path,
             frame_wh=frame_wh,
             native_fps=fps,
             target_fps=10.0,
             onnx_size_mb=onnx_mb,
+            max_frames=args.max_frames,
+            tracker_kind=args.tracker,
         )
         runs[f"{clip_id}_onnx_cpu_10fps"] = _run_detector_and_tracker(
             onnx_cpu_det,
-            frames,
+            clip_path,
             frame_wh=frame_wh,
             native_fps=fps,
             target_fps=10.0,
             onnx_size_mb=onnx_mb,
+            max_frames=args.max_frames,
+            tracker_kind=args.tracker,
         )
 
     report = ProxyMetricsReport(

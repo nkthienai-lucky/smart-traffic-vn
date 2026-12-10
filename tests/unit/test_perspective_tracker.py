@@ -1,0 +1,120 @@
+"""Unit tests for NSA Kalman, symmetric vector C-BIoU, PerspectiveCBIoUTracker, and factory."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from traffic_vn.schemas import Detection, PerspectiveTrackerConfig, TrackerConfig
+from traffic_vn.tracking.baseline_bytetrack import BaselineByteTrack
+from traffic_vn.tracking.cbiou import compute_biou_matrix, linear_match
+from traffic_vn.tracking.factory import create_tracker
+from traffic_vn.tracking.kalman_nsa import ScaleProportionalKalman
+from traffic_vn.tracking.perspective_tracker import (
+    PerspectiveCBIoUTracker,
+    compute_perspective_scale,
+)
+
+
+def _det(x1: float, y1: float, x2: float, y2: float, conf: float = 0.8, cid: int = 0) -> Detection:
+    names = {0: "motorbike", 1: "car", 2: "bus", 3: "truck", 4: "bicycle", 5: "person"}
+    return Detection(xyxy=(x1, y1, x2, y2), conf=conf, class_id=cid, class_name=names[cid])  # type: ignore[arg-type]
+
+
+def test_symmetric_vector_biou_and_size_ratio_guard() -> None:
+    boxes_a = np.array([[0.0, 0.0, 20.0, 40.0], [100.0, 100.0, 140.0, 160.0]])
+    boxes_b = np.array([[22.0, 0.0, 42.0, 40.0], [100.0, 100.0, 220.0, 160.0]])  # 3x wide -> fail
+
+    mat = compute_biou_matrix(
+        boxes_a,
+        boxes_b,
+        beta_a=np.array([0.4, 0.2]),
+        beta_b=np.array([0.4, 0.2]),
+    )
+    assert mat.shape == (2, 2)
+    assert mat[0, 0] > 0.1  # expanded gap closes!
+
+    matches, unmatched_a, unmatched_b = linear_match(
+        boxes_a,
+        boxes_b,
+        beta_a=np.array([0.4, 0.2]),
+        beta_b=np.array([0.4, 0.2]),
+        min_biou=0.1,
+        size_ratio_max=2.5,
+    )
+    assert matches == [(0, 0)]
+    assert unmatched_a == [1]
+    assert unmatched_b == [1]
+
+
+def test_stage2_high_conf_fast_motion_recovery_and_direction_gate_vs_braking() -> None:
+    cfg = PerspectiveTrackerConfig(
+        effective_fps=10.0,
+        min_consecutive_frames=3,
+        beta_1=0.15,
+        b_base=0.50,
+        min_biou_s2=0.10,
+        direction_gate_enabled=True,
+        min_direction_speed_px=2.0,
+        max_direction_angle_deg=120.0,
+    )
+    trk = PerspectiveCBIoUTracker(cfg)
+
+    # Vehicle moves +25 px/frame to the right for 4 frames (confirmed, speed ~25 px/frame)
+    for f in range(4):
+        x = 100.0 + f * 25.0
+        active = trk.update([_det(x, 600.0, x + 40.0, 680.0, conf=0.85)], f, f * 100, (1280, 720))
+    assert len(active) == 1
+    tid = active[0].track_id
+
+    # Frame 4 (braking/decelerating): vehicle moves forward by +14 px instead of +25 px
+    # Must NOT be rejected by Pre-Predict Direction Gate (still right of last_obs_xy)
+    active_brake = trk.update(
+        [_det(175.0 + 14.0, 600.0, 215.0 + 14.0, 680.0, conf=0.85)], 4, 400, (1280, 720)
+    )
+    assert len(active_brake) == 1
+    assert active_brake[0].track_id == tid
+
+    # Frame 5: fast-motion jump +38 px forward (recovered by Stage 2 beta_2(y))
+    active_fast = trk.update(
+        [_det(189.0 + 38.0, 600.0, 229.0 + 38.0, 680.0, conf=0.85)], 5, 500, (1280, 720)
+    )
+    assert len(active_fast) == 1
+    assert active_fast[0].track_id == tid
+
+    # Frame 6: sudden opposite-direction detection (-30 px left) -> Direction Gate blocks!
+    opp = trk.update(
+        [_det(227.0 - 30.0, 600.0, 267.0 - 30.0, 680.0, conf=0.85)], 6, 600, (1280, 720)
+    )
+    assert opp == []  # Track tid NOT falsely matched to opposite-direction det!
+
+
+def test_perspective_tracker_frame_wh_none_fallback_and_factory() -> None:
+    assert compute_perspective_scale(0.0, 1000) == pytest.approx(0.25)
+    assert compute_perspective_scale(950.0, 1000) == pytest.approx(1.0)
+    assert compute_perspective_scale(1000.0, 1000) == pytest.approx(1.0625)
+    assert compute_perspective_scale(1000.0, 1000, y_near=0.60) == pytest.approx(1.25)
+
+    p_trk = create_tracker(TrackerConfig(kind="perspective_cbiou_nsa"), effective_fps=15.0)
+    c_trk = create_tracker(TrackerConfig(kind="cbiou_nsa"), effective_fps=15.0)
+    b_trk = create_tracker(TrackerConfig(kind="baseline_bytetrack"), effective_fps=15.0)
+    assert isinstance(p_trk, PerspectiveCBIoUTracker)
+    assert isinstance(c_trk, PerspectiveCBIoUTracker)
+    assert not c_trk.config.perspective_enabled
+    assert isinstance(b_trk, BaselineByteTrack)
+
+    # Works cleanly even when frame_wh=None
+    for f in range(4):
+        out = p_trk.update([_det(50.0 + f * 5, 50.0, 90.0 + f * 5, 110.0, 0.85)], f, f * 66)
+    assert len(out) == 1
+    pred = p_trk.predict_only(4, 264, frame_wh=None)
+    assert len(pred) == 1
+    assert pred[0].xyxy[0] < pred[0].xyxy[2]
+
+
+def test_nsa_kalman_clamps_small_boxes() -> None:
+    kf = ScaleProportionalKalman()
+    mean, cov = kf.initiate(np.array([50.0, 50.0, 0.2, 0.5]))
+    assert mean[2] >= 1.0 and mean[3] >= 1.0
+    m_p, _ = kf.predict(mean, cov, is_lost=True)
+    assert m_p[2] >= 1.0 and m_p[3] >= 1.0

@@ -1,0 +1,54 @@
+schema_version: "1.0"
+profile: m2-corpus
+
+drive:
+  min_gap_sec: 600.0
+  clips:
+    - clip_id: vid2107_101121_train_01
+      source_folder: VID_2107
+      source_file_id: 11UeperGg_pCvCkgHJ7CmmZPHFuPhRG_1
+      source_filename: 20260721_101121.mp4
+      session_id: vid2107_101121
+      split: train
+      start_sec: 0.0
+      duration_sec: 90.0
+    - clip_id: vid2107_101121_train_02
+      source_folder: VID_2107
+      source_file_id: 11UeperGg_pCvCkgHJ7CmmZPHFuPhRG_1
+      source_filename: 20260721_101121.mp4
+      session_id: vid2107_101121
+      split: train
+      start_sec: 720.0
+      duration_sec: 90.0
+    - clip_id: vid1908_100801_train_01
+      source_folder: VID_1908
+      source_file_id: 105t7IngDWMu7ad7hb7O7KNfIb-GzLgEn
+      source_filename: 20260819_100801.mp4
+      session_id: vid1908_100801
+      split: train
+      start_sec: 0.0
+      duration_sec: 90.0
+    - clip_id: vid1908_100801_train_02
+      source_folder: VID_1908
+      source_file_id: 105t7IngDWMu7ad7hb7O7KNfIb-GzLgEn
+      source_filename: 20260819_100801.mp4
+      session_id: vid1908_100801
+      split: train
+      start_sec: 720.0
+      duration_sec: 90.0
+    - clip_id: vid2107_105650_val_01
+      source_folder: VID_2107
+      source_file_id: 16BtPWL1yyHOarBQHVlC45ZpHohspRkBr
+      source_filename: 20260721_105650.mp4
+      session_id: vid2107_105650
+      split: val
+      start_sec: 0.0
+      duration_sec: 90.0
+    - clip_id: vid2107_113031_test_01
+      source_folder: VID_2107
+      source_file_id: 19dVOlnM467GKY_Bxqk7ibvP5rpT9lgri
+      source_filename: 20260721_113031.mp4
+      session_id: vid2107_113031
+      split: test
+      start_sec: 0.0
+      duration_sec: 90.0

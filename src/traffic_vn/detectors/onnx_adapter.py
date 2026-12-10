@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -18,6 +20,22 @@ from traffic_vn.schemas import Detection
 # COCO column indices aligned with CANONICAL_CLASSES 0..5:
 # 0: motorbike (COCO 3), 1: car (2), 2: bus (5), 3: truck (7), 4: bicycle (1), 5: person (0)
 _CANONICAL_COCO_COLS = np.array([3, 2, 5, 7, 1, 0], dtype=np.int64)
+
+
+def create_onnx_session(
+    onnx_path: Path | str,
+    providers: Sequence[str] | None = None,
+) -> ort.InferenceSession:
+    """Create an ONNX Runtime InferenceSession, preloading venv CUDA DLLs when requested."""
+    available = set(ort.get_available_providers())
+    req_providers = list(providers) if providers is not None else ["CPUExecutionProvider"]
+    selected = [p for p in req_providers if p in available] or ["CPUExecutionProvider"]
+    if "CUDAExecutionProvider" in selected:
+        preload = getattr(ort, "preload_dlls", None)
+        if callable(preload):
+            with contextlib.suppress(Exception):
+                preload()
+    return ort.InferenceSession(str(onnx_path), providers=selected)
 
 
 def letterbox_square(
@@ -65,20 +83,49 @@ def decode_yolo_onnx_output(
     conf_floor: float = 0.10,
     iou_thres: float = 0.70,
     max_det: int = 500,
+    class_mode: Literal["auto", "coco", "canonical"] = "auto",
     logger: StructuredLogger | None = None,
 ) -> list[Detection]:
-    """Decode single-frame (84, 8400) YOLO ONNX head output into canonical Detections."""
+    """Decode (84, 8400) COCO or (10, 8400) canonical YOLO ONNX output into Detections."""
     arr = np.asarray(raw_output, dtype=np.float32)
     if arr.ndim == 3 and arr.shape[0] == 1:
         arr = arr[0]
-    if arr.ndim != 2 or arr.shape[0] < 12:
+    if arr.ndim != 2:
         raise AppError(
             ErrorCode.CV_MODEL_001,
             f"Unexpected ONNX output tensor shape {raw_output.shape}",
         )
 
-    preds = arr.T  # (8400, 84)
-    cls_scores = preds[:, 4 + _CANONICAL_COCO_COLS]  # (8400, 6)
+    num_channels = arr.shape[0]
+    if class_mode == "auto":
+        if num_channels == 10:
+            resolved_mode: Literal["coco", "canonical"] = "canonical"
+        elif num_channels == 84:
+            resolved_mode = "coco"
+        else:
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"Unsupported YOLO ONNX channel count {num_channels} (expected 10 or 84)",
+            )
+    elif class_mode == "canonical":
+        if num_channels != 10:
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"class_mode='canonical' requires 10 channels (4+6), got {num_channels}",
+            )
+        resolved_mode = "canonical"
+    else:
+        if num_channels != 84:
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"class_mode='coco' requires 84 channels (4+80), got {num_channels}",
+            )
+        resolved_mode = "coco"
+
+    preds = arr.T  # (8400, C+4)
+    cls_scores = (
+        preds[:, 4:10] if resolved_mode == "canonical" else preds[:, 4 + _CANONICAL_COCO_COLS]
+    )
     cls_ids = np.argmax(cls_scores, axis=1)
     confs = cls_scores[np.arange(len(preds)), cls_ids]
 
@@ -147,6 +194,7 @@ class OnnxNanoDetector:
         conf_floor: float = 0.10,
         iou_thres: float = 0.70,
         max_det: int = 500,
+        class_mode: Literal["auto", "coco", "canonical"] = "auto",
         logger: StructuredLogger | None = None,
     ) -> None:
         self._onnx_path = Path(onnx_path)
@@ -154,18 +202,13 @@ class OnnxNanoDetector:
         self._conf_floor = conf_floor
         self._iou_thres = iou_thres
         self._max_det = max_det
+        self._class_mode: Literal["auto", "coco", "canonical"] = class_mode
         self._logger = logger or get_logger("onnx_nano_detector")
 
         self._param_count = count_onnx_params(self._onnx_path)
         check_nano_budget(self._param_count, self._onnx_path)
 
-        available = set(ort.get_available_providers())
-        req_providers = list(providers) if providers is not None else ["CPUExecutionProvider"]
-        selected = [p for p in req_providers if p in available]
-        if not selected:
-            selected = ["CPUExecutionProvider"]
-
-        self._session = ort.InferenceSession(str(self._onnx_path), providers=selected)
+        self._session = create_onnx_session(self._onnx_path, providers=providers)
         self._active_provider = self._session.get_providers()[0]
         self._input_name = self._session.get_inputs()[0].name
         self._output_name = self._session.get_outputs()[0].name
@@ -223,6 +266,7 @@ class OnnxNanoDetector:
                         conf_floor=self._conf_floor,
                         iou_thres=self._iou_thres,
                         max_det=self._max_det,
+                        class_mode=self._class_mode,
                         logger=self._logger,
                     )
                 )
@@ -248,6 +292,7 @@ class OnnxNanoDetector:
                     conf_floor=self._conf_floor,
                     iou_thres=self._iou_thres,
                     max_det=self._max_det,
+                    class_mode=self._class_mode,
                     logger=self._logger,
                 )
             )
