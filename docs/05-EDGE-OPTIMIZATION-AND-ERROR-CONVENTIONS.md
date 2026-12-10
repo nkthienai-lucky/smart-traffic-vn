@@ -37,7 +37,7 @@ Một sai lầm phổ biến là chạy AI detection trên CPU ở đủ 30 FPS 
 | `CV_MODEL_001` | Model Load / Export | Không tìm thấy file `.onnx`/`.engine`/`.xml` hoặc sai schema đầu ra | Dừng khởi động fail-fast với thông báo đường dẫn rõ ràng |
 | `CV_MODEL_002` | Inference Runtime | OOM GPU/RAM hoặc lỗi thực thi TensorRT / ORT / OpenVINO | Giảm micro-batch size LPR về `1` hoặc fallback backend an toàn |
 | `CV_MODEL_004` | **Precision Gate (`INT8`)** | Model `INT8` sụt `mAP50 > 1.5%` hoặc `OCR ExactMatch > 1.5%` so với `FP32`/`FP16` | **Từ chối deploy `INT8`**, ghi ledger `LESSONS.md`, tự động fallback về `FP16` |
-| `CV_MODEL_005` | **All-Nano Budget Gate** | Số tham số vượt ngưỡng Nano (`> 3.0M`) hoặc file ONNX `FP32` vượt `10.0 MB` | Từ chối nạp/triển khai model vi phạm ngân sách Nano (fail-fast) |
+| `CV_MODEL_005` | **All-Nano Budget Gate** | Số tham số vượt ngưỡng Nano (`> 3.0M`) hoặc file ONNX `FP32` vượt `12.5 MiB` | Từ chối nạp/triển khai model vi phạm ngân sách Nano (fail-fast) |
 | `CV_TRACK_001` | Perspective Tracker | Phát hiện NaN/Inf hoặc bounding box bất hợp lệ từ detector | Lọc bỏ box lỗi trước khi nạp vào Kalman, bảo toàn trạng thái track |
 | `CV_LPR_001` | 4-Corner LPD / Warp | 4 điểm góc suy biến (diện tích `< min_area` hoặc đa giác tự cắt) | Hủy lần đọc crop này, không đưa rác vào Temporal Voting |
 | `CV_LPR_002` | OCR / VN Regex | Toàn bộ ứng viên của track đều vi phạm VN Regex và độ nét thấp | Trả trạng thái `UNCONFIRMED` (không tự chế ký tự ngoài regex) |

@@ -35,12 +35,37 @@ def _draw_plate_img(path: Path, text: str, size: tuple[int, int] = (140, 44)) ->
 
 def test_vn_plate_normalization_and_regex() -> None:
     assert normalize_plate_text(" 59a-123.45 ") == "59A12345"
+    assert normalize_plate_text("60MĐ1 01657") == "60MĐ101657"
     assert is_valid_vn_plate("59A12345")
     assert is_valid_vn_plate("29A123456")
     assert is_valid_vn_plate("59AA12345")
+    assert is_valid_vn_plate("60MĐ101657")
     assert is_valid_vn_plate("30H12345")
+    assert is_valid_vn_plate("BT5581")
     assert not is_valid_vn_plate("INVALID99")
     assert not is_valid_vn_plate("5912345")
+
+
+def test_prepare_lpr_supports_nested_labels_txt_layout(tmp_path: Path) -> None:
+    raw = tmp_path / "raw_lpr_nested"
+    ds_root = raw / "lp_ocr_dataset_vi"
+    (ds_root / "imgs" / "train").mkdir(parents=True)
+    (ds_root / "imgs" / "val").mkdir(parents=True)
+    (ds_root / "labels").mkdir(parents=True)
+
+    _draw_plate_img(ds_root / "imgs" / "train" / "car_1.jpg", "51G46455")
+    _draw_plate_img(ds_root / "imgs" / "val" / "type3_1.jpg", "60MD101657", size=(96, 72))
+    (ds_root / "labels" / "train.txt").write_text(
+        "imgs/train/car_1.jpg\t51G 46455\n", encoding="utf-8"
+    )
+    (ds_root / "labels" / "val.txt").write_text(
+        "imgs/val/type3_1.jpg\t60MĐ1 01657\n", encoding="utf-8"
+    )
+
+    prep = tmp_path / "prep_nested"
+    report = prepare_lpr_dataset(raw, prep)
+    assert report.split_counts == {"train": 1, "val": 1}
+    assert report.details["vn_regex_valid_rate"] == 1.0
 
 
 def test_prepare_lpr_preserves_distinct_similar_plates_and_flags_conflict(tmp_path: Path) -> None:

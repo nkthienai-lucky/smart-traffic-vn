@@ -7,6 +7,7 @@ import configparser
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Sequence
@@ -14,12 +15,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import cv2
-import numpy as np
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
-from traffic_vn.detectors.base import BaseDetector
-from traffic_vn.schemas import Detection
-from traffic_vn.tracking.baseline_bytetrack import BaselineByteTrack
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+from traffic_vn.detectors.base import BaseDetector  # noqa: E402
+from traffic_vn.schemas import Detection  # noqa: E402
+from traffic_vn.tracking.baseline_bytetrack import BaselineByteTrack  # noqa: E402
 
 
 def _git_sha() -> str:

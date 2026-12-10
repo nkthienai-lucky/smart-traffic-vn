@@ -7,6 +7,7 @@ import json
 import math
 import resource
 import subprocess
+import sys
 import time
 from collections import Counter
 from collections.abc import Sequence
@@ -15,13 +16,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import cv2
-import numpy as np
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
-from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES
-from traffic_vn.detectors.base import BaseDetector
-from traffic_vn.schemas import Detection, ProxyMetricsReport, TrackState
-from traffic_vn.tracking.baseline_bytetrack import BaselineByteTrack
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES  # noqa: E402
+from traffic_vn.detectors.base import BaseDetector  # noqa: E402
+from traffic_vn.schemas import Detection, ProxyMetricsReport, TrackState  # noqa: E402
+from traffic_vn.tracking.baseline_bytetrack import BaselineByteTrack  # noqa: E402
 
 
 @dataclass(slots=True)
@@ -272,7 +277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     runs: dict[str, dict[str, Any]] = {}
     for clip in clips:
         clip_id = str(clip["clip_id"])
-        clip_path = Path("data/prepared/vn_clips") / f"{clip_id}.mp4"
+        clip_path = args.manifest.parent / f"{clip_id}.mp4"
         frames, fps, frame_wh = _read_clip_frames(clip_path, max_frames=args.max_frames)
 
         runs[f"{clip_id}_gpu_native"] = _run_detector_and_tracker(

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from eval.check_detector_parity import evaluate_parity
-from traffic_vn.detectors.base import sanitize_raw_detections
+from traffic_vn.detectors.base import sanitize_raw_detections, validate_detections
 from traffic_vn.detectors.budget import check_nano_budget
 from traffic_vn.detectors.onnx_adapter import decode_yolo_onnx_output, letterbox_square
 from traffic_vn.errors import AppError, ErrorCode
@@ -17,7 +17,7 @@ from traffic_vn.logging_utils import get_logger
 from traffic_vn.schemas import Detection
 
 
-def test_budget_guard_rejects_over_3m_params_and_over_10mb_onnx(tmp_path: Path) -> None:
+def test_budget_guard_rejects_over_3m_params_and_over_fp32_onnx_limit(tmp_path: Path) -> None:
     check_nano_budget(2_600_000)
 
     with pytest.raises(AppError) as param_err:
@@ -30,7 +30,7 @@ def test_budget_guard_rejects_over_3m_params_and_over_10mb_onnx(tmp_path: Path) 
     assert missing_err.value.code == ErrorCode.CV_MODEL_001
 
     big_onnx = tmp_path / "big.onnx"
-    big_onnx.write_bytes(b"\x00" * (10 * 1024 * 1024 + 64))
+    big_onnx.write_bytes(b"\x00" * (int(12.6 * 1024 * 1024)))
     with pytest.raises(AppError) as size_err:
         check_nano_budget(2_500_000, big_onnx)
     assert size_err.value.code == ErrorCode.CV_MODEL_005
@@ -97,6 +97,17 @@ def test_sanitize_raw_detections_logs_cv_track_001_on_invalid_boxes() -> None:
     cids = np.array([0, 1], dtype=np.int32)
     out = sanitize_raw_detections(boxes, confs, cids, 640, 480, logger=logger, frame_id=1)
     assert len(out) == 1
+    assert "CV_TRACK_001" in buf.getvalue()
+
+
+def test_validate_detections_clips_and_logs_cv_track_001_on_outside_box() -> None:
+    buf = io.StringIO()
+    logger = get_logger("val_det_test", stream=buf)
+    d_clip = Detection(xyxy=(-10.0, 5.0, 100.0, 80.0), conf=0.9, class_id=0, class_name="motorbike")
+    d_out = Detection(xyxy=(700.0, 10.0, 750.0, 50.0), conf=0.8, class_id=1, class_name="car")
+    out = validate_detections([d_clip, d_out], 640, 480, logger=logger, cam_id="c1", frame_id=2)
+    assert len(out) == 1
+    assert out[0].xyxy == (0.0, 5.0, 100.0, 80.0)
     assert "CV_TRACK_001" in buf.getvalue()
 
 

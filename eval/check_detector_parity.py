@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-import cv2
-import numpy as np
-from scipy.optimize import linear_sum_assignment
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
-from traffic_vn.schemas import Detection
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+from scipy.optimize import linear_sum_assignment  # noqa: E402
+
+from traffic_vn.schemas import Detection  # noqa: E402
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +134,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--weights", type=Path, default=Path("models/yolo11n.pt"))
     parser.add_argument("--onnx", type=Path, default=Path("models/yolo11n.onnx"))
     parser.add_argument("--num-frames", type=int, default=50)
+    parser.add_argument(
+        "--out-json",
+        type=Path,
+        default=Path("eval/results/M1_onnx_parity.json"),
+    )
     args = parser.parse_args(argv)
 
     frames = _sample_video_frames(args.clip, max_frames=args.num_frames)
@@ -138,7 +149,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     pt_det.warmup(2)
     ref_preds = [pt_det.predict(f) for f in frames]
 
+    try:
+        git_sha = (
+            subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=True,
+            ).stdout.strip()
+            or "unknown"
+        )
+    except (OSError, subprocess.SubprocessError):
+        git_sha = "unknown"
+
     report: dict[str, object] = {
+        "schema_version": "1.0",
+        "git_sha": git_sha,
         "frames_evaluated": len(frames),
         "param_count": pt_det.param_count,
         "onnx_size_mb": round(args.onnx.stat().st_size / (1024.0 * 1024.0), 4),
@@ -158,6 +185,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     report["providers"] = providers_out
     report["all_passed"] = all_passed
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
     return 0 if all_passed else 1
 

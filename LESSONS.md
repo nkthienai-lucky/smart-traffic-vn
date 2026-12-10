@@ -40,4 +40,17 @@
 
 ## 2. Post-Execution Incidents
 
-*(Chưa có sự cố thực thi — bắt đầu ghi nhận theo định dạng `YYYY-MM-DD [SUCCESS|WARNING|FAILURE]` từ Milestone `M1` khi tải dữ liệu, huấn luyện và chạy thực tế.)*
+### `2026-12-10 [WARNING]` — Google Drive `403 RATE_LIMIT_EXCEEDED` khi tải liên tiếp file dung lượng lớn
+- **What:** Khi `fetch_datasets` tải xong `IMG_0578.MOV` (`1.1 GB`) và chuyển ngay sang `IMG_0577.MOV` (`2.0 GB`), Google Drive API trả `403: Quota exceeded ... Requests per minute (reason=RATE_LIMIT_EXCEEDED)`.
+- **Why:** Tải liên tiếp nhiều tệp GB trong cùng cửa sổ 1 phút chạm ngưỡng quota truy vấn/phút của project Drive CLI.
+- **Next time / Fix:** Đợi qua cửa sổ `60–65s` rồi chạy lại (`download_drive_file` bỏ qua file đã tải hoàn chỉnh nên resume sạch); ở M2 nên thêm retry backoff có jitter (`~65s`) cho mã `RATE_LIMIT_EXCEEDED` khi kéo nhiều file `VID_2107`.
+
+### `2026-12-10 [WARNING]` — Cấu trúc `lp_ocr_dataset_vi/labels/*.txt`, ký tự `Đ` (`MĐ`) và xung đột nhãn thật trong Kaggle LPR
+- **What:** Lần chạy chuẩn bị LPR đầu tiên cho `vn_regex_valid_rate = 0.0` vì `labels/train.txt` tham chiếu đường dẫn tương đối `imgs/train/...` tính từ thư mục cha (`lp_ocr_dataset_vi/`) chứ không phải `labels/` hay `raw_dir`. Ngoài ra bộ dữ liệu thật chứa biển xe máy điện `60MĐ1 01657` (ký tự `Đ`) và `2` cặp ảnh trùng SHA-256 nhưng khác nhãn (`30A31588` vs `30A34588`; `30G31553` vs `80G31553`).
+- **Why:** Hàm chuẩn hóa cũ strip ký tự ngoài `[A-Z0-9]` (mất `Đ`) và chưa kiểm tra `ann_file.parent.parent / rel_img`.
+- **Next time / Fix:** Đã cập nhật `lpr_prepare.py` hỗ trợ `ann_file.parent.parent`, giữ `Đ` trong alphabet & regex `MĐ`, thêm regression test `test_prepare_lpr_supports_nested_labels_txt_layout`, nâng `vn_regex_valid_rate` lên `98.24%` và cách ly `4` mẫu xung đột nhãn.
+
+### `2026-12-10 [SUCCESS]` — Hiệu chỉnh ngưỡng kích thước ONNX FP32 cho All-Nano (`10.24 MiB` vs `10.0 MiB`)
+- **What:** Xuất `YOLO11n` (`2,616,248` fused params, `<= 3.0M` cap) sang ONNX `FP32` (`imgsz=640, opset=17, onnxslim 0.1.99`) tạo file `10,741,397 bytes` (`10.24 MiB`), kích hoạt `CV_MODEL_005` ở ngưỡng giả định `10.0 MiB`.
+- **Why:** Riêng trọng số `FP32` của `2.62M` tham số đã chiếm `9.98 MiB` (`2,616,248 × 4` bytes), cộng thêm hằng số anchor/stride `8400` và metadata đồ thị ONNX (~`276 KB`) tất yếu vượt `10.0 MiB`; với trần `3.0M` params, trọng số `FP32` tối đa là `11.44 MiB`.
+- **Next time / Fix:** Giữ nguyên trần cứng `3,000,000` params và hiệu chỉnh `NANO_ONNX_MAX_MB` cho **`FP32` ONNX** thành `12.5 MiB` trong `budget.py`, `docs/05`, `M1 Spec`, và `test_detectors_and_parity.py`. (Các file `FP16` ONNX / TensorRT ở M5 chỉ ~`5.4 MiB`.)

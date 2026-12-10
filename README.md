@@ -2,7 +2,7 @@
 
 **All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal Voting, Homography Speed & Data-Centric CV**
 
-> **Trạng thái:** `M0 Complete + M1 Spec Ready (Data QA & Nano Baseline Specified; Coding Pending)`  
+> **Trạng thái:** `M1 Complete (Guardrails, Data QA, 4-Gate ONNX Parity & Baseline B0 Verified; M2 Planned)`  
 > Dự án thứ hai (**Project 2**) trong không gian [`AI-Engineer-CV`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap), triển khai theo mô hình **Independent Polyrepo** nằm ngang hàng với [`edge-mtmc-tracker`](https://github.com/nkthienai-lucky/edge-mtmc-tracker) (`M0–M7 Complete`).
 
 **`smart-traffic-vn`** giải quyết trực diện các bài toán đặc thù của **giao thông đường phố Việt Nam** trên phần cứng **Edge giới hạn tài nguyên**:
@@ -60,7 +60,7 @@ flowchart LR
 
 ## Lộ trình Quickstart dự kiến (Triển khai từ M1–M5)
 
-> *Lưu ý: Repo đang ở trạng thái **`M0 Complete + M1 Spec Ready`**; mã nguồn Python `src/`, `eval/`, `ops/` sẽ được dựng từ `M1` theo bản spec [`docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md`](./docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md).*
+> *Lưu ý: Đã hoàn thành **`M1`** (cổng verify 7 lớp, Data QA, 4-Gate ONNX Parity & Baseline `B0`); xem đặc tả `M1` tại [`docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md`](./docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md).*
 
 ```bash
 # M1 (Sắp tới): Tạo môi trường uv ghim Python 3.12 (tương thích RTX 5060 sm_120) & chạy cổng verify 7 lớp

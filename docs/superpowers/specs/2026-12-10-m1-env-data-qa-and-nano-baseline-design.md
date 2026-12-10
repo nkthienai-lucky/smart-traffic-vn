@@ -24,7 +24,7 @@ Triển khai `M1` theo đúng thứ tự bắt buộc:
    - **Anchor Tracker Dataset:** Đọc từ `../edge-mtmc-tracker/data/prepared/visdrone_mot/val` (tương thích cấu trúc thực tế gồm 7 chuỗi `uav*` và nhãn chuẩn hóa `{1, 8, 13}`).
    - **Loại trừ tuyệt đối:** Không tải hay trộn các bộ dataset phương tiện giao thông Kaggle bên thứ 3 (`nqa112/...`, `duongtran1909/...`, v.v.).
 4. **Dựng Baseline `B0` All-Nano & Đo số liệu thật đầu tiên:**
-   - `YOLO11n` Zero-Shot (`~2.6M` params) bọc sau `BaseDetector` + xuất `ONNX` kiểm chứng parity + `ModelBudgetGuard` (`<= 3_000_000` params & `<= 10.0 MB` FP32 ONNX hard cap).
+   - `YOLO11n` Zero-Shot (`~2.6M` params) bọc sau `BaseDetector` + xuất `ONNX` kiểm chứng parity + `ModelBudgetGuard` (`<= 3_000_000` params & `<= 12.5 MiB` FP32 ONNX hard cap).
    - `BaselineByteTrack` chạy per-class trên `{0..5}` ở cả chế độ **Native FPS** lẫn giả lập **`10 FPS` & `15 FPS`**.
    - Chạy `eval/proxy_metrics.py` trên clip thực tế `IMG_0578.MOV` & `IMG_0577.MOV` -> `eval/results/M1_vn_proxy_baseline.json`.
    - Chạy `eval/bench_visdrone_b0.py` trên `VisDrone2019-MOT-val` -> `eval/results/M1_visdrone_b0.json`.
@@ -148,7 +148,7 @@ markers = [
 Định nghĩa `ErrorCode(StrEnum)`, `ERROR_META` và `AppError` (tương thích cấu trúc `edge-mtmc-tracker/common/errors.py`):
 - `CV_INGEST_001`: Lỗi ingest RTSP/video/Drive/`gdrive` CLI hoặc Kaggle HTTP (`401`/`403`/timeout).
 - `CV_MODEL_001`: Thiếu tệp `.onnx`/`.pt` hoặc sai schema đầu ra model.
-- `CV_MODEL_005`: Vi phạm ngân sách **All-Nano** (`param_count > 3_000_000` hoặc `FP32 ONNX > 10.0 MB`).
+- `CV_MODEL_005`: Vi phạm ngân sách **All-Nano** (`param_count > 3_000_000` hoặc `FP32 ONNX > 12.5 MiB`).
 - `CV_TRACK_001`: Bounding box NaN/Inf hoặc không hợp lệ nạp vào tracker.
 - `CV_DATA_001`: Rò rỉ `pHash`/`session_id`, trùng khoảng đệm thời gian, split rỗng, hoặc Kaggle slug ngoài allowlist đã khóa.
 
@@ -257,9 +257,9 @@ Khác biệt rạch ròi với bước chuẩn bị (`prepare`): `qa_gate.py` **
   - Thuộc tính: `model_name: str`, `param_count: int`, `backend: str`
   - Phương thức: `warmup(iters: int = 2) -> None`, `predict(frame_bgr: np.ndarray) -> list[Detection]`, `predict_batch(frames_bgr: Sequence[np.ndarray]) -> list[list[Detection]]`
   - `validate_detections(detections: Sequence[Detection], frame_w: int, frame_h: int) -> list[Detection]`: kiểm chứng biên runtime cho mọi backend — lọc/clip các box nằm trong `[0..W, 0..H]`, đảm bảo `x1 < x2`, `y1 < y2`, `finite`, `0 <= conf <= 1`, `class_id in 0..5`; phát cảnh báo rate-limited `CV_TRACK_001` nếu backend trả tọa độ hỏng trước khi đưa vào tracker.
-- `budget.py`: `check_nano_budget(param_count: int, onnx_path: Path | None = None, hard_cap: int = 3_000_000, max_onnx_mb: float = 10.0)`:
+- `budget.py`: `check_nano_budget(param_count: int, onnx_path: Path | None = None, hard_cap: int = 3_000_000, max_onnx_mb: float = 12.5)`:
   - Nếu `param_count > hard_cap` (`3_000_000`) -> raise `AppError(CV_MODEL_005)` (đồng bộ tuyệt đối với `01`, `04`, `ADR-001` và smoke test!).
-  - Nếu `onnx_path is not None`: kiểm tra tồn tại file (`CV_MODEL_001`), nếu `file_bytes / (1024 * 1024) > max_onnx_mb` (`10.0 MB` cho FP32) -> raise `AppError(CV_MODEL_005)`.
+  - Nếu `onnx_path is not None`: kiểm tra tồn tại file (`CV_MODEL_001`), nếu `file_bytes / (1024 * 1024) > max_onnx_mb` (`12.5 MiB` cho FP32) -> raise `AppError(CV_MODEL_005)`.
 - `yolo_adapter.py` *(cô lập `AGPL-3.0`)* & `onnx_adapter.py` *(`onnxruntime` sạch)*:
   - **Đồng bộ tham số inference tuyệt đối để bảo đảm Parity:** cả `YOLO11nDetector` và `OnnxNanoDetector` đều dùng `imgsz=640`, **`rect=False` (letterbox vuông `640x640`)**, **`conf_floor=0.10`** *(không lọc `0.25` làm đói stage 2 của ByteTrack!)*, **`iou_thres=0.70`**, `agnostic_nms=True`, `max_det=500`.
   - **`OnnxNanoDetector` post-processing:** nhận tensor `(B, 84, 8400)` (export `nms=False, dynamic=False, imgsz=640, opset=17`), transpose `(B, 8400, 84)`, lọc trước chỉ lấy 6 cột COCO tương ứng `COCO_TO_CANONICAL`, lọc `max_conf >= conf_floor`, chuyển `cx,cy,w,h -> x1,y1,x2,y2`, chạy `cv2.dnn.NMSBoxes(..., score_threshold=conf_floor, nms_threshold=iou_thres)` (agnostic), rồi **un-letterbox** `(x - pad_w) / scale`, `(y - pad_h) / scale` và clip về `(0..W, 0..H)`.
@@ -314,7 +314,7 @@ Các chỉ số xuất ra `eval/results/M1_vn_proxy_baseline.json` (có bước 
 
 ### 7.2. Unit, Contract & Property-Based Tests (`tests/unit/` — chạy `< 15s`, zero network/GPU)
 1. `test_logging_utils.py`: kiểm chứng JSON 1 dòng, rate-limit `10s` với mock clock, và tất cả ca hồi quy Project 1 của `scrub_secrets`: `KGAT_*`, `rtsp://user:p@ss@host`, `Authorization: Bearer/Basic`, `KAGGLE_KEY`, `BaseException`, `set`, `bytes`, `MappingProxyType`, `json.dumps` fallback.
-2. `test_taxonomy_and_schemas.py`: ánh xạ COCO -> 6 lớp chuẩn, reject extra fields, từ chối `NaN`/`Inf`/`x2 <= x1`/`class_id=9`, `validate_detections()` phát `CV_TRACK_001`, và `check_nano_budget` chặn `> 3_000_000` params hoặc `ONNX > 10.0 MB` (`CV_MODEL_005`).
+2. `test_taxonomy_and_schemas.py`: ánh xạ COCO -> 6 lớp chuẩn, reject extra fields, từ chối `NaN`/`Inf`/`x2 <= x1`/`class_id=9`, `validate_detections()` phát `CV_TRACK_001`, và `check_nano_budget` chặn `> 3_000_000` params hoặc `ONNX > 12.5 MiB` (`CV_MODEL_005`).
 3. `test_lpd_prepare.py`: kiểm chứng **xoay `LpV` `±40°`, `±45°`, `±55°`**, đảo ngược CCW -> CW, loại đa giác tự cắt/lõm, rút gọn `> 4` đỉnh bằng `convexHull + approxPolyDP` giữ nguyên hình thang (IoU >= 0.85), clip tọa độ `[-0.05, 1.05] -> [0.0, 1.0]` trước khi tạo bbox, và chuẩn hóa cả `valid/` lẫn `val/`.
 4. `test_lpr_prepare_and_qa_gate.py`: parse OCR, thống kê 1 dòng/2 dòng & VN Regex, phân biệt biển gần giống nhau (`59A-12345` vs `59A-12346` KHÔNG bị xóa nhầm), phát hiện `label_conflict`, và `qa_gate.py` (pure verifier) raise `CV_DATA_001` khi trùng `sha256`/`pHash`, split rỗng, hoặc interval overlap / `gap < min_gap_sec`.
 5. `test_kaggle_and_drive_ingest.py` *(ưu tiên Real Fixtures)*: tạo **file `.zip` thật** chứa đường dẫn Zip-Slip (`../../evil.txt`) để test extractor, tạo **clip `.mp4` thật** bằng OpenCV/FFmpeg chạy qua `ffprobe` & `ClipSlicer` (test `-map 0:v:0 -an` & actual `ffprobe` metadata), kèm test allowlist slug (`CV_DATA_001`), `Bearer` vs `Basic`, và `gdrive` missing (`CV_INGEST_001`).
@@ -326,7 +326,7 @@ Các chỉ số xuất ra `eval/results/M1_vn_proxy_baseline.json` (có bước 
    - Ngẫu nhiên hóa cấu trúc lồng nhau chứa token `KGAT_*` / URI password có `@` / `Basic` -> `scrub_secrets` bảo đảm chuỗi bí mật **không bao giờ** xuất hiện trong JSON output.
 
 ### 7.3. Live Integration Smoke Test (`tests/integration/test_m1_smoke.py`)
-- `@pytest.mark.integration`: đọc 1 clip thật trong `data/prepared/vn_clips/`, chạy `OnnxNanoDetector` (`yolo11n.onnx`) + `BaselineByteTrack` + `compute_proxy_metrics`, khẳng định không crash, `param_count <= 3_000_000`, `onnx_size_mb <= 10.0`, schema JSON hợp lệ.
+- `@pytest.mark.integration`: đọc 1 clip thật trong `data/prepared/vn_clips/`, chạy `OnnxNanoDetector` (`yolo11n.onnx`) + `BaselineByteTrack` + `compute_proxy_metrics`, khẳng định không crash, `param_count <= 3_000_000`, `onnx_size_mb <= 12.5`, schema JSON hợp lệ.
 
 ### 7.4. Lệnh Xác minh Cứng — Layer 6 (`./ops/verify.sh` & CI) + Layer 7 (`AGENTS.md`) + Benchmark Gate
 1. **Fast Feedback Loop (< 30s, chạy tại local & trên `.github/workflows/ci.yml` mọi push/PR):**

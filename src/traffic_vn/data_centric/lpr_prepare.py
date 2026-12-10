@@ -29,8 +29,10 @@ _DHASH16_MAX_DIST = 4
 # Civil & common special VN plate patterns per Circular 24/2023 & 79/2024 (after stripping - / .)
 _VN_PLATE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^[0-9]{2}[A-Z][0-9]{4,5}$"),  # Civil car: 30H12345
-    re.compile(r"^[0-9]{2}[A-Z][A-Z0-9][0-9]{4,5}$"),  # Civil motorbike: 59A12345, 59AA12345
+    re.compile(r"^[0-9]{2}[A-Z][A-Z0-9][0-9]{4,5}$"),  # Motorbike/2-letter: 59Y173281, 60CD00016
+    re.compile(r"^[0-9]{2}MĐ[0-9][0-9]{4,5}$"),  # Electric motorbike: 60MĐ101657
     re.compile(r"^[0-9]{2}(?:LD|KT|NG|NN|QT|CV|DA|MK|MD|TD|HC)[0-9]{4,5}$"),
+    re.compile(r"^[0-9]{2}(?:NG|NN|QT|CV)[0-9]{5,7}$"),
     re.compile(
         r"^(?:AA|AB|AC|AD|AT|AV|BB|BC|BH|BK|BL|BP|BT|BV|CA|CB|CH|CM|CP|CR|"
         r"DB|HA|HB|HC|HD|HE|HH|HL|HN|HQ|HT|KA|KB|KC|KD|KH|KP|KT|KV|LA|LB|LD|"
@@ -41,8 +43,8 @@ _VN_PLATE_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 def normalize_plate_text(raw: str) -> str:
-    """Uppercase and strip separators (-, ., spaces, underscores) from plate text."""
-    cleaned = re.sub(r"[^A-Za-z0-9]", "", raw.strip().upper())
+    """Uppercase and strip separators (-, ., spaces) while preserving Đ."""
+    cleaned = re.sub(r"[^A-Z0-9Đ]", "", raw.strip().upper())
     return cleaned
 
 
@@ -99,7 +101,10 @@ def _discover_lpr_entries(raw_dir: Path) -> list[tuple[SplitName, Path, str]]:
             if rows and any(h.lower() in {"filename", "image", "img", "path"} for h in rows[0]):
                 rows = rows[1:]
         else:
-            rows = [re.split(r"[\t,;]+|\s+", ln.strip(), maxsplit=1) for ln in lines]
+            rows = [
+                ln.split("\t", 1) if "\t" in ln else re.split(r"[,;]+|\s+", ln.strip(), maxsplit=1)
+                for ln in lines
+            ]
 
         base_split = _split_from_path(ann_file.relative_to(raw_dir).parts)
         for row in rows:
@@ -107,6 +112,8 @@ def _discover_lpr_entries(raw_dir: Path) -> list[tuple[SplitName, Path, str]]:
                 continue
             rel_img, label = row[0].strip(), row[1].strip()
             candidate = ann_file.parent / rel_img
+            if not candidate.is_file():
+                candidate = ann_file.parent.parent / rel_img
             if not candidate.is_file():
                 candidate = raw_dir / rel_img
             if candidate.is_file() and candidate.suffix.lower() in _IMAGE_EXTS:

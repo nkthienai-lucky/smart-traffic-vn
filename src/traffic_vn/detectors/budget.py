@@ -1,4 +1,4 @@
-"""All-Nano budget enforcement (<= 3.0M params, <= 10.0 MB FP32 ONNX)."""
+"""All-Nano budget enforcement (<= 3.0M params, <= 12.5 MiB FP32 ONNX)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import onnx
 from traffic_vn.errors import AppError, ErrorCode
 
 NANO_PARAM_HARD_CAP = 3_000_000
-NANO_ONNX_MAX_MB = 10.0
+NANO_ONNX_MAX_MB = 12.5
 
 
 def count_onnx_params(onnx_path: Path) -> int:
