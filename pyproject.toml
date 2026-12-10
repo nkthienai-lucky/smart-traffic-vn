@@ -1,0 +1,92 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "smart-traffic-vn"
+version = "0.1.0"
+description = "All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal Voting & Homography Speed"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.0.0",
+    "onnx>=1.17.0",
+    "opencv-python-headless>=4.10.0",
+    "pillow>=10.4.0",
+    "imagehash>=4.3.1",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+    "scipy>=1.14.0",
+]
+
+[project.optional-dependencies]
+cpu = [
+    "onnxruntime>=1.20.0,<1.27.0",
+]
+gpu = [
+    "torch>=2.7.0",
+    "torchvision>=0.22.0",
+    "onnxruntime-gpu>=1.20.0,<1.27.0",
+    "onnxslim>=0.1.50",
+    "nvidia-ml-py>=12.560.0",
+    "trackeval",
+    "ultralytics>=8.3.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+    "mypy>=1.14.0",
+    "types-PyYAML>=6.0.12",
+    "hypothesis>=6.120.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/traffic_vn"]
+
+[tool.uv]
+package = true
+conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
+override-dependencies = ["opencv-python; sys_platform == 'never'"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128" }]
+torchvision = [{ index = "pytorch-cu128" }]
+trackeval = { git = "https://github.com/JonathonLuiten/TrackEval.git", rev = "12c8791b303e0a0b50f753af204249e622d0281a" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"ultralytics".msg = "AGPL-3.0 boundary: import ultralytics ONLY inside src/traffic_vn/detectors/yolo_adapter.py; use BaseDetector elsewhere."
+"cv2.imshow".msg = "Headless Edge runtime: cv2.imshow is banned; write debug artifacts to disk or Rerun."
+
+[tool.ruff.lint.per-file-ignores]
+"src/traffic_vn/detectors/yolo_adapter.py" = ["TID251"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+disallow_any_generics = true
+
+[[tool.mypy.overrides]]
+module = ["cv2", "cv2.*", "imagehash", "imagehash.*", "ultralytics", "ultralytics.*", "onnxruntime", "onnxruntime.*", "pynvml", "scipy.*", "trackeval.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+markers = [
+    "integration: live integration tests requiring downloaded clips/datasets",
+]
