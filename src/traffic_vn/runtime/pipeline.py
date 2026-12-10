@@ -62,7 +62,7 @@ _HUD_CLASS_COLORS: dict[int, tuple[int, int, int]] = {
     2: (220, 90, 230),  # bus - magenta
     3: (0, 155, 255),  # truck - amber orange
     4: (210, 220, 40),  # bicycle - cyan
-    5: (170, 170, 180),  # person - muted gray
+    5: (240, 195, 110),  # person - crisp sky lavender
 }
 
 
@@ -183,7 +183,7 @@ def draw_hud_overlay(
             thickness = 1
         else:
             box_color = _HUD_CLASS_COLORS.get(int(tr.class_id), (60, 220, 60))
-            thickness = 1 if int(tr.class_id) == 5 else 2
+            thickness = 2
 
         cv2.rectangle(canvas, (x1, y1), (x2, y2), box_color, thickness)
         cls_name = CANONICAL_CLASSES[int(tr.class_id)]
@@ -241,28 +241,54 @@ def draw_hud_overlay(
 
 
 class LiveFrameHub:
-    """Thread-safe non-blocking latest HUD JPEG and state holder for WebSocket streaming."""
+    """Thread-safe non-blocking latest HUD JPEG and state holder for MJPEG/WS streaming."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._seq = 0
         self._latest_payload: dict[str, Any] = {}
+        self._latest_jpeg_bytes: bytes | None = None
 
     def publish(
-        self, *, telemetry: TelemetrySnapshot, flow_totals: dict[str, Any], jpeg_b64: str | None
+        self,
+        *,
+        telemetry: TelemetrySnapshot,
+        flow_totals: dict[str, Any],
+        jpeg_bytes: bytes | None = None,
+        jpeg_b64: str | None = None,
     ) -> None:
-        with self._lock:
+        with self._cond:
             self._seq += 1
+            self._latest_jpeg_bytes = jpeg_bytes
             self._latest_payload = {
                 "seq": self._seq,
                 "telemetry": telemetry.model_dump(),
                 "flow_totals": flow_totals,
                 "frame_jpeg_b64": jpeg_b64,
             }
+            self._cond.notify_all()
 
-    def snapshot(self) -> tuple[int, dict[str, Any]]:
+    def wait_for_jpeg(self, last_seq: int, timeout_sec: float = 1.0) -> tuple[int, bytes | None]:
+        """Block until a newer frame sequence arrives or timeout expires."""
+        with self._cond:
+            if self._seq <= last_seq:
+                self._cond.wait(timeout=timeout_sec)
+            return (self._seq, self._latest_jpeg_bytes)
+
+    def snapshot(self, *, include_frame: bool = True) -> tuple[int, dict[str, Any]]:
+        """Return latest sequence and telemetry dict, lazily base64-encoding JPEG if requested."""
         with self._lock:
-            return (self._seq, dict(self._latest_payload))
+            payload = dict(self._latest_payload)
+            if not include_frame:
+                payload["frame_jpeg_b64"] = None
+            elif payload.get("frame_jpeg_b64") is None and self._latest_jpeg_bytes is not None:
+                import base64
+
+                payload["frame_jpeg_b64"] = base64.b64encode(self._latest_jpeg_bytes).decode(
+                    "ascii"
+                )
+            return (self._seq, payload)
 
 
 class EdgeTrafficPipeline:
@@ -279,6 +305,7 @@ class EdgeTrafficPipeline:
         rerun_sink: RerunTrafficSink | None = None,
         hub: LiveFrameHub | None = None,
         encode_hud_jpeg: bool = False,
+        hud_publish_stride: int = 1,
         logger: StructuredLogger | None = None,
     ) -> None:
         self._profile = profile
@@ -287,6 +314,7 @@ class EdgeTrafficPipeline:
         self._frame_wh = (int(frame_width), int(frame_height))
         self._fps = float(effective_fps)
         self._encode_hud_jpeg = encode_hud_jpeg
+        self._hud_publish_stride = max(1, int(hud_publish_stride))
         self._hub = hub
 
         resolved_models = self._resolve_stage_models()
@@ -307,6 +335,7 @@ class EdgeTrafficPipeline:
             iou_thres=0.45,
             class_mode="canonical",
             traffic_postprocess=True,
+            suppress_riders=False,
             logger=self._logger,
         )
         self.lpd = OnnxLpdPoseDetector(
@@ -485,11 +514,9 @@ class EdgeTrafficPipeline:
         if self.store is not None and (frame_idx % self._profile.telemetry_interval_frames == 0):
             self.store.record_telemetry(snap)
 
-        if self._hub is not None and (frame_idx % self._profile.telemetry_interval_frames == 0):
-            jpeg_b64: str | None = None
+        if self._hub is not None and (frame_idx % self._hud_publish_stride == 0):
+            jpeg_bytes: bytes | None = None
             if self._encode_hud_jpeg:
-                import base64
-
                 hud = draw_hud_overlay(
                     frame_bgr,
                     camera_cfg=self._cam_cfg,
@@ -499,13 +526,13 @@ class EdgeTrafficPipeline:
                     fps=inst_fps,
                     did_detect=did_detect,
                 )
-                ok, buf = cv2.imencode(".jpg", hud, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                ok, buf = cv2.imencode(".jpg", hud, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
                 if ok:
-                    jpeg_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+                    jpeg_bytes = buf.tobytes()
             self._hub.publish(
                 telemetry=snap,
                 flow_totals=analytics.flow_totals,
-                jpeg_b64=jpeg_b64,
+                jpeg_bytes=jpeg_bytes,
             )
 
         return (analytics, snap)
@@ -542,6 +569,7 @@ def run_edge_pipeline_on_source(
     store: SQLiteEventStore | None = None,
     hub: LiveFrameHub | None = None,
     encode_hud_jpeg: bool = False,
+    hud_publish_stride: int = 1,
     on_frame: Callable[[AnalyticsFrameResult, TelemetrySnapshot], None] | None = None,
     logger: StructuredLogger | None = None,
 ) -> dict[str, Any]:
@@ -574,6 +602,7 @@ def run_edge_pipeline_on_source(
         rerun_sink=rerun_sink,
         hub=hub,
         encode_hud_jpeg=encode_hud_jpeg,
+        hud_publish_stride=hud_publish_stride,
         logger=log,
     )
     frames_processed = 0

@@ -214,3 +214,54 @@ def test_class_aware_nms_and_traffic_postprocess_dedup_and_rider_suppression() -
         (1, 0.85),
         (5, 0.82),
     ]
+
+
+def test_onnx_detector_traffic_postprocess_keeps_persons_when_suppress_riders_false(
+    tmp_path: Path,
+) -> None:
+    import onnx
+    from onnx import TensorProto, helper
+
+    from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
+
+    out = np.zeros((1, 10, 8400), dtype=np.float32)
+    out[0, :4, 0] = [320.0, 320.0, 80.0, 160.0]
+    out[0, 4 + 0, 0] = 0.82  # outer motorbike
+    out[0, :4, 1] = [320.0, 355.0, 64.0, 86.0]
+    out[0, 4 + 0, 1] = 0.66  # nested inner motorbike -> must be dropped
+    out[0, :4, 2] = [320.0, 290.0, 60.0, 118.0]
+    out[0, 4 + 5, 2] = 0.88  # person on motorbike -> must be retained
+
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Constant",
+                    inputs=[],
+                    outputs=["output0"],
+                    value=helper.make_tensor(
+                        "v", TensorProto.FLOAT, [1, 10, 8400], out.reshape(-1)
+                    ),
+                )
+            ],
+            "det_person_keep",
+            [helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 640, 640])],
+            [helper.make_tensor_value_info("output0", TensorProto.FLOAT, [1, 10, 8400])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+        ir_version=10,
+    )
+    onnx_path = tmp_path / "det.onnx"
+    onnx.save(model, str(onnx_path))
+
+    det = OnnxNanoDetector(
+        onnx_path,
+        providers=["CPUExecutionProvider"],
+        conf_floor=0.20,
+        iou_thres=0.45,
+        class_mode="canonical",
+        traffic_postprocess=True,
+        suppress_riders=False,
+    )
+    preds = det.predict(np.zeros((640, 640, 3), dtype=np.uint8))
+    assert sorted(int(d.class_id) for d in preds) == [0, 5]

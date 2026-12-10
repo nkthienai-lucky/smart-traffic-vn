@@ -201,6 +201,7 @@ class OnnxNanoDetector:
         max_det: int = 500,
         class_mode: Literal["auto", "coco", "canonical"] = "auto",
         traffic_postprocess: bool = False,
+        suppress_riders: bool = False,
         logger: StructuredLogger | None = None,
     ) -> None:
         from traffic_vn.runtime.backends import OnnxTensorRunner
@@ -220,6 +221,7 @@ class OnnxNanoDetector:
         self._max_det = max_det
         self._class_mode: Literal["auto", "coco", "canonical"] = class_mode
         self._traffic_postprocess = bool(traffic_postprocess)
+        self._suppress_riders = bool(suppress_riders)
         self._logger = logger or get_logger("onnx_nano_detector")
 
         if runner is not None:
@@ -294,7 +296,11 @@ class OnnxNanoDetector:
                     logger=self._logger,
                 )
                 outputs.append(
-                    postprocess_traffic_detections(decoded, same_class_iou_thres=self._iou_thres)
+                    postprocess_traffic_detections(
+                        decoded,
+                        same_class_iou_thres=self._iou_thres,
+                        suppress_riders=self._suppress_riders,
+                    )
                     if self._traffic_postprocess
                     else decoded
                 )
@@ -323,7 +329,11 @@ class OnnxNanoDetector:
                 logger=self._logger,
             )
             outputs.append(
-                postprocess_traffic_detections(decoded, same_class_iou_thres=self._iou_thres)
+                postprocess_traffic_detections(
+                    decoded,
+                    same_class_iou_thres=self._iou_thres,
+                    suppress_riders=self._suppress_riders,
+                )
                 if self._traffic_postprocess
                 else decoded
             )
