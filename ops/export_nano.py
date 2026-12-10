@@ -245,6 +245,7 @@ def build_trt_engine(
         "input_shape": list(in_shape),
         "output_name": str(out_tensor.name),
         "output_shape": list(normalize_tensor_shape(tuple(out_tensor.shape))),
+        "imgsz_hw": ([int(imgsz_hw[0]), int(imgsz_hw[1])] if imgsz_hw is not None else None),
         "calibration_split": "train" if precision == "int8" else None,
         "engine_size_mb": round(out_engine.stat().st_size / (1024.0 * 1024.0), 4),
     }

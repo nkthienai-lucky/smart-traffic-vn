@@ -208,6 +208,7 @@ class VehicleTrainConfig(_StrictModel):
     close_mosaic: NonNegativeInt = 10
     lr0: PositiveFloat = 0.005
     cos_lr: bool = False
+    mosaic: Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)] = 1.0
     copy_paste: Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)] = 0.0
     mixup: Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)] = 0.0
     patience: PositiveInt = 100

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
@@ -26,10 +27,11 @@ class YOLO11nDetector:
         weights: Path | str = Path("models/yolo11n.pt"),
         *,
         device: str = "cuda:0",
-        imgsz: int = 640,
+        imgsz: int | tuple[int, int] = 640,
         conf_floor: float = 0.10,
         iou_thres: float = 0.70,
         max_det: int = 500,
+        agnostic_nms: bool = True,
         class_mode: Literal["auto", "coco", "canonical"] = "auto",
         logger: StructuredLogger | None = None,
     ) -> None:
@@ -39,6 +41,7 @@ class YOLO11nDetector:
         self._conf_floor = conf_floor
         self._iou_thres = iou_thres
         self._max_det = max_det
+        self._agnostic_nms = agnostic_nms
         self._logger = logger or get_logger("yolo11n_detector")
 
         self._weights.parent.mkdir(parents=True, exist_ok=True)
@@ -89,8 +92,13 @@ class YOLO11nDetector:
         return f"ultralytics:{self._device}"
 
     def warmup(self, iters: int = 2) -> None:
-        """Warm up PyTorch/CUDA kernels with blank 640x640 frames."""
-        dummy = np.zeros((self._imgsz, self._imgsz, 3), dtype=np.uint8)
+        """Warm up PyTorch/CUDA kernels with blank frames matching configured imgsz."""
+        h, w = (
+            (int(self._imgsz[0]), int(self._imgsz[1]))
+            if isinstance(self._imgsz, tuple)
+            else (int(self._imgsz), int(self._imgsz))
+        )
+        dummy = np.zeros((h, w, 3), dtype=np.uint8)
         for _ in range(max(1, iters)):
             self.predict(dummy)
 
@@ -132,13 +140,18 @@ class YOLO11nDetector:
         """Run batched detection returning canonical Detection lists per frame."""
         if not frames_bgr:
             return []
+        pred_imgsz: int | list[int] = (
+            [int(self._imgsz[0]), int(self._imgsz[1])]
+            if isinstance(self._imgsz, tuple)
+            else int(self._imgsz)
+        )
         results = self._model.predict(
             source=list(frames_bgr),
-            imgsz=self._imgsz,
+            imgsz=pred_imgsz,
             rect=False,
             conf=self._conf_floor,
             iou=self._iou_thres,
-            agnostic_nms=True,
+            agnostic_nms=self._agnostic_nms,
             max_det=self._max_det,
             device=self._device,
             verbose=False,
@@ -176,4 +189,15 @@ class YOLO11nDetector:
         if exported.resolve() != out_path.resolve():
             shutil.move(str(exported), str(out_path))
         check_nano_budget(self._param_count, out_path)
+        meta_hw = (
+            [int(imgsz[0]), int(imgsz[1])] if isinstance(imgsz, tuple) else [int(imgsz), int(imgsz)]
+        )
+        meta = {
+            "param_count": self._param_count,
+            "imgsz_hw": meta_hw,
+            "dynamic": bool(dynamic),
+        }
+        out_path.with_name(f"{out_path.name}.meta.json").write_text(
+            json.dumps(meta, indent=2), encoding="utf-8"
+        )
         return out_path

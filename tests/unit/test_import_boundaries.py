@@ -9,6 +9,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ALLOWED_ULTRALYTICS = {
     "src/traffic_vn/detectors/yolo_adapter.py",
     "src/traffic_vn/data_centric/teacher_labeler.py",
+    "src/traffic_vn/data_centric/prepare_v3_dataset.py",
     "src/traffic_vn/data_centric/train_vehicle.py",
     "src/traffic_vn/data_centric/train_lpd.py",
     "src/traffic_vn/lpr/lpd_yolo_adapter.py",
@@ -100,6 +101,8 @@ def test_ultralytics_and_imshow_import_boundaries() -> None:
                         assert "teacher_labeler" not in alias.name
                         assert "train_vehicle" not in alias.name
                         assert "train_lpd" not in alias.name
+                        if rel != "tests/unit/test_v3_dataset_wbf.py":
+                            assert "prepare_v3_dataset" not in alias.name
                         if rel not in {"eval/check_lpd_parity.py", "eval/bench_m3_lpr.py"}:
                             assert "lpd_yolo_adapter" not in alias.name
             elif isinstance(node, ast.ImportFrom):
@@ -111,6 +114,7 @@ def test_ultralytics_and_imshow_import_boundaries() -> None:
                     _check_runtime_heavy_imports(rel, f"{mod}.{alias.name}" if mod else alias.name)
                 if (
                     "teacher_labeler" in mod
+                    or "prepare_v3_dataset" in mod
                     or "train_vehicle" in mod
                     or "train_lpd" in mod
                     or "lpd_yolo_adapter" in mod
@@ -121,6 +125,10 @@ def test_ultralytics_and_imshow_import_boundaries() -> None:
                             and "lpd_yolo_adapter" not in mod
                         )
                         or rel == "tests/unit/test_drive_http_and_miner.py"
+                        or (
+                            "prepare_v3_dataset" in mod
+                            and rel == "tests/unit/test_v3_dataset_wbf.py"
+                        )
                         or (
                             "lpd_yolo_adapter" in mod
                             and rel in {"eval/check_lpd_parity.py", "eval/bench_m3_lpr.py"}

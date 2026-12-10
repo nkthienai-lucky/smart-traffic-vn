@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "model": "yolo11n_vn_v3",
+  "param_count": 2606098,
+  "onnx_size_mb": 10.5692,
+  "trt_engine_size_mb": 7.2041,
+  "frames_evaluated": 50,
+  "eval_settings": {
+    "imgsz_hw": [
+      480,
+      832
+    ],
+    "conf_floor": 0.1,
+    "iou_thres": 0.7,
+    "agnostic_nms": false,
+    "traffic_postprocess": false
+  },
+  "pt_vs_onnx_480x832": {
+    "total_ref": 2413,
+    "total_cand": 2412,
+    "matched": 2412,
+    "matched_recall": 0.9995855781185247,
+    "matched_precision": 1.0,
+    "class_agreement": 1.0,
+    "mean_matched_iou": 0.9996201373372008,
+    "passed": true
+  },
+  "onnx_cuda_vs_cpu_480x832": {
+    "total_ref": 2412,
+    "total_cand": 2412,
+    "matched": 2412,
+    "matched_recall": 1.0,
+    "matched_precision": 1.0,
+    "class_agreement": 1.0,
+    "mean_matched_iou": 0.99953476409715,
+    "passed": true
+  },
+  "onnx_cuda_vs_trt_fp16_480x832": {
+    "total_ref": 2412,
+    "total_cand": 2411,
+    "matched": 2401,
+    "matched_recall": 0.9954394693200663,
+    "matched_precision": 0.9958523434259643,
+    "class_agreement": 0.9995835068721366,
+    "mean_matched_iou": 0.9864787571383946,
+    "passed": true
+  },
+  "all_passed": true
+}

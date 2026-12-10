@@ -16,7 +16,7 @@ motion_gate:
   hold_frames: 8
   max_skip_frames: 15
 camera_config_path: configs/cameras/vid1908_img0578.yaml
-vehicle_model_path: models/openvino/yolo11n_vn_v2_384x640.xml
+vehicle_model_path: models/openvino/yolo11n_vn_v3_384x640.xml
 lpd_model_path: models/openvino/lpd_pose_4corner.xml
 ocr_model_path: models/openvino/lpr_ocr_nano.xml
 fallback_fp16_paths: {}

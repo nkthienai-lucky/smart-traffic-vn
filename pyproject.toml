@@ -79,6 +79,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
 "ultralytics".msg = "AGPL-3.0 boundary: import ultralytics ONLY inside allowed offline/parity adapters; use BaseDetector or ONNX elsewhere."
 "cv2.imshow".msg = "Headless Edge runtime: cv2.imshow is banned; write debug artifacts to disk or Rerun."
 "traffic_vn.data_centric.teacher_labeler".msg = "Offline AGPL boundary: teacher_labeler cannot be imported outside data_centric/."
+"traffic_vn.data_centric.prepare_v3_dataset".msg = "Offline AGPL boundary: prepare_v3_dataset cannot be imported outside data_centric/."
 "traffic_vn.data_centric.train_vehicle".msg = "Offline AGPL boundary: train_vehicle cannot be imported outside data_centric/."
 "traffic_vn.data_centric.train_lpd".msg = "Offline AGPL boundary: train_lpd cannot be imported outside data_centric/."
 "traffic_vn.lpr.lpd_yolo_adapter".msg = "Offline AGPL boundary: lpd_yolo_adapter is restricted to offline parity evaluation."
@@ -86,10 +87,12 @@ select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
 [tool.ruff.lint.per-file-ignores]
 "src/traffic_vn/detectors/yolo_adapter.py" = ["TID251"]
 "src/traffic_vn/data_centric/teacher_labeler.py" = ["TID251"]
+"src/traffic_vn/data_centric/prepare_v3_dataset.py" = ["TID251"]
 "src/traffic_vn/data_centric/train_vehicle.py" = ["TID251"]
 "src/traffic_vn/data_centric/train_lpd.py" = ["TID251"]
 "src/traffic_vn/lpr/lpd_yolo_adapter.py" = ["TID251"]
 "eval/check_lpd_parity.py" = ["TID251"]
+"tests/unit/test_v3_dataset_wbf.py" = ["TID251"]
 
 [tool.mypy]
 python_version = "3.12"

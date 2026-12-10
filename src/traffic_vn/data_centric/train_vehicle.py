@@ -50,6 +50,7 @@ def train_vehicle_detector(
         close_mosaic=cfg.close_mosaic,
         lr0=cfg.lr0,
         cos_lr=cfg.cos_lr,
+        mosaic=cfg.mosaic,
         copy_paste=cfg.copy_paste,
         mixup=cfg.mixup,
         patience=cfg.patience,

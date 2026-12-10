@@ -16,11 +16,11 @@ motion_gate:
   hold_frames: 8
   max_skip_frames: 15
 camera_config_path: configs/cameras/vid1908_img0578.yaml
-vehicle_model_path: models/trt/yolo11n_vn_v2.fp16.engine
+vehicle_model_path: models/trt/yolo11n_vn_v3.fp16.engine
 lpd_model_path: models/trt/lpd_pose_4corner.fp16.engine
 ocr_model_path: models/trt/lpr_ocr_nano.fp16.engine
 fallback_fp16_paths:
-  vehicle: models/trt/yolo11n_vn_v2.fp16.engine
+  vehicle: models/trt/yolo11n_vn_v3.fp16.engine
   lpd: models/trt/lpd_pose_4corner.fp16.engine
   ocr: models/trt/lpr_ocr_nano.fp16.engine
 precision_gate_report_path: eval/results/M5_precision_gate_int8.json
