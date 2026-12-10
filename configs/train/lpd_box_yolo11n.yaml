@@ -1,0 +1,15 @@
+mode: box
+base_weights: models/yolo11n.pt
+dataset_yaml: data/prepared/lpd_box_view/dataset.yaml
+imgsz: 416
+epochs: 80
+batch: 32
+amp: true
+lr0: 0.01
+seed: 42
+device: "0"
+workers: 4
+project: runs/m3_lpd
+name: lpd_box_baseline
+out_pt: models/lpd_box_baseline.pt
+out_onnx: models/lpd_box_baseline.onnx

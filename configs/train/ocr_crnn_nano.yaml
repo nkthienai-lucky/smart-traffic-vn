@@ -1,0 +1,14 @@
+dataset_dir: data/prepared/lpr
+preprocess: rectify_4corner
+lpd_onnx: models/lpd_pose_4corner.onnx
+out_w: 160
+out_h: 40
+epochs: 90
+batch: 64
+lr0: 0.0025
+weight_decay: 0.0001
+seed: 42
+device: "cuda:0"
+workers: 4
+out_pt: models/lpr_ocr_nano.pt
+out_onnx: models/lpr_ocr_nano.onnx

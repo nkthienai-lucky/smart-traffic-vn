@@ -240,6 +240,53 @@ def verify_vehicle_ft_dataset(
     return len(items)
 
 
+def verify_lpd_dataset(dataset_dir: Path) -> list[PlateCornerSample]:
+    """Verify prepared LPD manifest, dataset.yaml, images, and 17-column pose labels on disk."""
+    raw_lpd = _load_json_list(dataset_dir / "manifest.json")
+    samples = [PlateCornerSample.model_validate(item) for item in raw_lpd]
+    verify_lpd_manifest(samples)
+
+    if not (dataset_dir / "dataset.yaml").is_file():
+        raise AppError(ErrorCode.CV_DATA_001, f"Missing dataset.yaml in {dataset_dir}")
+
+    labels_root = dataset_dir / "labels"
+    for s in samples:
+        img_path = dataset_dir / s.image_relpath
+        if not img_path.is_file():
+            raise AppError(ErrorCode.CV_DATA_001, f"Missing prepared LPD image: {img_path}")
+        lbl_path = labels_root / s.split / f"{Path(s.image_relpath).stem}.txt"
+        if not lbl_path.is_file():
+            raise AppError(ErrorCode.CV_DATA_001, f"Missing prepared LPD label: {lbl_path}")
+        lines = [ln for ln in lbl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines:
+            raise AppError(ErrorCode.CV_DATA_001, f"Empty prepared LPD label: {lbl_path}")
+        for ln in lines:
+            parts = ln.split()
+            if len(parts) != 17 or int(parts[0]) not in (0, 1):
+                raise AppError(
+                    ErrorCode.CV_DATA_001,
+                    f"Malformed 17-col YOLO-Pose label in {lbl_path}",
+                )
+            vals = [float(v) for v in parts[1:5]]
+            if not (
+                0.0 <= vals[0] <= 1.0 and 0.0 <= vals[1] <= 1.0 and vals[2] > 0.0 and vals[3] > 0.0
+            ):
+                raise AppError(ErrorCode.CV_DATA_001, f"Invalid LPD box coords in {lbl_path}")
+    return samples
+
+
+def verify_lpr_dataset(dataset_dir: Path) -> list[LprCropSample]:
+    """Verify prepared LPR manifest and crop images on disk."""
+    raw_lpr = _load_json_list(dataset_dir / "manifest.json")
+    samples = [LprCropSample.model_validate(item) for item in raw_lpr]
+    verify_lpr_manifest(samples)
+    for s in samples:
+        img_path = dataset_dir / s.image_relpath
+        if not img_path.is_file():
+            raise AppError(ErrorCode.CV_DATA_001, f"Missing prepared LPR crop: {img_path}")
+    return samples
+
+
 def run_qa_gate(
     *,
     lpd_dir: Path | None = Path("data/prepared/lpd"),
@@ -252,15 +299,11 @@ def run_qa_gate(
     """Run read-only QA checks on enabled prepared datasets."""
     summary: dict[str, int] = {}
     if lpd_dir is not None:
-        raw_lpd = _load_json_list(lpd_dir / "manifest.json")
-        lpd_samples = [PlateCornerSample.model_validate(item) for item in raw_lpd]
-        verify_lpd_manifest(lpd_samples)
+        lpd_samples = verify_lpd_dataset(lpd_dir)
         summary["lpd_samples"] = len(lpd_samples)
 
     if lpr_dir is not None:
-        raw_lpr = _load_json_list(lpr_dir / "manifest.json")
-        lpr_samples = [LprCropSample.model_validate(item) for item in raw_lpr]
-        verify_lpr_manifest(lpr_samples)
+        lpr_samples = verify_lpr_dataset(lpr_dir)
         summary["lpr_samples"] = len(lpr_samples)
 
     if clips_manifest is not None:

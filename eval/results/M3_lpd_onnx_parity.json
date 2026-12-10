@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "000a711",
+  "images_evaluated": 50,
+  "param_count": 2662458,
+  "onnx_size_mb": 10.3484,
+  "within_budget": true,
+  "providers": {
+    "onnxruntime-lpd:CPUExecutionProvider": {
+      "total_ref": 126,
+      "total_cand": 126,
+      "matched": 126,
+      "matched_recall": 1.0,
+      "matched_precision": 1.0,
+      "class_agreement": 1.0,
+      "mean_matched_iou": 0.9989855711849258,
+      "mean_kpt_err_px": 0.010812734059715692,
+      "passed": true
+    },
+    "onnxruntime-lpd:CUDAExecutionProvider": {
+      "total_ref": 126,
+      "total_cand": 126,
+      "matched": 126,
+      "matched_recall": 1.0,
+      "matched_precision": 1.0,
+      "class_agreement": 1.0,
+      "mean_matched_iou": 0.9986203365261622,
+      "mean_kpt_err_px": 0.02360921716897118,
+      "passed": true
+    }
+  },
+  "all_passed": true
+}
