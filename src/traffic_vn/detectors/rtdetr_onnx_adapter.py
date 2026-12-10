@@ -8,12 +8,11 @@ from typing import Literal
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 
 from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES, COCO_TO_CANONICAL
 from traffic_vn.detectors.base import sanitize_raw_detections
 from traffic_vn.detectors.budget import check_nano_budget, count_onnx_params
-from traffic_vn.detectors.onnx_adapter import letterbox_square
+from traffic_vn.detectors.onnx_adapter import create_onnx_session, letterbox_square
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, get_logger
 from traffic_vn.schemas import Detection
@@ -52,11 +51,7 @@ class OnnxEndToEndNanoDetector:
         self._param_count = count_onnx_params(self._onnx_path)
         check_nano_budget(self._param_count, self._onnx_path)
 
-        available = set(ort.get_available_providers())
-        req_providers = list(providers) if providers is not None else ["CPUExecutionProvider"]
-        selected = [p for p in req_providers if p in available] or ["CPUExecutionProvider"]
-
-        self._session = ort.InferenceSession(str(self._onnx_path), providers=selected)
+        self._session = create_onnx_session(self._onnx_path, providers=providers)
         self._active_provider = self._session.get_providers()[0]
         self._input_name = self._session.get_inputs()[0].name
         self._output_names = [out.name for out in self._session.get_outputs()]

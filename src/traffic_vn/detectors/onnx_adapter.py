@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -19,6 +20,22 @@ from traffic_vn.schemas import Detection
 # COCO column indices aligned with CANONICAL_CLASSES 0..5:
 # 0: motorbike (COCO 3), 1: car (2), 2: bus (5), 3: truck (7), 4: bicycle (1), 5: person (0)
 _CANONICAL_COCO_COLS = np.array([3, 2, 5, 7, 1, 0], dtype=np.int64)
+
+
+def create_onnx_session(
+    onnx_path: Path | str,
+    providers: Sequence[str] | None = None,
+) -> ort.InferenceSession:
+    """Create an ONNX Runtime InferenceSession, preloading venv CUDA DLLs when requested."""
+    available = set(ort.get_available_providers())
+    req_providers = list(providers) if providers is not None else ["CPUExecutionProvider"]
+    selected = [p for p in req_providers if p in available] or ["CPUExecutionProvider"]
+    if "CUDAExecutionProvider" in selected:
+        preload = getattr(ort, "preload_dlls", None)
+        if callable(preload):
+            with contextlib.suppress(Exception):
+                preload()
+    return ort.InferenceSession(str(onnx_path), providers=selected)
 
 
 def letterbox_square(
@@ -191,13 +208,7 @@ class OnnxNanoDetector:
         self._param_count = count_onnx_params(self._onnx_path)
         check_nano_budget(self._param_count, self._onnx_path)
 
-        available = set(ort.get_available_providers())
-        req_providers = list(providers) if providers is not None else ["CPUExecutionProvider"]
-        selected = [p for p in req_providers if p in available]
-        if not selected:
-            selected = ["CPUExecutionProvider"]
-
-        self._session = ort.InferenceSession(str(self._onnx_path), providers=selected)
+        self._session = create_onnx_session(self._onnx_path, providers=providers)
         self._active_provider = self._session.get_providers()[0]
         self._input_name = self._session.get_inputs()[0].name
         self._output_name = self._session.get_outputs()[0].name

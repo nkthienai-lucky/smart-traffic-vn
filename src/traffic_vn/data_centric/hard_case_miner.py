@@ -30,7 +30,6 @@ class _CandidateFrame:
     frame_idx: int
     timestamp_sec: float
     score: float
-    frame_bgr: np.ndarray
     phash: str
 
 
@@ -65,7 +64,13 @@ def _count_dense_motorbike_pairs(dets: Sequence[Detection]) -> int:
 
 
 def _frame_phash(frame_bgr: np.ndarray) -> str:
-    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    h, w = frame_bgr.shape[:2]
+    small = (
+        cv2.resize(frame_bgr, (64, 64), interpolation=cv2.INTER_AREA)
+        if max(h, w) > 128
+        else frame_bgr
+    )
+    rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
     return str(imagehash.phash(Image.fromarray(rgb), hash_size=8))
 
 
@@ -93,7 +98,7 @@ def _mine_clip_candidates(
 
     prev_interior_ids: set[int] = set()
     track_break_by_frame: dict[int, int] = defaultdict(int)
-    raw_candidates: list[tuple[int, float, np.ndarray]] = []
+    raw_candidates: list[tuple[int, float, str]] = []
     last_seen_frame: dict[int, int] = {}
 
     frame_idx = 0
@@ -126,13 +131,13 @@ def _mine_clip_candidates(
             low_conf = sum(1 for d in dets if 0.25 <= d.conf < 0.55)
             dense_moto = _count_dense_motorbike_pairs(dets)
             base_score = cfg.alpha_low_conf * low_conf + cfg.gamma_dense_motorbike * dense_moto
-            raw_candidates.append((frame_idx, base_score, frame))
+            raw_candidates.append((frame_idx, base_score, _frame_phash(frame)))
 
         frame_idx += 1
     cap.release()
 
     candidates: list[_CandidateFrame] = []
-    for f_idx, base_score, frame_bgr in raw_candidates:
+    for f_idx, base_score, phash in raw_candidates:
         # Aggregate any track breaks in the [f_idx, f_idx + sample_step) window
         breaks = sum(track_break_by_frame.get(k, 0) for k in range(f_idx, f_idx + cfg.sample_step))
         total_score = base_score + cfg.beta_track_break * breaks
@@ -143,8 +148,7 @@ def _mine_clip_candidates(
                 frame_idx=f_idx,
                 timestamp_sec=clip.start_sec + f_idx / max(1.0, clip.fps),
                 score=float(total_score),
-                frame_bgr=frame_bgr,
-                phash=_frame_phash(frame_bgr),
+                phash=phash,
             )
         )
     return candidates
@@ -249,28 +253,51 @@ def mine_hard_cases(
     # Cross-split pHash protection: prevent any val frame within phash_min_dist of train
     val_sel, _ = _select_split_frames(val_cands, config.max_val_frames, config, train_hashes)
 
-    manifest_items: list[MinedFrameItem] = []
+    selected_by_clip: dict[str, dict[int, tuple[_CandidateFrame, Literal["hard", "uniform"]]]] = (
+        defaultdict(dict)
+    )
     for cand, reason in train_sel + val_sel:
-        rel_path = Path("images") / cand.split / f"{cand.clip.clip_id}_f{cand.frame_idx:06d}.jpg"
-        dst_path = out_dir / rel_path
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(dst_path), cand.frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
-        sha = hashlib.sha256(dst_path.read_bytes()).hexdigest()
-        manifest_items.append(
-            MinedFrameItem(
-                image_relpath=rel_path.as_posix(),
-                split=cand.split,
-                clip_id=cand.clip.clip_id,
-                source_file_id=cand.clip.source_file_id,
-                session_id=cand.clip.session_id,
-                frame_idx=cand.frame_idx,
-                timestamp_sec=round(cand.timestamp_sec, 3),
-                score=round(cand.score, 4),
-                sampling_reason=reason,
-                sha256=sha,
-                phash=cand.phash,
-            )
-        )
+        selected_by_clip[cand.clip.clip_id][cand.frame_idx] = (cand, reason)
+
+    manifest_items: list[MinedFrameItem] = []
+    for clip_id, targets in selected_by_clip.items():
+        clip_path = clips_dir / f"{clip_id}.mp4"
+        cap = cv2.VideoCapture(str(clip_path))
+        if not cap.isOpened():
+            raise AppError(ErrorCode.CV_INGEST_001, f"Cannot reopen clip for export: {clip_path}")
+        max_target_idx = max(targets)
+        f_idx = 0
+        while f_idx <= max_target_idx:
+            ok, frame_bgr = cap.read()
+            if not ok:
+                break
+            hit = targets.get(f_idx)
+            if hit is not None:
+                cand, reason = hit
+                rel_path = (
+                    Path("images") / cand.split / f"{cand.clip.clip_id}_f{cand.frame_idx:06d}.jpg"
+                )
+                dst_path = out_dir / rel_path
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(dst_path), frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                sha = hashlib.sha256(dst_path.read_bytes()).hexdigest()
+                manifest_items.append(
+                    MinedFrameItem(
+                        image_relpath=rel_path.as_posix(),
+                        split=cand.split,
+                        clip_id=cand.clip.clip_id,
+                        source_file_id=cand.clip.source_file_id,
+                        session_id=cand.clip.session_id,
+                        frame_idx=cand.frame_idx,
+                        timestamp_sec=round(cand.timestamp_sec, 3),
+                        score=round(cand.score, 4),
+                        sampling_reason=reason,
+                        sha256=sha,
+                        phash=cand.phash,
+                    )
+                )
+            f_idx += 1
+        cap.release()
 
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "mining_manifest.json").write_text(
