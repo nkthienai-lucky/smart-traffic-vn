@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from traffic_vn.api.app import create_app
-from traffic_vn.runtime.pipeline import run_edge_pipeline_on_source
+from traffic_vn.runtime.pipeline import LiveFrameHub, run_edge_pipeline_on_source
 from traffic_vn.runtime.storage import SQLiteEventStore
 from traffic_vn.schemas import EdgeProfileConfig, MotionGateConfig
 
@@ -52,14 +52,19 @@ def test_m5_edge_cpu_openvino_pipeline_sqlite_rerun_and_api_smoke(tmp_path: Path
         rerun_image_stride=5,
     )
 
-    summary = run_edge_pipeline_on_source(profile, clip_path, max_frames=30, encode_hud_jpeg=False)
-    assert summary["frames"] == 30
-    assert summary["detector_runs"] < 30  # Adaptive detect stride skipped intermediate frames
-    assert rrd_path.is_file() and rrd_path.stat().st_size > 0
-
+    hub = LiveFrameHub()
     store = SQLiteEventStore(db_path)
     try:
-        app = create_app(store, camera_id="vid1908_img0578")
+        summary = run_edge_pipeline_on_source(
+            profile, clip_path, max_frames=30, store=store, hub=hub, encode_hud_jpeg=True
+        )
+        assert summary["frames"] == 30
+        assert summary["detector_runs"] < 30  # Adaptive detect stride skipped intermediate frames
+        assert rrd_path.is_file() and rrd_path.stat().st_size > 0
+        seq, payload = hub.snapshot()
+        assert seq >= 2 and payload.get("frame_jpeg_b64")
+
+        app = create_app(store, hub=hub, camera_id="vid1908_img0578")
         client = TestClient(app)
         assert client.get("/health").json()["db_mode"].lower() == "wal"
         tels = client.get("/api/v1/telemetry").json()["items"]

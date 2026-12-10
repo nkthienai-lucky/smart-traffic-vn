@@ -25,5 +25,8 @@ t = threading.Thread(
 )
 t.start()
 print(f'Dashboard listening at http://${HOST}:${PORT}/')
-print(run_edge_pipeline_on_source(cfg, '${VIDEO_SRC}', encode_hud_jpeg=True))
+try:
+    print(run_edge_pipeline_on_source(cfg, '${VIDEO_SRC}', store=store, hub=hub, encode_hud_jpeg=True))
+finally:
+    store.close()
 "

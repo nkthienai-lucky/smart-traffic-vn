@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 import onnx
+import pytest
 from fastapi.testclient import TestClient
 from onnx import TensorProto, helper
 
@@ -184,3 +187,34 @@ def test_rerun_traffic_sink_headless_saves_nonempty_rrd(tmp_path: Path) -> None:
     )
     sink.close()
     assert rrd_path.is_file() and rrd_path.stat().st_size > 0
+
+
+def test_ws_live_slow_client_drop_logs_cv_api_001(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    import asyncio
+
+    store = SQLiteEventStore(tmp_path / "ws_slow.db")
+    try:
+        hub = LiveFrameHub()
+        log = StructuredLogger("ws_slow_test")
+        app = create_app(
+            store,
+            hub=hub,
+            camera_id="cam_ws",
+            ws_poll_interval_sec=0.01,
+            ws_send_timeout_sec=0.01,
+            logger=log,
+        )
+
+        async def _timeout_wait_for(*args: object, **kwargs: object) -> None:
+            raise TimeoutError("simulated slow websocket client")
+
+        monkeypatch.setattr(asyncio, "wait_for", _timeout_wait_for)
+        client = TestClient(app)
+        with client.websocket_connect("/ws/live") as ws, contextlib.suppress(Exception):
+            ws.receive_text()
+        captured = capsys.readouterr().out
+        assert ErrorCode.CV_API_001.value in captured
+    finally:
+        store.close()

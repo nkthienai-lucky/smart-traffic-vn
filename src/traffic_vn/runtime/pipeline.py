@@ -396,6 +396,8 @@ def run_edge_pipeline_on_source(
     source_uri: str | Path,
     *,
     max_frames: int | None = None,
+    store: SQLiteEventStore | None = None,
+    hub: LiveFrameHub | None = None,
     encode_hud_jpeg: bool = False,
     on_frame: Callable[[AnalyticsFrameResult, TelemetrySnapshot], None] | None = None,
     logger: StructuredLogger | None = None,
@@ -413,7 +415,8 @@ def run_edge_pipeline_on_source(
         cam_id=cam_cfg.camera_id,
         logger=log,
     )
-    store = SQLiteEventStore(profile.db_path)
+    owns_store = store is None
+    active_store = store if store is not None else SQLiteEventStore(profile.db_path)
     rerun_sink = (
         RerunTrafficSink(profile.rerun_rrd_path, image_stride=profile.rerun_image_stride)
         if profile.rerun_rrd_path
@@ -424,8 +427,9 @@ def run_edge_pipeline_on_source(
         frame_width=src.width,
         frame_height=src.height,
         effective_fps=src.fps,
-        store=store,
+        store=active_store,
         rerun_sink=rerun_sink,
+        hub=hub,
         encode_hud_jpeg=encode_hud_jpeg,
         logger=log,
     )
@@ -444,7 +448,8 @@ def run_edge_pipeline_on_source(
     finally:
         if rerun_sink is not None:
             rerun_sink.close()
-        store.close()
+        if owns_store:
+            active_store.close()
 
     summary = pipeline.build_summary(frames_processed=frames_processed)
     summary["ingest_active_kind"] = src.active_kind

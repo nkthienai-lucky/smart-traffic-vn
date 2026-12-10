@@ -38,6 +38,12 @@ def _check_runtime_heavy_imports(rel: str, mod_or_alias: str) -> None:
     is_restricted_runtime = (
         (rel.startswith("src/traffic_vn/lpr/") and rel != "src/traffic_vn/lpr/ocr_model.py")
         or rel.startswith("src/traffic_vn/analytics/")
+        or rel.startswith("src/traffic_vn/tracking/")
+        or rel
+        in {
+            "src/traffic_vn/detectors/onnx_adapter.py",
+            "src/traffic_vn/detectors/rtdetr_onnx_adapter.py",
+        }
         or (
             rel.startswith("src/traffic_vn/runtime/")
             and rel != "src/traffic_vn/runtime/trt_backend.py"
