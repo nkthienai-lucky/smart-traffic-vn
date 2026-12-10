@@ -1,0 +1,152 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "21690c3",
+  "created_at_iso": "2026-12-10T07:21:32.999988Z",
+  "calibration_note": "approximate_urban_lane_3_5m \u2014 approximate visual calibration, not laser GT",
+  "clips": {
+    "vid1908_img0577_test_01": {
+      "camera_id": "vid1908_img0577",
+      "calibration_mode": "approximate_urban_lane_3_5m",
+      "split": "test",
+      "frames": 300,
+      "cond_norm": 4.61,
+      "reproj_rmse_m": 0.0,
+      "valid_speed_samples": 2586,
+      "speed_p50_kmh": 48.32,
+      "speed_p95_kmh": 57.82,
+      "speed_max_kmh": 63.68,
+      "implausible_speed_over_160_count": 0,
+      "rejected_counts": {
+        "insufficient_window": 771,
+        "outside_roi": 7006
+      },
+      "flow_totals": {
+        "main_line": {
+          "toward_cam": {},
+          "away_from_cam": {
+            "person": 25,
+            "motorbike": 31,
+            "car": 1
+          }
+        }
+      },
+      "violations_by_type": {},
+      "confirmed_plates_on_violations": 0,
+      "late_plate_updates": 0,
+      "analytics_avg_ms_per_frame": 2.378,
+      "analytics_p95_ms": 3.196,
+      "e2e_fps": 24.36,
+      "peak_vram_mb": 745.1,
+      "peak_rss_mb": 2415.49
+    },
+    "vid1908_img0578_val_01": {
+      "camera_id": "vid1908_img0578",
+      "calibration_mode": "approximate_urban_lane_3_5m",
+      "split": "val",
+      "frames": 300,
+      "cond_norm": 5.51,
+      "reproj_rmse_m": 0.0,
+      "valid_speed_samples": 837,
+      "speed_p50_kmh": 40.78,
+      "speed_p95_kmh": 50.07,
+      "speed_max_kmh": 55.14,
+      "implausible_speed_over_160_count": 0,
+      "rejected_counts": {
+        "insufficient_window": 277,
+        "outside_roi": 3937
+      },
+      "flow_totals": {
+        "main_line": {
+          "toward_cam": {},
+          "away_from_cam": {
+            "person": 5,
+            "motorbike": 8,
+            "car": 1
+          }
+        }
+      },
+      "violations_by_type": {},
+      "confirmed_plates_on_violations": 0,
+      "late_plate_updates": 0,
+      "analytics_avg_ms_per_frame": 1.036,
+      "analytics_p95_ms": 1.832,
+      "e2e_fps": 38.06,
+      "peak_vram_mb": 745.1,
+      "peak_rss_mb": 2415.49
+    },
+    "vid2107_105650_val_01": {
+      "camera_id": "vid2107_105650",
+      "calibration_mode": "approximate_urban_lane_3_5m",
+      "split": "val",
+      "frames": 300,
+      "cond_norm": 4.46,
+      "reproj_rmse_m": 0.0,
+      "valid_speed_samples": 251,
+      "speed_p50_kmh": 36.41,
+      "speed_p95_kmh": 69.32,
+      "speed_max_kmh": 75.1,
+      "implausible_speed_over_160_count": 0,
+      "rejected_counts": {
+        "outside_roi": 6732,
+        "insufficient_window": 84
+      },
+      "flow_totals": {
+        "main_line": {
+          "toward_cam": {},
+          "away_from_cam": {
+            "person": 1,
+            "motorbike": 1
+          }
+        }
+      },
+      "violations_by_type": {
+        "OVERSPEED": 2
+      },
+      "confirmed_plates_on_violations": 1,
+      "late_plate_updates": 0,
+      "analytics_avg_ms_per_frame": 0.948,
+      "analytics_p95_ms": 1.31,
+      "e2e_fps": 53.14,
+      "peak_vram_mb": 745.1,
+      "peak_rss_mb": 2415.49
+    },
+    "vid2107_113031_test_01": {
+      "camera_id": "vid2107_113031",
+      "calibration_mode": "approximate_urban_lane_3_5m",
+      "split": "test",
+      "frames": 300,
+      "cond_norm": 5.59,
+      "reproj_rmse_m": 0.0,
+      "valid_speed_samples": 786,
+      "speed_p50_kmh": 48.61,
+      "speed_p95_kmh": 67.2,
+      "speed_max_kmh": 73.34,
+      "implausible_speed_over_160_count": 0,
+      "rejected_counts": {
+        "outside_roi": 1005,
+        "insufficient_window": 265
+      },
+      "flow_totals": {
+        "main_line": {
+          "toward_cam": {},
+          "away_from_cam": {
+            "truck": 3,
+            "person": 5,
+            "motorbike": 9,
+            "car": 2
+          }
+        }
+      },
+      "violations_by_type": {
+        "OVERSPEED": 11
+      },
+      "confirmed_plates_on_violations": 5,
+      "late_plate_updates": 0,
+      "analytics_avg_ms_per_frame": 0.75,
+      "analytics_p95_ms": 1.1,
+      "e2e_fps": 49.08,
+      "peak_vram_mb": 745.1,
+      "peak_rss_mb": 2415.49
+    }
+  }
+}
