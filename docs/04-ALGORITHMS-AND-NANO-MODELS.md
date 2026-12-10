@@ -48,7 +48,7 @@ Thay vì chạy LPD+OCR cho mọi box ở mọi frame, một track $T_i$ chỉ �
 
 ### 3.2. 4-Corner LPD (`LpD` / `LpV`) & Perspective Rectification
 Từ dataset `duydieunguyen/licenseplates` (có 4 đỉnh đa giác trên 2 lớp `LpD` và `LpV`):
-1. Sắp xếp chuẩn 4 đỉnh góc theo thứ tự bất biến `[Top-Left, Top-Right, Bottom-Right, Bottom-Left]` (dựa trên tổng/hiệu tọa độ $x+y$ và $y-x$).
+1. Sắp xếp chuẩn 4 đỉnh góc theo thứ tự bất biến **chiều kim đồng hồ `[Top-Left, Top-Right, Bottom-Right, Bottom-Left]`** trong hệ tọa độ ảnh (`+x` sang phải, `+y` xuống dưới): khử tự cắt bằng kiểm tra tích có hướng cùng dấu dương, xác định cạnh trên (cặp đỉnh thuộc cạnh có `dy` nhỏ và tọa độ trung bình `y` thấp nhất trong vùng roll thực tế `|roll| < 45°`) làm `TL -> TR`, rồi đi tiếp `BR -> BL`. (Các đa giác `> 4` đỉnh được rút gọn qua `convexHull` + tìm epsilon `approxPolyDP` bảo toàn hình thang phối cảnh trước khi fallback `minAreaRect`.)
 2. Dùng phép biến đổi phối cảnh `cv2.getPerspectiveTransform` + `cv2.warpPerspective`:
    - Nếu là **`LpD` (1 dòng):** Nắn phẳng trực tiếp về kích thước chuẩn OCR (ví dụ `128x40 px`).
    - Nếu là **`LpV` (2 dòng):** Nắn phẳng về hình chữ nhật chuẩn (ví dụ `96x72 px`), **tách đôi theo dải phân cách ngang tối ưu** (tìm hàng có độ chói/năng lượng biên ngang cực tiểu quanh vùng `0.42..0.58 * H` để tránh cắt rách chữ) rồi ghép ngang `[hàng trên | hàng dưới]` đưa vào cùng một model OCR Nano siêu nhẹ — giúp giảm số model OCR cần nạp xuống còn **1 model duy nhất**.

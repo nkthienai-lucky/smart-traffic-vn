@@ -2,7 +2,7 @@
 
 **All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal Voting, Homography Speed & Data-Centric CV**
 
-> **Trạng thái:** `M0 Complete — Architecture, PRD, Dataset Inventory & ADRs (M1 Pending)`  
+> **Trạng thái:** `M0 Complete + M1 Spec Ready (Data QA & Nano Baseline Specified; Coding Pending)`  
 > Dự án thứ hai (**Project 2**) trong không gian [`AI-Engineer-CV`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap), triển khai theo mô hình **Independent Polyrepo** nằm ngang hàng với [`edge-mtmc-tracker`](https://github.com/nkthienai-lucky/edge-mtmc-tracker) (`M0–M7 Complete`).
 
 **`smart-traffic-vn`** giải quyết trực diện các bài toán đặc thù của **giao thông đường phố Việt Nam** trên phần cứng **Edge giới hạn tài nguyên**:
@@ -33,8 +33,8 @@ flowchart LR
     end
 
     subgraph DATACENTRIC["Offline Data-Centric Loop (M1–M3)"]
-        RAW["Google Drive VID_2107 / VID_1908 + Kaggle LPD/LPR/Vehicles"] --> AUDIT["QA + Hard-Case Miner (Disagreement / Track Break)"]
-        AUDIT --> LABEL["Semi-Auto Labeling & Session-Split Registry"]
+        RAW["Google Drive VID_2107 / VID_1908 + Kaggle LPD/LPR"] --> AUDIT["QA + Hard-Case Miner (Disagreement / Track Break)"]
+        AUDIT --> LABEL["Teacher-Student Pseudo-Label & Session-Split Registry"]
         LABEL --> FT["Fine-Tune Nano Models (Ablation Gate)"]
         FT -.-> DET
         FT -.-> LPD
@@ -52,7 +52,7 @@ flowchart LR
 | **Video Giao thông VN (`VID_1908`)** | Google Drive Folder [`1XUkgvEYWAj1IF3E6KHsvA9007_v01Ihc`](https://drive.google.com/drive/folders/1XUkgvEYWAj1IF3E6KHsvA9007_v01Ihc) | 4 file (`20260819_100801.mp4` `5.8 GB`, `104500.mp4` `5.6 GB`, `4K_..._IMG_0577.MOV` `2.0 GB`, `HD_..._IMG_0578.MOV` `1.1 GB` — tổng `14.5 GB`) | Khởi đầu nhanh M1 bằng `HD_..._IMG_0578.MOV` (`1.1 GB`) & `4K_..._IMG_0577.MOV` (`2.0 GB`); tách hold-out benchmark không trùng session |
 | **VN License Plate Detection (`LPD`)** | Kaggle [`duydieunguyen/licenseplates`](https://www.kaggle.com/datasets/duydieunguyen/licenseplates) | `~5,000` ảnh (`~1.01 GB`), nhãn Polygon 4 góc: `LpD` (1 dòng `~3,510`), `LpV` (2 dòng `~1,625`), chia 70/30 | Train & eval Nano 4-Corner LPD *(License Kaggle ghi `Unknown` → gắn nhãn `research/benchmark-only`, không phân phối lại weights thương mại nếu chưa rõ nguồn)* |
 | **VN License Plate OCR (`LPR`)** | Kaggle [`wirqhuy/vietnamese-license-plate-ocr`](https://www.kaggle.com/datasets/wirqhuy/vietnamese-license-plate-ocr) | `10.97 MB`, License **`MIT`** | Train & eval Nano LPR OCR (Single-frame Exact Match / CER) và seed ngữ cảnh cho Temporal Voting |
-| **VN Vehicle Detection (Crawl bổ sung)** | Kaggle (`Vietnamese Vehicles`, `Traffic Violation`, v.v.) + Local `VisDrone2019-MOT` | Crawl & lọc license/taxonomy ở **M1** | Chuẩn hóa 6 lớp chuẩn (`motorbike`, `car`, `bus`, `truck`, `bicycle`, `person`); `VisDrone2019-MOT` dùng làm anchor benchmark SCT (`TrackEval`) |
+| **VN Vehicle Detection (Domain VN)** | **Video `VID_2107`/`VID_1908` + Local `VisDrone2019-MOT`** *(Loại trừ bộ Kaggle bên thứ 3 kém chất lượng)* | **Offline Teacher-Student Distillation & Active Learning** ở **M2** trên clip thực tế; `VisDrone2019-MOT` làm anchor benchmark `TrackEval` | Chuẩn hóa 6 lớp chuẩn (`motorbike`, `car`, `bus`, `truck`, `bicycle`, `person`), tách train/val/test cứng theo session |
 
 *(Chi tiết từng File ID, chính sách tải chọn lọc và chuẩn hóa xem tại [docs/03-DATASETS-AND-BENCHMARKS.md](./docs/03-DATASETS-AND-BENCHMARKS.md).)*
 
@@ -60,13 +60,13 @@ flowchart LR
 
 ## Lộ trình Quickstart dự kiến (Triển khai từ M1–M5)
 
-> *Lưu ý: Repo đang ở trạng thái **`M0` (Documentation & Architecture Complete)**; mã nguồn Python `src/`, `eval/`, `ops/` sẽ được dựng tuần tự từ `M1` trở đi theo đúng lộ trình.*
+> *Lưu ý: Repo đang ở trạng thái **`M0 Complete + M1 Spec Ready`**; mã nguồn Python `src/`, `eval/`, `ops/` sẽ được dựng từ `M1` theo bản spec [`docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md`](./docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md).*
 
 ```bash
 # M1 (Sắp tới): Tạo môi trường uv ghim Python 3.12 (tương thích RTX 5060 sm_120)
 uv sync --python 3.12
 
-# M1: Tải video mẫu HD từ VID_1908 và crawl/tải dataset LPD + LPR trên Kaggle
+# M1: Tải video mẫu HD/4K từ VID_1908 và 2 dataset LPD + LPR đã khóa trên Kaggle
 .venv/bin/python -m traffic_vn.data_centric.fetch_datasets --profile m1-smoke
 
 # M2–M3: Fine-tune Nano Vehicle Detector, Nano 4-Corner LPD & Nano LPR OCR
@@ -89,6 +89,7 @@ uv sync --python 3.12
 | **[03 — Datasets & Benchmarks](./docs/03-DATASETS-AND-BENCHMARKS.md)** | Kiểm kê `VID_2107`/`VID_1908` Drive IDs, Kaggle LPD/LPR/Vehicles, chống rò rỉ dữ liệu & VN Proxy Metrics |
 | **[04 — Algorithms & Nano Models](./docs/04-ALGORITHMS-AND-NANO-MODELS.md)** | Thiết kế toán học & mô hình: `YOLO11n`/`DEIMv2-Nano`, Perspective `C-BIoU + NSA Kalman`, 4-Corner LPD + Warp, `CCT-XS`/`CRNN-Nano` + Temporal Voting, Homography Speed |
 | **[05 — Edge Optimization & Error Conventions](./docs/05-EDGE-OPTIMIZATION-AND-ERROR-CONVENTIONS.md)** | Tối ưu GPU (`TRT FP16/INT8`) vs CPU/NPU (`ONNX/OpenVINO` + Adaptive Stride), mã lỗi `CV_*`, JSON log & Runbooks |
+| **[M1 Spec — Env, Data QA & Nano Baseline](./docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md)** | Đặc tả triển khai chi tiết Milestone `M1` (đã audit): `uv` `3.12`, Drive/Kaggle QA, `BaseDetector`, `BaselineByteTrack`, `Proxy Metrics` & `VisDrone B0` |
 
 ### Architecture Decision Records (ADRs)
 

@@ -9,7 +9,7 @@
 | Milestone | Phạm vi chính | Trạng thái | Điều kiện hoàn thành (Exit Gate) |
 |---|---|---|---|
 | **M0** | Khởi tạo repo độc lập `smart-traffic-vn`, PRD, Kiến trúc All-Nano, Kiểm kê Drive (`VID_2107`/`VID_1908`) & Kaggle (`LPD`/`LPR`), Thuật toán, Quy chuẩn lỗi & 4 ADRs | **Done** | Đầy đủ `README`, `STATUS`, `LESSONS`, `docs/01..05`, `docs/adr/ADR-001..004`, liên kết sạch, commit trên `main` |
-| **M1** | Thiết lập `uv` Python 3.12 (`RTX 5060 sm_120`), tải chọn lọc clip mẫu từ `VID_1908`/`VID_2107`, crawl & QA Kaggle (`LPD`, `LPR`, VN Vehicles), dựng `BaseDetector` & Baseline Nano zero-shot + Proxy Metrics | **Planned** | Smoke test pipeline chạy qua clip thực tế + báo cáo QA dataset + số đo Baseline Nano |
+| **M1** | Thiết lập `uv` Python 3.12 (`RTX 5060 sm_120`), tải chọn lọc `HD_..._IMG_0578.MOV` & `4K_..._IMG_0577.MOV`, tải & QA **chỉ 2 bộ Kaggle** (`duydieunguyen/licenseplates`, `wirqhuy/vietnamese-license-plate-ocr`), dựng `BaseDetector` + `BaselineByteTrack` & Baseline `YOLO11n` Zero-Shot + Proxy Metrics + `VisDrone B0` *(Spec Ready)* | **Spec Ready** | Pass full unit tests (`tests/unit`), `Dataset QA` sạch `CV_DATA_001`, ghi nhận `M1_vn_proxy_baseline.json` & `M1_visdrone_b0.json` thật |
 | **M2** | Data-Centric Fine-Tuning cho **Nano Vehicle Detector** (`YOLO11n` + kiểm chứng contract `DEIMv2-Nano`/`RT-DETR`), Active Learning Hard-Negative Mining, **Perspective-Aware `C-BIoU + NSA Kalman`** | **Planned** | Cải thiện định lượng trên VN Val split + `VisDrone2019-MOT-val` (`TrackEval`), `zero session leakage` |
 | **M3** | **4-Corner Nano LPD** (`LpD`/`LpV` từ `duydieunguyen/licenseplates`) + Perspective Warp + **Nano LPR OCR** (`wirqhuy/vietnamese-license-plate-ocr`) + **Temporal Voting & VN Plate Regex** | **Planned** | Ablation chứng minh Temporal Voting + 4-Corner Warp vượt Single-Frame Axis-Crop về Exact Match & Valid-Regex Rate |
 | **M4** | Hiệu chuẩn **Homography**, đo tốc độ đa khung hình (lọc nhiễu vùng xa), đếm lưu lượng theo loại xe & phát hiện vi phạm (ngược chiều/sai làn/dừng sai) kèm Anti-FA FSM | **Planned** | Speed sanity/MAE đạt ngưỡng mục tiêu, unit tests + replay kiểm chứng ổn định |
@@ -30,11 +30,11 @@
 
 ### 2.2. Perspective-Aware Single-Camera Tracking (`VisDrone` + VN Traffic Proxy)
 
-| Cấu hình Tracker | FPS giả lập | HOTA (`VisDrone`) | IDF1 (`VisDrone`) | IDSW (`VisDrone`) | VN Proxy Frag Rate | VN Proxy ID Flip Rate | Git SHA / Artifact |
-|---|---|---|---|---|---|---|---|
-| Standard `ByteTrack` Baseline | `10–15 FPS` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `Pending M1` |
-| `C-BIoU + NSA Kalman` (from P1) | `10–15 FPS` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `Pending M2` |
-| **Perspective-Aware `C-BIoU + NSA`** | `10–15 FPS` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `Pending M2` |
+| Cấu hình Tracker | FPS giả lập | HOTA (`VisDrone`) | IDF1 (`VisDrone`) | IDSW (`VisDrone`) | VN Proxy Frag Rate (/1k) | Short-Track Ghost Ratio (M1+) | LPR Flip Rate (M3+) | Git SHA / Artifact |
+|---|---|---|---|---|---|---|---|---|
+| Standard `ByteTrack` Baseline | `Native + 10–15 FPS` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `N/A (M3)` | `Pending M1` |
+| `C-BIoU + NSA Kalman` (from P1) | `Native + 10–15 FPS` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `Pending M2` |
+| **Perspective-Aware `C-BIoU + NSA`** | `Native + 10–15 FPS` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `TBD — Chưa đo thực tế` | `Pending M2` |
 
 ### 2.3. 4-Corner Nano LPD (`duydieunguyen/licenseplates` — 70/30 Val Split)
 

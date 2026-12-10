@@ -63,8 +63,8 @@ flowchart LR
     SPLIT --> BASE["2. Run Current Nano Pipeline\n(Zero-shot ở M1, FT ở M2+)"]
     BASE --> MINER["3. Hard-Case Miner\n- Xe mất track đột ngột (Track Break)\n- Độ tin cậy thấp (0.25..0.55)\n- OCR bất đồng giữa các frame (LPR Disagreement)"]
     MINER --> LABEL["4. Semi-Auto Labeling + Human QA\n(Teacher lớn offline gợi ý -> Người/Script kiểm duyệt -> Format chuẩn YOLO/Pose/OCR)"]
-    KAG["Kaggle Datasets\n(LPD + LPR + VN Vehicles)"] --> REG
     LABEL --> REG["5. Versioned Dataset Registry\n(manifest + SHA256 + class taxonomy + split lock)"]
+    KAG["Kaggle LPD & LPR\n(duydieunguyen/licenseplates + wirqhuy OCR)"] --> REG
     REG --> TRAIN["6. Fine-Tune All-Nano Models\n(Vehicle Det / 4-Corner LPD / LPR OCR)"]
     TRAIN --> GATE["7. Eval & Ablation Gate\n(VN Val + VisDrone + Proxy Metrics)"]
     GATE -->|"Đạt KPI"| EXPORT["Export ONNX / TRT / OpenVINO"]

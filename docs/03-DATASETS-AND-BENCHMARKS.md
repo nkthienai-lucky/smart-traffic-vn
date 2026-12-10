@@ -42,17 +42,18 @@ Hai thư mục Google Drive được người dùng cung cấp đã được ki�
 | **LPD (4-Corner Polygon)** | [`duydieunguyen/licenseplates`](https://www.kaggle.com/datasets/duydieunguyen/licenseplates) | `1,008.3 MB` (`~1.01 GB`) | `~5,000` ảnh, gồm `LpD` (1 dòng `~3,510` mẫu) & `LpV` (2 dòng `~1,625` mẫu); nhãn Polygon 4 điểm góc; chia 70/30 | `Unknown` *(Gắn cờ `research/benchmark-only`)* | Chuyển đổi nhãn Polygon sang chuẩn **`4 keypoints (TL, TR, BR, BL)` + bounding box** cho `YOLO11n-pose` để học đồng thời 2 lớp `LpD`/`LpV` và 4 góc nắn phẳng |
 | **LPR (VN OCR)** | [`wirqhuy/vietnamese-license-plate-ocr`](https://www.kaggle.com/datasets/wirqhuy/vietnamese-license-plate-ocr) | `10.97 MB` | Ảnh crop biển số VN gắn nhãn chuỗi ký tự OCR | **`MIT`** *(Sạch thương mại)* | QA lại toàn bộ nhãn (chuẩn hóa bỏ dấu `-`/`.` tùy cấu hình train, tách 1 dòng vs 2 dòng, kiểm tra ký tự lỗi chính tả bằng VN Regex) |
 
-### 2.2. Kế hoạch Crawl & Bổ sung Dataset Phương tiện VN (M1)
-- **Mục tiêu:** Cần dữ liệu có nhãn sẵn cho các lớp phương tiện đặc thù VN (đặc biệt là **`motorbike` mật độ dày**, `car`, `bus`, `truck`, `bicycle`, `person`) để pre-train / warm-start **Nano Vehicle Detector** trước khi chạy Active Learning lên `VID_2107`/`VID_1908`.
-- **Nguồn crawl & hợp nhất tại M1:**
-  1. **Kaggle Search (`kaggle` CLI / API):** Tìm và kiểm duyệt các bộ dataset công khai về giao thông/phương tiện VN (ví dụ nhóm *Vietnamese Vehicles*, *Vietnam Traffic Detection*) có cấu trúc YOLO (`train/valid/test` + `data.yaml`).
-  2. **Local Anchor Dataset:** Tận dụng sẵn **`VisDrone2019-MOT`** từ Project 1 (`/home/ad1/Code/AI-Engineer-CV/edge-mtmc-tracker/data/prepared/visdrone_mot`) làm chuẩn đánh giá tracker `TrackEval` góc cao nhiều xe máy/ô tô.
+### 2.2. Chính sách loại trừ dataset phương tiện Kaggle kém chất lượng & Chiến lược Domain Xe máy VN (`VID_2107` / `VID_1908`)
+- **Chính sách khóa nguồn dữ liệu (Đã rà soát tại M0):** Các bộ dữ liệu phương tiện giao thông VN công khai trên Kaggle (như các bộ gắn nhãn cộng đồng không đồng nhất góc máy, sai hộp, thiếu lớp hoặc độ phân giải thấp) **bị loại trừ hoàn toàn** khỏi pipeline huấn luyện vì không đủ chất lượng và gây nhiễu domain.
+- **Nguồn domain phương tiện VN duy nhất:** Sử dụng trực tiếp kho video thực địa **`VID_2107` (`14.3 GB`)** và **`VID_1908` (`14.5 GB`)** kết hợp quy trình **Offline Teacher-Student Distillation & Data-Centric Active Learning** ở **M2**:
+  1. Dùng Teacher detector độ chính xác cao chạy **ngoại tuyến** (không đưa lên đường nóng Edge) sinh nhãn khởi tạo trên tập clip `train` đã tách session.
+  2. Dùng **Hard-Case Miner** lọc ra các khung hình có mật độ xe máy dày, che khuất hoặc tracker bị đứt để **Human/Script Spot-Check QA** làm sạch nhãn.
+  3. Huấn luyện/chưng cất xuống **Nano Vehicle Detector (`<= 3M` params)** và kiểm chứng trên tập VN Val giữ kín (độc lập session) + `VisDrone2019-MOT`.
+- **Local Anchor Dataset:** Tận dụng sẵn **`VisDrone2019-MOT`** từ Project 1 (`/home/ad1/Code/AI-Engineer-CV/edge-mtmc-tracker/data/prepared/visdrone_mot`) làm chuẩn đánh giá tracker `TrackEval` góc cao nhiều xe máy/ô tô.
 - **Canonical Class Taxonomy (6 lớp chuẩn toàn dự án):**
-  Mọi dataset crawl về phải đi qua bộ ánh xạ chuẩn (`src/traffic_vn/data_centric/taxonomy.py`) để gom nhãn về 6 lớp thống nhất:
+  Mọi nguồn nhãn xe (COCO baseline, VisDrone benchmark, pseudo-labels trên `VID_*`) đều ánh xạ về 6 lớp thống nhất trong `src/traffic_vn/data_centric/taxonomy.py`:
   `0: motorbike` · `1: car` · `2: bus` · `3: truck` · `4: bicycle` · `5: person`
-  *(Loại bỏ hoặc đánh dấu `ignore` các lớp nhiễu không đồng nhất giữa các nguồn như `tricycle`, `van` gộp vào `car/truck` theo quy tắc minh bạch trong manifest YAML.)*
 - **Dataset QA Gate (Tự động ở M1):**
-  - Kiểm tra ảnh hỏng, ảnh trùng lặp bằng **perceptual hash (`pHash` / `dHash`)** chống trùng lặp chéo giữa các dataset Kaggle và giữa `train`/`val`.
+  - Kiểm tra ảnh hỏng, ảnh trùng lặp bằng **perceptual hash (`pHash` / `dHash`)** chống trùng lặp chéo giữa các split `train`/`val`/`test`.
   - Kiểm tra bounding box ngoài biên (`[0, 1]`), box diện tích quá nhỏ (`< 8x8 px`), và polygon LPD không đủ hoặc sai thứ tự 4 đỉnh.
   - Bắt buộc ghi nguồn gốc và license vào `configs/datasets/registry.yaml`.
 
