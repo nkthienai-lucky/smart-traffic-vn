@@ -375,7 +375,14 @@ def _run_vn_replay(
     ]
 
     providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    det = OnnxNanoDetector(veh_onnx, providers=providers, class_mode="canonical")
+    det = OnnxNanoDetector(
+        veh_onnx,
+        providers=providers,
+        conf_floor=0.20,
+        iou_thres=0.45,
+        class_mode="canonical",
+        traffic_postprocess=True,
+    )
     lpd = OnnxLpdPoseDetector(lpd_onnx, providers=providers)
     ocr = OnnxPlateOcr(ocr_onnx, providers=providers)
     det.warmup(2)

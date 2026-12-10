@@ -30,6 +30,7 @@ class _PlateObservation:
 class _TrackVoteHistory:
     track_id: int
     attempts: int = 0
+    last_seen_frame: int = 0
     observations: list[_PlateObservation] = field(default_factory=list)
     status: str = "PENDING"
     plate_text: str | None = None
@@ -93,6 +94,8 @@ class TemporalPlateVoter:
     ) -> TrackPlateState:
         """Record an LPD+OCR invocation attempt and finalize UNCONFIRMED if budget exhausted."""
         hist = self._get_or_create(track_id)
+        if frame_id is not None:
+            hist.last_seen_frame = max(hist.last_seen_frame, int(frame_id))
         if hist.locked:
             return hist.to_schema()
         hist.attempts += 1
@@ -135,6 +138,8 @@ class TemporalPlateVoter:
     ) -> TrackPlateState:
         """Merge an OCR read into track voting history and evaluate hysteresis lock."""
         hist = self._get_or_create(track_id)
+        if frame_id is not None:
+            hist.last_seen_frame = max(hist.last_seen_frame, int(frame_id))
         if hist.locked:
             return hist.to_schema()
 
@@ -231,9 +236,17 @@ class TemporalPlateVoter:
         cam_id: str | None = None,
         frame_id: int | None = None,
     ) -> list[TrackPlateState]:
-        """Finalize exited tracks (logging CV_LPR_002 if never confirmed) and free history."""
+        """Finalize exited tracks past stale_grace_frames (logging CV_LPR_002) and free history."""
         finalized: list[TrackPlateState] = []
-        stale_ids = [tid for tid in self._tracks if tid not in active_track_ids]
+        grace = int(self._cfg.stale_grace_frames)
+        stale_ids: list[int] = []
+        for tid, hist in self._tracks.items():
+            if tid in active_track_ids:
+                if frame_id is not None:
+                    hist.last_seen_frame = max(hist.last_seen_frame, int(frame_id))
+                continue
+            if frame_id is None or (int(frame_id) - hist.last_seen_frame) > grace:
+                stale_ids.append(tid)
         for tid in stale_ids:
             hist = self._tracks.pop(tid)
             if hist.status != "CONFIRMED":

@@ -105,6 +105,8 @@ class LineCrossingCounter:
 
             curr_px = HomographyProjector.footpoint_from_xyxy(tr.xyxy)
             for line_id, (a_px, b_px, cfg, min_step_px) in self._line_segments_px.items():
+                if tr.class_id not in cfg.countable_classes:
+                    continue
                 key = (tid, line_id)
                 prev_px = self._anchors.get(key)
                 if prev_px is None:

@@ -32,9 +32,10 @@ _DASHBOARD_HTML = """<!doctype html>
     display: flex; justify-content: space-between; align-items: center;
   }
   .grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 12px; padding: 16px 24px;
   }
+  @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, 1fr); } }
   .card { background: var(--card); border: 1px solid #334155; border-radius: 10px; padding: 14px; }
   .kpi-val { font-size: 1.5rem; font-weight: 700; color: var(--accent); margin-top: 4px; }
   .kpi-lbl { font-size: 0.78rem; text-transform: uppercase; color: var(--muted); }
@@ -108,10 +109,13 @@ async function refreshTables() {
       document.getElementById('k-fps').textContent = t.effective_fps;
       document.getElementById('k-p95').textContent = t.latency_p95_ms;
       document.getElementById('k-trk').textContent = t.active_tracks;
-      document.getElementById('k-plt').textContent = t.confirmed_plates;
+      const platesTotal = pl.total != null ? pl.total : t.confirmed_plates;
+      document.getElementById('k-plt').textContent = platesTotal;
       document.getElementById('k-vio').textContent = t.total_violations;
       const mem = Math.round(t.peak_rss_mb) + ' / ' + Math.round(t.peak_vram_mb) + ' MB';
       document.getElementById('k-mem').textContent = mem;
+    } else if (pl.total != null) {
+      document.getElementById('k-plt').textContent = pl.total;
     }
     document.getElementById('flow-json').textContent = JSON.stringify(fl.totals || {}, null, 2);
     document.getElementById('plates-body').innerHTML = (pl.items || []).map(p =>
@@ -134,6 +138,21 @@ try {
     const msg = JSON.parse(ev.data);
     if (msg.frame_jpeg_b64) {
       document.getElementById('hud').src = 'data:image/jpeg;base64,' + msg.frame_jpeg_b64;
+    }
+    if (msg.telemetry) {
+      const t = msg.telemetry;
+      const badge = t.profile_name + ' (' + t.backend + ')';
+      document.getElementById('profile-badge').textContent = badge;
+      document.getElementById('k-fps').textContent = t.effective_fps;
+      document.getElementById('k-p95').textContent = t.latency_p95_ms;
+      document.getElementById('k-trk').textContent = t.active_tracks;
+      document.getElementById('k-plt').textContent = t.confirmed_plates;
+      document.getElementById('k-vio').textContent = t.total_violations;
+      document.getElementById('k-mem').textContent =
+        Math.round(t.peak_rss_mb) + ' / ' + Math.round(t.peak_vram_mb) + ' MB';
+    }
+    if (msg.flow_totals) {
+      document.getElementById('flow-json').textContent = JSON.stringify(msg.flow_totals, null, 2);
     }
   };
 } catch (e) {}
@@ -200,7 +219,8 @@ def create_app(
     @app.get("/api/v1/plates", response_model=None)
     def get_plates(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any] | JSONResponse:
         try:
-            return {"items": store.query_plates(limit=limit)}
+            total = int(store.row_counts().get("confirmed_plates", 0))
+            return {"total": total, "items": store.query_plates(limit=limit)}
         except sqlite3.Error as exc:
             return _db_error_response(exc)
 

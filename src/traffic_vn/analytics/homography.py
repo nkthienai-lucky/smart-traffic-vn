@@ -247,17 +247,17 @@ class HomographyProjector:
         return (x_m, y_m)
 
     def local_meters_per_pixel(self, u: float, v: float) -> float | None:
-        """Compute worst-case local scale (m / reference-px) via analytic Jacobian spectral norm."""
+        """Compute worst-case local scale (m / active-frame-px) via Jacobian spectral norm."""
         h = self._h
         w_prime = float(h[2, 0] * u + h[2, 1] * v + h[2, 2])
         if not np.isfinite(w_prime) or w_prime <= _MIN_DEPTH_EPS:
             return None
         x_m = float((h[0, 0] * u + h[0, 1] * v + h[0, 2]) / w_prime)
         y_m = float((h[1, 0] * u + h[1, 1] * v + h[1, 2]) / w_prime)
-        a = ((float(h[0, 0]) - x_m * float(h[2, 0])) / w_prime) * self._scale_to_ref_x
-        b = ((float(h[0, 1]) - x_m * float(h[2, 1])) / w_prime) * self._scale_to_ref_y
-        c = ((float(h[1, 0]) - y_m * float(h[2, 0])) / w_prime) * self._scale_to_ref_x
-        d = ((float(h[1, 1]) - y_m * float(h[2, 1])) / w_prime) * self._scale_to_ref_y
+        a = (float(h[0, 0]) - x_m * float(h[2, 0])) / w_prime
+        b = (float(h[0, 1]) - x_m * float(h[2, 1])) / w_prime
+        c = (float(h[1, 0]) - y_m * float(h[2, 0])) / w_prime
+        d = (float(h[1, 1]) - y_m * float(h[2, 1])) / w_prime
         # Exact largest singular value of 2x2 matrix [[a, b], [c, d]] via tr/det of J^T J.
         p = a * a + c * c
         q = b * b + d * d

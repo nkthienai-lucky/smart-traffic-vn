@@ -17,6 +17,7 @@ class LazyLprTrigger:
         self._cfg = cfg or LprTriggerConfig()
         self._eligible_set = set(self._cfg.eligible_class_ids)
         self._last_attempt: dict[int, int] = {}
+        self._last_seen: dict[int, int] = {}
         self._attempts: dict[int, int] = {}
         self.eligible_track_observations = 0
         self.triggered_calls = 0
@@ -60,6 +61,7 @@ class LazyLprTrigger:
         for tr in tracks:
             if tr.time_since_update > 0 or tr.class_id not in self._eligible_set:
                 continue
+            self._last_seen[tr.track_id] = max(self._last_seen.get(tr.track_id, 0), frame_idx)
             self.eligible_track_observations += 1
 
             state = plate_states.get(tr.track_id)
@@ -106,9 +108,24 @@ class LazyLprTrigger:
 
         return selected
 
-    def prune_stale_tracks(self, active_track_ids: set[int]) -> None:
-        """Drop per-track trigger caches for exited tracks."""
-        stale = [tid for tid in self._attempts if tid not in active_track_ids]
+    def prune_stale_tracks(
+        self,
+        active_track_ids: set[int],
+        *,
+        frame_idx: int | None = None,
+        grace_frames: int = 0,
+    ) -> None:
+        """Drop per-track trigger caches once exited beyond grace_frames."""
+        for tid in active_track_ids:
+            if frame_idx is not None:
+                self._last_seen[tid] = max(self._last_seen.get(tid, 0), frame_idx)
+        stale = [
+            tid
+            for tid in self._attempts
+            if tid not in active_track_ids
+            and (frame_idx is None or (frame_idx - self._last_seen.get(tid, 0)) > grace_frames)
+        ]
         for tid in stale:
             self._attempts.pop(tid, None)
             self._last_attempt.pop(tid, None)
+            self._last_seen.pop(tid, None)

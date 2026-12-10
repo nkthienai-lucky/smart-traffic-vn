@@ -207,10 +207,10 @@ def test_analytic_jacobian_matches_finite_difference_svd_and_scales_across_resol
         fd_sigma = float(np.linalg.svd(j_fd, compute_uv=False)[0])
         assert abs(analytic_4k - fd_sigma) < 1e-5
 
-        # Downscaled stream (1920x1080) normalized Jacobian matches 4K reference identically.
+        # Actual active-frame Jacobian scales inversely with stream width (2x larger m/px at 1080p).
         analytic_1080 = proj_1080.local_meters_per_pixel(nx * 1920.0, ny * 1080.0)
         assert analytic_1080 is not None
-        assert abs(analytic_4k - analytic_1080) < 1e-7
+        assert abs(analytic_1080 - 2.0 * analytic_4k) < 1e-6
 
 
 @pytest.mark.parametrize("fps", [10, 15, 30])
@@ -279,3 +279,34 @@ def test_far_field_uncertainty_guard_blocks_horizon_blowup() -> None:
         assert sample.rejected_reason in {"far_field_jacobian", "behind_horizon", "outside_roi"}
         rejected += 1
     assert rejected == 25
+
+
+def test_stationary_speed_under_jitter_stays_below_1kmh() -> None:
+    cfg, h_w2i = _make_synthetic_pinhole_camera()
+    proj = HomographyProjector(cfg, frame_width=1280, frame_height=720)
+    estimator = SlidingWindowSpeedEstimator(proj, cfg.speed)
+
+    rng = np.random.default_rng(seed=99)
+    speeds: list[float] = []
+    for f in range(30):
+        ju, jv = np.clip(rng.normal(0.0, 1.5, size=2), -2.5, 2.5)
+        tr = _project_world_to_track(
+            h_w2i,
+            track_id=11,
+            world_x=5.25,
+            world_y=12.0,
+            frame_idx=f,
+            ts_ms=f * 33,
+            jitter_u=float(ju),
+            jitter_v=float(jv),
+        )
+        # Project using 1280x720 scaling from 1920x1080 reference synthetic coords
+        sx, sy = 1280.0 / 1920.0, 720.0 / 1080.0
+        x1, y1, x2, y2 = tr.xyxy
+        tr_720 = tr.model_copy(update={"xyxy": (x1 * sx, y1 * sy, x2 * sx, y2 * sy)})
+        sample = estimator.update(tr_720)
+        if sample.speed_kmh is not None:
+            speeds.append(sample.speed_kmh)
+
+    assert len(speeds) >= 5
+    assert max(speeds) < 1.0

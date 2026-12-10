@@ -118,3 +118,12 @@ def test_nsa_kalman_clamps_small_boxes() -> None:
     assert mean[2] >= 1.0 and mean[3] >= 1.0
     m_p, _ = kf.predict(mean, cov, is_lost=True)
     assert m_p[2] >= 1.0 and m_p[3] >= 1.0
+
+
+def test_perspective_tracker_blocks_nested_duplicate_spawn() -> None:
+    trk = PerspectiveCBIoUTracker(PerspectiveTrackerConfig(min_consecutive_frames=2))
+    outer = _det(100.0, 100.0, 180.0, 280.0, 0.85, cid=0)
+    inner = _det(106.0, 175.0, 174.0, 275.0, 0.72, cid=0)
+    for f in range(5):
+        out = trk.update([outer, inner], frame_idx=f, ts_ms=f * 33, frame_wh=(1280, 720))
+    assert len(out) == 1

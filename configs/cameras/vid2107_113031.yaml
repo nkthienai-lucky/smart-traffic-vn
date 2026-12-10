@@ -7,29 +7,30 @@ max_reproj_rmse_m: 0.5
 default_speed_limit_kmh: 60.0
 track_stale_sec: 2.0
 
-# Straight 3-lane one-way road (+Y world): left car-only lane + right mixed lanes
+# Straight 3-lane one-way road (+Y world): left Hanoi BRT bus-only lane + 2 general mixed lanes
+# Width 10.0m, depth 25.0m grounded via circular manhole (0.77m) and BRT concrete slab joints
 correspondences:
-  - image_norm: [0.08, 0.90]
+  - image_norm: [0.062, 0.90]
     world_m: [0.0, 0.0]
-  - image_norm: [0.96, 0.90]
-    world_m: [10.8, 0.0]
-  - image_norm: [0.30, 0.15]
-    world_m: [0.0, 35.0]
-  - image_norm: [0.68, 0.15]
-    world_m: [10.8, 35.0]
+  - image_norm: [0.952, 0.90]
+    world_m: [10.0, 0.0]
+  - image_norm: [0.273, 0.15]
+    world_m: [0.0, 25.0]
+  - image_norm: [0.659, 0.15]
+    world_m: [10.0, 25.0]
 
 speed_roi_norm:
-  - [0.10, 0.88]
-  - [0.92, 0.88]
+  - [0.08, 0.87]
+  - [0.93, 0.87]
   - [0.67, 0.20]
-  - [0.30, 0.20]
+  - [0.26, 0.20]
 
 speed:
   window_sec: 1.2
   min_window_sec: 0.4
   min_samples: 5
   min_pair_dt_sec: 0.20
-  max_meters_per_pixel: 0.35
+  max_meters_per_pixel: 0.15
   max_plausible_kmh: 140.0
 
 violations:
@@ -49,30 +50,30 @@ violations:
 
 counting_lines:
   - line_id: main_line
-    p1_norm: [0.18, 0.55]
-    p2_norm: [0.82, 0.55]
+    p1_norm: [0.16, 0.55]
+    p2_norm: [0.83, 0.55]
     in_label: toward_cam
     out_label: away_from_cam
     cooldown_sec: 3.0
     min_step_px: 1.0
 
 lane_zones:
-  - zone_id: left_car_lane
+  - zone_id: left_brt_bus_lane
     polygon_norm:
-      - [0.08, 0.90]
-      - [0.38, 0.90]
-      - [0.43, 0.15]
-      - [0.30, 0.15]
-    allowed_classes: [1, 2, 3]
+      - [0.062, 0.90]
+      - [0.373, 0.90]
+      - [0.411, 0.15]
+      - [0.273, 0.15]
+    allowed_classes: [2]
     allowed_direction_world: [0.0, 1.0]
     speed_limit_kmh: 60.0
   - zone_id: right_mixed_lanes
     polygon_norm:
-      - [0.38, 0.90]
-      - [0.96, 0.90]
-      - [0.68, 0.15]
-      - [0.43, 0.15]
-    allowed_classes: [0, 1, 2, 3, 4, 5]
+      - [0.373, 0.90]
+      - [0.952, 0.90]
+      - [0.659, 0.15]
+      - [0.411, 0.15]
+    allowed_classes: [0, 1, 2, 3, 4]
     allowed_direction_world: [0.0, 1.0]
     speed_limit_kmh: 50.0
 

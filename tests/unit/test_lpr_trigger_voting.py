@@ -135,9 +135,13 @@ def test_temporal_voter_locks_and_emits_cv_lpr_002_on_exhaustion() -> None:
     assert s4.plate_text == "30H12845"
     assert s4.locked
 
-    # Track 20 gets invalid attempts and then disappears -> CV_LPR_002 logged cleanly
+    # Track 20 disappears temporarily (< stale_grace_frames=60) -> preserved cleanly
     voter.record_attempt(20, cam_id="cam_test", frame_id=12)
-    pruned = voter.prune_stale_tracks({10}, cam_id="cam_test", frame_id=15)
+    assert voter.prune_stale_tracks({10}, cam_id="cam_test", frame_id=15) == []
+    assert voter.get_state(20) is not None
+
+    # Past stale_grace_frames (> 60 frames) -> pruned and CV_LPR_002 logged cleanly
+    pruned = voter.prune_stale_tracks({10}, cam_id="cam_test", frame_id=75)
     assert len(pruned) == 1
     assert pruned[0].track_id == 20
     assert pruned[0].status == "UNCONFIRMED"
