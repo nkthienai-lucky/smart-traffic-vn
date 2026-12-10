@@ -49,7 +49,7 @@
 |---|---|---|---|---|---|---|
 | `raw_resize` Baseline (`NanoPlateCRNN` 1.47M) / Axis-Crop (`±25°` Tilt) | `0.5929` (`H>=20`: `0.6400`; `±25°` Axis-Crop: `0.3000`) | `0.1231` (`H>=20`: `0.0946`; `±25°`: `0.3507`) | `N/A` | `0.9466` (`±25°`: `0.7880`) | `0%` | `000a711` · [M3_lpr_ablation.json](./eval/results/M3_lpr_ablation.json) |
 | `rectify_4corner` + 2-Line Split + `VN Grammar` (Single-Frame) | **`0.6811`** (`+8.82 pt` · `H>=20`: **`0.7482`** · `±25°` Warp: **`0.5800`**) | **`0.1159`** (`H>=20`: `0.0831` · `±25°`: **`0.2645`**) | `N/A` | **`0.9644`** (`H>=20`: **`0.9717`**) | `0%` (static) | `000a711` · [M3_lpr_ablation.json](./eval/results/M3_lpr_ablation.json) |
-| **4-Corner Warp + Lazy Gate + Temporal Voting** | `0.6840` single noisy (`250` stress) -> `VN Clip`: `0.9294–1.000` single-read regex | `0.1271` single -> **`0.1212`** voted | **`0.7000`** (`2-line: 0.6599->0.6802`) · `VN Clip` conf `1.000`/`0.9231` (`105650`/`113031`) | **`0.9920`** (`+2.0 pt` noisy stress) | **`95.04%–99.53%`** (`28.03–56.95` E2E FPS, `681.1 MiB` VRAM) | `000a711` · [M3_lpr_ablation.json](./eval/results/M3_lpr_ablation.json) · [M3_vn_lpr_proxy.json](./eval/results/M3_vn_lpr_proxy.json) |
+| **4-Corner Warp + Lazy Gate + Temporal Voting** | `0.6840` single noisy (`250` stress) -> `VN Clip`: `0.9294–1.000` single-read regex | `0.1271` single -> **`0.1212`** voted | **`0.7000`** (`2-line: 0.6599->0.6802`) · `VN Clip` conf `1.000/0.9231/0.7143/0.2000` (`105650/113031/0577/0578`) | **`0.9920`** (`+2.0 pt` noisy stress) | **`95.04%–99.53%`** (`28.03–56.95` E2E FPS, `681.1 MiB` VRAM) | `000a711` · [M3_lpr_ablation.json](./eval/results/M3_lpr_ablation.json) · [M3_vn_lpr_proxy.json](./eval/results/M3_vn_lpr_proxy.json) |
 
 ### 2.5. Ma trận Hiệu năng Edge (GPU vs CPU/NPU)
 
