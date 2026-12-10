@@ -206,6 +206,12 @@ class VehicleTrainConfig(_StrictModel):
     amp: bool = True
     close_mosaic: NonNegativeInt = 10
     lr0: PositiveFloat = 0.005
+    cos_lr: bool = False
+    copy_paste: Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)] = 0.0
+    mixup: Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)] = 0.0
+    patience: PositiveInt = 100
+    export_imgsz_hw: tuple[PositiveInt, PositiveInt] | None = None
+    dynamic_export: bool = False
     seed: NonNegativeInt = 42
     device: str = "0"
     workers: NonNegativeInt = 4
@@ -218,9 +224,9 @@ class VehicleTrainConfig(_StrictModel):
 class PerspectiveTrackerConfig(_StrictModel):
     """Configuration for Perspective-Aware C-BIoU + NSA Kalman tracker."""
 
-    high_conf: ConfScore = 0.55
-    conf_low: ConfScore = 0.20
-    activation_thres: ConfScore = 0.55
+    high_conf: ConfScore = 0.45
+    conf_low: ConfScore = 0.18
+    activation_thres: ConfScore = 0.40
     min_consecutive_frames: PositiveInt = 3
     lost_track_buffer_sec: PositiveFloat = 2.0
     effective_fps: PositiveFloat = 30.0
@@ -229,6 +235,9 @@ class PerspectiveTrackerConfig(_StrictModel):
     min_biou_s1: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.20
     min_biou_s2: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.15
     min_biou_s3: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.20
+    cross_class_matching: bool = True
+    cross_class_min_biou: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.25
+    use_rust_core: bool = True
     size_ratio_max: Annotated[float, Field(ge=1.0, allow_inf_nan=False)] | None = 2.5
     spawn_overlap_iou_max: ConfScore = 0.45
     dup_track_iou_thres: ConfScore = 0.50
@@ -364,6 +373,7 @@ class LprTriggerConfig(_StrictModel):
     min_crop_sharpness: NonNegativeFloat = 15.0
     cooldown_frames: NonNegativeInt = 2
     max_lpr_attempts: PositiveInt = 7
+    max_candidates_per_frame: PositiveInt = 2
 
 
 class TemporalVotingConfig(_StrictModel):
@@ -654,6 +664,7 @@ class EdgeProfileConfig(_StrictModel):
     target_height: PositiveInt | None = None
     detect_stride: PositiveInt = 1
     enable_lpr: bool = True
+    async_lpr: bool = False
     run_lpr_on_detect_only: bool = True
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
     camera_config_path: str = Field(min_length=1)

@@ -57,7 +57,7 @@ class LazyLprTrigger:
         if frame_w <= 1 or frame_h <= 1:
             return []
 
-        selected: list[TrackState] = []
+        eligible: list[tuple[int, float, TrackState]] = []
         for tr in tracks:
             if tr.time_since_update > 0 or tr.class_id not in self._eligible_set:
                 continue
@@ -90,7 +90,14 @@ class LazyLprTrigger:
             ):
                 continue
 
+            eligible.append((attempts, -(bw * bh), tr))
+
+        eligible.sort(key=lambda item: (item[0], item[1]))
+        cap = int(self._cfg.max_candidates_per_frame)
+        selected: list[TrackState] = []
+        for attempts, _neg_area, tr in eligible:
             if frame_bgr is not None and self._cfg.min_crop_sharpness > 0.0:
+                x1, y1, x2, y2 = tr.xyxy
                 ix1 = max(0, int(np.floor(x1)))
                 iy1 = max(0, int(np.floor(y1)))
                 ix2 = min(frame_w, int(np.ceil(x2)))
@@ -105,6 +112,8 @@ class LazyLprTrigger:
             self._last_attempt[tr.track_id] = frame_idx
             self.triggered_calls += 1
             selected.append(tr)
+            if len(selected) >= cap:
+                break
 
         return selected
 

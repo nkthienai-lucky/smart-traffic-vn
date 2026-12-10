@@ -1,0 +1,21 @@
+base_weights: models/yolo11n.pt
+dataset_yaml: data/prepared/vn_vehicle_v2/dataset.yaml
+imgsz: 832
+epochs: 30
+batch: 8
+amp: true
+close_mosaic: 6
+lr0: 0.006
+cos_lr: true
+copy_paste: 0.10
+mixup: 0.05
+patience: 10
+export_imgsz_hw: [480, 832]
+dynamic_export: true
+seed: 42
+device: "0"
+workers: 4
+project: runs/m2_vehicle_ft
+name: yolo11n_vn_v2
+out_pt: models/yolo11n_vn_v2.pt
+out_onnx: models/yolo11n_vn_v2.onnx

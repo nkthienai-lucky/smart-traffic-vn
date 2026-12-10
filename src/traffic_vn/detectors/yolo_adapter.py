@@ -153,18 +153,20 @@ class YOLO11nDetector:
         self,
         out_path: Path,
         *,
-        imgsz: int = 640,
+        imgsz: int | tuple[int, int] = 640,
         opset: int = 17,
         simplify: bool = True,
+        dynamic: bool = False,
     ) -> Path:
-        """Export FP32 static-shape ONNX without baked NMS and enforce All-Nano size budget."""
+        """Export FP32 ONNX without baked NMS (static or dynamic batch) and enforce budget."""
+        exp_imgsz: int | list[int] = list(imgsz) if isinstance(imgsz, tuple) else imgsz
         exported = Path(
             self._model.export(
                 format="onnx",
-                imgsz=imgsz,
+                imgsz=exp_imgsz,
                 opset=opset,
                 simplify=simplify,
-                dynamic=False,
+                dynamic=dynamic,
                 nms=False,
                 half=False,
                 device="cpu",

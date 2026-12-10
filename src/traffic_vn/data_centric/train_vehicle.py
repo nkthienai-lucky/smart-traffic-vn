@@ -29,7 +29,14 @@ def train_vehicle_detector(
     if not dataset_yaml_path.is_file():
         raise AppError(ErrorCode.CV_DATA_001, f"Missing dataset.yaml: {dataset_yaml_path}")
 
-    verify_vehicle_ft_dataset(dataset_yaml_path.parent, clips_manifest=clips_manifest)
+    if dataset_yaml_path.parent.name == "vn_vehicle_ft":
+        verify_vehicle_ft_dataset(dataset_yaml_path.parent, clips_manifest=clips_manifest)
+    else:
+        raw_ds = yaml.safe_load(dataset_yaml_path.read_text(encoding="utf-8")) or {}
+        val_rel = raw_ds.get("val", "images/val")
+        val_dir = dataset_yaml_path.parent / str(val_rel)
+        if not val_dir.is_dir() or not any(val_dir.iterdir()):
+            raise AppError(ErrorCode.CV_DATA_001, f"Empty val split in {val_dir}")
 
     project_dir = Path(cfg.project).resolve()
     model = YOLO(cfg.base_weights)
@@ -41,6 +48,10 @@ def train_vehicle_detector(
         amp=cfg.amp,
         close_mosaic=cfg.close_mosaic,
         lr0=cfg.lr0,
+        cos_lr=cfg.cos_lr,
+        copy_paste=cfg.copy_paste,
+        mixup=cfg.mixup,
+        patience=cfg.patience,
         seed=cfg.seed,
         device=cfg.device,
         workers=cfg.workers,
@@ -59,7 +70,16 @@ def train_vehicle_detector(
     shutil.copy2(best_pt, out_pt)
 
     det = YOLO11nDetector(weights=out_pt, device="cpu", class_mode="canonical")
-    out_onnx = det.export_onnx(Path(cfg.out_onnx), imgsz=cfg.imgsz, opset=17, simplify=True)
+    export_sz: int | tuple[int, int] = (
+        cfg.export_imgsz_hw if cfg.export_imgsz_hw is not None else cfg.imgsz
+    )
+    out_onnx = det.export_onnx(
+        Path(cfg.out_onnx),
+        imgsz=export_sz,
+        opset=17,
+        simplify=True,
+        dynamic=cfg.dynamic_export,
+    )
     check_nano_budget(det.param_count, out_onnx)
 
     return {

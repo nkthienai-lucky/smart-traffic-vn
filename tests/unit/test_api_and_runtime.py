@@ -344,5 +344,62 @@ def test_live_frame_hub_lazy_b64_and_mjpeg_stream_endpoint(tmp_path: Path) -> No
 def test_edge_profile_config_accepts_enable_lpr_false() -> None:
     cfg = load_edge_profile(_REPO_ROOT / "configs/edge_nano_gpu.yaml")
     assert cfg.enable_lpr is True
-    no_lpr = cfg.model_copy(update={"enable_lpr": False})
+    no_lpr = cfg.model_copy(update={"enable_lpr": False, "async_lpr": True})
     assert no_lpr.enable_lpr is False
+    assert no_lpr.async_lpr is True
+
+
+def test_async_lpr_worker_non_blocking_latest_frame() -> None:
+    from typing import cast
+
+    from traffic_vn.lpr.async_worker import AsyncLprWorker
+    from traffic_vn.lpr.pipeline import LprCascade
+
+    class _StubCascade:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def process_frame(
+            self, frame_bgr: np.ndarray, tracks: list[TrackState], *, frame_idx: int
+        ) -> dict[int, TrackPlateState]:
+            del frame_bgr, frame_idx
+            self.calls += 1
+            return {
+                t.track_id: TrackPlateState(
+                    track_id=t.track_id,
+                    status="CONFIRMED",
+                    plate_text="59A-123.45",
+                    conf=0.95,
+                    attempts=3,
+                    valid_votes=3,
+                    consensus_ratio=1.0,
+                    locked=True,
+                )
+                for t in tracks
+            }
+
+    stub = _StubCascade()
+    worker = AsyncLprWorker(cast(LprCascade, stub))
+    try:
+        frame = np.zeros((64, 64, 3), dtype=np.uint8)
+        worker.submit(frame, [], frame_idx=0)
+        assert worker.wait_idle(1.0)
+        assert stub.calls == 0
+
+        trk = TrackState(
+            track_id=7,
+            frame_idx=5,
+            ts_ms=165,
+            xyxy=(10.0, 10.0, 40.0, 50.0),
+            conf=0.9,
+            class_id=0,
+            age_frames=5,
+            time_since_update=0,
+        )
+        worker.submit(frame, [trk], frame_idx=5)
+        assert worker.wait_idle(2.0)
+        assert worker.last_error is None
+        states = worker.latest_states()
+        assert 7 in states and states[7].plate_text == "59A-123.45"
+    finally:
+        worker.close()

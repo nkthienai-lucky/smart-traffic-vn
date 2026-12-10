@@ -176,6 +176,10 @@ def build_trt_engine(
     precision: Literal["fp16", "int8"],
     calibrator: _ArrayCalibrator | None = None,
     workspace_bytes: int = 1 << 30,
+    min_batch: int = 1,
+    opt_batch: int = 1,
+    max_batch: int = 4,
+    imgsz_hw: tuple[int, int] | None = None,
 ) -> Path:
     """Compile a static/dynamic ONNX model into a TensorRT 10.x FP16 or INT8 CUDA engine."""
     import tensorrt as trt
@@ -196,8 +200,23 @@ def build_trt_engine(
     in_shape = normalize_tensor_shape(tuple(in_tensor.shape))
     if any(d is None for d in in_shape):
         profile = builder.create_optimization_profile()
-        resolved = tuple(1 if d is None else d for d in in_shape)
-        profile.set_shape(in_tensor.name, resolved, resolved, resolved)
+        c_dim = 3 if in_shape[1] is None else int(in_shape[1])
+        h_dim = (
+            int(imgsz_hw[0])
+            if imgsz_hw is not None
+            else (640 if in_shape[2] is None else int(in_shape[2]))
+        )
+        w_dim = (
+            int(imgsz_hw[1])
+            if imgsz_hw is not None
+            else (640 if in_shape[3] is None else int(in_shape[3]))
+        )
+        profile.set_shape(
+            in_tensor.name,
+            (min_batch, c_dim, h_dim, w_dim),
+            (opt_batch, c_dim, h_dim, w_dim),
+            (max_batch, c_dim, h_dim, w_dim),
+        )
         config.add_optimization_profile(profile)
 
     if precision == "fp16":

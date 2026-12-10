@@ -40,18 +40,25 @@ def create_onnx_session(
     return ort.InferenceSession(str(onnx_path), providers=selected)
 
 
-def letterbox_square(
+def _resolve_imgsz_hw(new_shape: int | tuple[int, int]) -> tuple[int, int]:
+    if isinstance(new_shape, int):
+        return (int(new_shape), int(new_shape))
+    return (int(new_shape[0]), int(new_shape[1]))
+
+
+def letterbox_image(
     frame_bgr: np.ndarray,
-    new_shape: int = 640,
+    new_shape: int | tuple[int, int] = 640,
     color: tuple[int, int, int] = (114, 114, 114),
 ) -> tuple[np.ndarray, float, float, float]:
-    """Resize and pad frame to square (new_shape, new_shape) matching Ultralytics LetterBox."""
+    """Resize and pad frame to (new_h, new_w) matching Ultralytics LetterBox."""
+    target_h, target_w = _resolve_imgsz_hw(new_shape)
     orig_h, orig_w = frame_bgr.shape[:2]
-    scale = min(new_shape / orig_h, new_shape / orig_w)
+    scale = min(target_h / orig_h, target_w / orig_w)
     new_unpad_w = round(orig_w * scale)
     new_unpad_h = round(orig_h * scale)
-    dw = (new_shape - new_unpad_w) / 2.0
-    dh = (new_shape - new_unpad_h) / 2.0
+    dw = (target_w - new_unpad_w) / 2.0
+    dh = (target_h - new_unpad_h) / 2.0
 
     resized = (
         cv2.resize(frame_bgr, (new_unpad_w, new_unpad_h), interpolation=cv2.INTER_LINEAR)
@@ -73,6 +80,15 @@ def letterbox_square(
         value=color,
     )
     return padded, scale, float(left), float(top)
+
+
+def letterbox_square(
+    frame_bgr: np.ndarray,
+    new_shape: int = 640,
+    color: tuple[int, int, int] = (114, 114, 114),
+) -> tuple[np.ndarray, float, float, float]:
+    """Resize and pad frame to square (new_shape, new_shape) matching Ultralytics LetterBox."""
+    return letterbox_image(frame_bgr, new_shape=new_shape, color=color)
 
 
 def decode_yolo_onnx_output(
@@ -195,7 +211,7 @@ class OnnxNanoDetector:
         providers: Sequence[str] | None = None,
         runner: TensorRunner | None = None,
         model_name: str | None = None,
-        imgsz: int = 640,
+        imgsz: int | tuple[int, int] | None = None,
         conf_floor: float = 0.10,
         iou_thres: float = 0.70,
         max_det: int = 500,
@@ -215,7 +231,6 @@ class OnnxNanoDetector:
         self._model_name = model_name or (
             self._onnx_path.stem if self._onnx_path is not None else "nano_vehicle"
         )
-        self._imgsz = imgsz
         self._conf_floor = conf_floor
         self._iou_thres = iou_thres
         self._max_det = max_det
@@ -229,6 +244,15 @@ class OnnxNanoDetector:
         else:
             assert self._onnx_path is not None
             self._runner = OnnxTensorRunner(self._onnx_path, providers=providers)
+
+        in_shape = self._runner.input_shape
+        if imgsz is not None:
+            self._imgsz_hw = _resolve_imgsz_hw(imgsz)
+        elif len(in_shape) == 4 and isinstance(in_shape[2], int) and isinstance(in_shape[3], int):
+            self._imgsz_hw = (int(in_shape[2]), int(in_shape[3]))
+        else:
+            self._imgsz_hw = (640, 640)
+        self._imgsz = self._imgsz_hw
 
         self._param_count = self._runner.param_count or 0
         if self._runner.param_count is not None and self._param_count > 3_000_000:
@@ -254,12 +278,12 @@ class OnnxNanoDetector:
 
     def warmup(self, iters: int = 2) -> None:
         """Warm up inference backend with blank frames."""
-        dummy = np.zeros((self._imgsz, self._imgsz, 3), dtype=np.uint8)
+        dummy = np.zeros((self._imgsz_hw[0], self._imgsz_hw[1], 3), dtype=np.uint8)
         for _ in range(max(1, iters)):
             self.predict(dummy)
 
     def _preprocess_blob(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, float, float, float]:
-        padded, scale, pad_l, pad_t = letterbox_square(frame_bgr, new_shape=self._imgsz)
+        padded, scale, pad_l, pad_t = letterbox_image(frame_bgr, new_shape=self._imgsz_hw)
         blob = cv2.dnn.blobFromImage(
             padded,
             scalefactor=1.0 / 255.0,
@@ -278,20 +302,55 @@ class OnnxNanoDetector:
         return self.predict_batch([frame_bgr])[0]
 
     def predict_batch(self, frames_bgr: Sequence[np.ndarray]) -> list[list[Detection]]:
-        """Run inference over a sequence of frames (looping at 1 when batch dim == 1)."""
+        """Run inference over a sequence of frames (supports dynamic TRT GPU batched path)."""
         if not frames_bgr:
             return []
 
         input_shape = self._runner.input_shape
         static_bs = input_shape[0] if input_shape else None
+        gpu_batch_fn = getattr(self._runner, "infer_batch_bgr_letterbox", None)
+        if (
+            callable(gpu_batch_fn)
+            and len(frames_bgr) > 1
+            and (static_bs is None or (static_bs > 1 and len(frames_bgr) <= static_bs))
+        ):
+            batch_res = gpu_batch_fn(
+                frames_bgr,
+                imgsz=self._imgsz_hw,
+                conf_floor=self._conf_floor,
+                iou_thres=self._iou_thres,
+                max_det=self._max_det,
+                class_mode=self._class_mode,
+            )
+            outputs: list[list[Detection]] = []
+            for frame, (boxes_xyxy, confs, cids) in zip(frames_bgr, batch_res, strict=True):
+                fh, fw = frame.shape[:2]
+                decoded = sanitize_raw_detections(
+                    boxes_xyxy,
+                    confs,
+                    cids,
+                    fw,
+                    fh,
+                    logger=self._logger,
+                )
+                outputs.append(
+                    postprocess_traffic_detections(
+                        decoded,
+                        same_class_iou_thres=self._iou_thres,
+                        suppress_riders=self._suppress_riders,
+                    )
+                    if self._traffic_postprocess
+                    else decoded
+                )
+            return outputs
 
-        outputs: list[list[Detection]] = []
+        outputs = []
         if static_bs == 1 or len(frames_bgr) == 1:
             fast_fn = getattr(self._runner, "infer_bgr_letterbox", None)
             for frame in frames_bgr:
                 h, w = frame.shape[:2]
                 if callable(fast_fn):
-                    raw, scale, pad_l, pad_t = fast_fn(frame, imgsz=self._imgsz)
+                    raw, scale, pad_l, pad_t = fast_fn(frame, imgsz=self._imgsz_hw)
                 else:
                     batch, scale, pad_l, pad_t = self._preprocess_blob(frame)
                     raw = self._runner.infer(batch)

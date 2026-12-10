@@ -78,6 +78,122 @@ def _build_spot_check_sheet(
     cv2.imwrite(str(out_path), canvas, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
 
+def load_teacher_yolo(weights_path: str) -> object:
+    """Load an offline Ultralytics Teacher model (isolated from Edge runtime)."""
+    from ultralytics import YOLO  # type: ignore[attr-defined]
+
+    return YOLO(weights_path)
+
+
+def _nms_classwise(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    cids: np.ndarray,
+    iou_thres: float = 0.55,
+) -> list[int]:
+    if len(boxes) == 0:
+        return []
+    nms_boxes = np.column_stack(
+        [
+            boxes[:, 0],
+            boxes[:, 1],
+            boxes[:, 2] - boxes[:, 0],
+            boxes[:, 3] - boxes[:, 1],
+        ]
+    ).tolist()
+    kept = cv2.dnn.NMSBoxesBatched(
+        nms_boxes,
+        scores.astype(float).tolist(),
+        cids.astype(int).tolist(),
+        score_threshold=0.01,
+        nms_threshold=iou_thres,
+    )
+    if len(kept) == 0:
+        return []
+    return [int(i) for i in np.asarray(kept, dtype=np.int64).reshape(-1).tolist()]
+
+
+def teacher_predict_multiscale(
+    teacher: object,
+    frame_bgr: np.ndarray,
+    *,
+    device: str = "0",
+) -> list[tuple[int, float, float, float, float]]:
+    """Run Teacher YOLO global (1536) + 2x1 top-half tiles (960) and merge via class-wise NMS."""
+    ih, iw = frame_bgr.shape[:2]
+    all_boxes: list[list[float]] = []
+    all_scores: list[float] = []
+    all_cids: list[int] = []
+
+    def _collect(res: object, ox: float, oy: float) -> None:
+        b = getattr(res, "boxes", None)
+        if b is None or len(b) == 0:
+            return
+        xyxy = b.xyxy.detach().cpu().numpy()
+        conf = b.conf.detach().cpu().numpy()
+        cls_ids = b.cls.detach().cpu().numpy().astype(int)
+        for box, c, raw_c in zip(xyxy, conf, cls_ids, strict=True):
+            cid = COCO_TO_CANONICAL.get(int(raw_c))
+            if cid is None:
+                continue
+            x1 = max(0.0, min(float(iw), float(box[0]) + ox))
+            y1 = max(0.0, min(float(ih), float(box[1]) + oy))
+            x2 = max(0.0, min(float(iw), float(box[2]) + ox))
+            y2 = max(0.0, min(float(ih), float(box[3]) + oy))
+            if (x2 - x1) < 10.0 or (y2 - y1) < 10.0:
+                continue
+            all_boxes.append([x1, y1, x2, y2])
+            all_scores.append(float(c))
+            all_cids.append(int(cid))
+
+    res_g = teacher.predict(  # type: ignore[attr-defined]
+        source=frame_bgr,
+        imgsz=1536,
+        conf=0.25,
+        iou=0.55,
+        agnostic_nms=True,
+        max_det=500,
+        device=device,
+        verbose=False,
+    )[0]
+    _collect(res_g, 0.0, 0.0)
+
+    tile_h = min(ih, int(round(0.62 * ih)))
+    tile_w = min(iw, int(round(0.56 * iw)))
+    tile_starts_x = (0, max(0, iw - tile_w))
+    tiles = [frame_bgr[0:tile_h, sx : sx + tile_w] for sx in tile_starts_x]
+    res_tiles = teacher.predict(  # type: ignore[attr-defined]
+        source=tiles,
+        imgsz=960,
+        conf=0.28,
+        iou=0.55,
+        agnostic_nms=True,
+        max_det=300,
+        device=device,
+        verbose=False,
+    )
+    for res_t, sx in zip(res_tiles, tile_starts_x, strict=True):
+        _collect(res_t, float(sx), 0.0)
+
+    if not all_boxes:
+        return []
+    boxes_np = np.asarray(all_boxes, dtype=np.float32)
+    scores_np = np.asarray(all_scores, dtype=np.float32)
+    cids_np = np.asarray(all_cids, dtype=np.int64)
+    keep = _nms_classwise(boxes_np, scores_np, cids_np, iou_thres=0.55)
+
+    out: list[tuple[int, float, float, float, float]] = []
+    for idx in keep:
+        x1, y1, x2, y2 = boxes_np[idx].tolist()
+        cw, ch = x2 - x1, y2 - y1
+        cx = (x1 + 0.5 * cw) / float(iw)
+        cy = (y1 + 0.5 * ch) / float(ih)
+        nw = cw / float(iw)
+        nh = ch / float(ih)
+        out.append((int(cids_np[idx]), cx, cy, nw, nh))
+    return out
+
+
 def label_mined_images(
     dataset_dir: Path,
     cfg: TeacherLabelConfig | None = None,
@@ -224,12 +340,110 @@ def label_mined_images(
     return report
 
 
+def export_vn_deep_train(
+    *,
+    clips_dir: Path = Path("data/prepared/vn_clips"),
+    out_dir: Path = Path("data/prepared/vn_vehicle_v2"),
+    teacher_weights: str = "models/yolo11x.pt",
+    frames_per_clip: int = 450,
+    device: str = "0",
+) -> dict[str, object]:
+    """Sample diverse frames strictly from split==train VN clips and label with YOLO11x."""
+    from traffic_vn.data_centric.hard_case_miner import _frame_phash
+    from traffic_vn.data_centric.hash_utils import cross_hamming_match, hex_hashes_to_uint8
+    from traffic_vn.schemas import ClipManifestItem
+
+    manifest_path = clips_dir / "manifest.json"
+    raw_clips = json.loads(manifest_path.read_text(encoding="utf-8"))
+    clips = [ClipManifestItem.model_validate(item) for item in raw_clips]
+    train_clips = [c for c in clips if c.split == "train"]
+    if not train_clips:
+        raise AppError(ErrorCode.CV_DATA_001, "No train clips in vn_clips/manifest.json")
+
+    images_train_dir = out_dir / "images" / "train"
+    labels_train_dir = out_dir / "labels" / "train"
+    images_train_dir.mkdir(parents=True, exist_ok=True)
+    labels_train_dir.mkdir(parents=True, exist_ok=True)
+
+    teacher = load_teacher_yolo(teacher_weights)
+    kept_phashes: list[str] = []
+    rel_paths: list[str] = []
+    cls_counts: Counter[int] = Counter()
+
+    for clip in train_clips:
+        if clip.split != "train":
+            raise AppError(ErrorCode.CV_DATA_001, f"Non-train clip guard: {clip.clip_id}")
+        vid_path = clips_dir / f"{clip.clip_id}.mp4"
+        cap = cv2.VideoCapture(str(vid_path))
+        total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 2700
+        step = max(2, total_f // max(1, frames_per_clip))
+        taken = 0
+        f_idx = 0
+        while taken < frames_per_clip:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if f_idx % step == 0:
+                ph = _frame_phash(frame)
+                is_dup = False
+                if kept_phashes:
+                    arr_ref = hex_hashes_to_uint8(kept_phashes, num_bytes=8)
+                    arr_q = hex_hashes_to_uint8([ph], num_bytes=8)
+                    if cross_hamming_match(arr_q, arr_ref, max_dist=2) is not None:
+                        is_dup = True
+                if not is_dup:
+                    rows = teacher_predict_multiscale(teacher, frame, device=device)
+                    if rows:
+                        kept_phashes.append(ph)
+                        stem = f"vn_{clip.clip_id}_{f_idx:05d}"
+                        out_img = images_train_dir / f"{stem}.jpg"
+                        save_im = (
+                            cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_AREA)
+                            if (frame.shape[1], frame.shape[0]) != (1920, 1080)
+                            else frame
+                        )
+                        cv2.imwrite(str(out_img), save_im, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                        lines = [
+                            f"{cid} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}"
+                            for cid, cx, cy, bw, bh in rows
+                        ]
+                        (labels_train_dir / f"{stem}.txt").write_text(
+                            "\n".join(lines) + "\n", encoding="utf-8"
+                        )
+                        rel_paths.append(f"./images/train/{stem}.jpg")
+                        for r in rows:
+                            cls_counts[r[0]] += 1
+                        taken += 1
+            f_idx += 1
+        cap.release()
+
+    meta: dict[str, object] = {
+        "rel_paths": rel_paths,
+        "class_counts": {CANONICAL_CLASSES[k]: int(v) for k, v in sorted(cls_counts.items())},
+    }
+    (out_dir / "vn_deep_manifest.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return meta
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run offline Teacher pseudo-labeling.")
     parser.add_argument("--dataset-dir", type=Path, default=Path("data/prepared/vn_vehicle_ft"))
     parser.add_argument("--weights", type=str, default="models/yolo11l.pt")
     parser.add_argument("--imgsz", type=int, default=1280)
+    parser.add_argument("--vn-deep-out", type=Path, default=None)
+    parser.add_argument("--vn-frames-per-clip", type=int, default=450)
+    parser.add_argument("--device", type=str, default="0")
     args = parser.parse_args(argv)
+
+    if args.vn_deep_out is not None:
+        summary = export_vn_deep_train(
+            out_dir=args.vn_deep_out,
+            teacher_weights=args.weights,
+            frames_per_clip=args.vn_frames_per_clip,
+            device=args.device,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
 
     cfg = TeacherLabelConfig(weights=args.weights, imgsz=args.imgsz)
     report = label_mined_images(args.dataset_dir, cfg)

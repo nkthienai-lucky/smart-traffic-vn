@@ -167,3 +167,62 @@ def test_kalman_batch_matches_scalar_predict_and_update_exact_parity() -> None:
         u_m_s, u_c_s = kf.update(p_m_b[idx], p_c_b[idx], meas[idx], conf=float(confs[idx]))
         assert np.allclose(u_m_b[idx], u_m_s, atol=1e-11, rtol=1e-11)
         assert np.allclose(u_c_b[idx], u_c_s, atol=1e-11, rtol=1e-11)
+
+
+def test_rust_perspective_tracker_exact_parity_with_python() -> None:
+    t_py = PerspectiveCBIoUTracker(PerspectiveTrackerConfig(use_rust_core=False))
+    t_rs = PerspectiveCBIoUTracker(PerspectiveTrackerConfig(use_rust_core=True))
+    assert t_rs._rust_core is not None
+
+    max_diff = 0.0
+    moto_ids: set[int] = set()
+    car_ids: set[int] = set()
+    for fi in range(36):
+        ts = fi * 33
+        if fi in (12, 13, 22):
+            rp = t_py.predict_only(fi, ts, (1280, 720), is_stride_skip=(fi != 22))
+            rr = t_rs.predict_only(fi, ts, (1280, 720), is_stride_skip=(fi != 22))
+        else:
+            cid_moto = 4 if fi % 5 == 0 else 0
+            cid_car = 2 if fi % 6 == 0 else 1
+            dets = [
+                _det(
+                    200.0 + fi * 4.0,
+                    320.0 + fi * 1.5,
+                    255.0 + fi * 4.0,
+                    410.0 + fi * 1.5,
+                    0.68,
+                    cid=cid_moto,
+                ),
+                _det(540.0 + fi * 3.0, 240.0, 680.0 + fi * 3.0, 350.0, 0.78, cid=cid_car),
+            ]
+            if fi >= 6:
+                # Low-conf recovery + person on top of motorbike
+                dets.append(
+                    _det(
+                        205.0 + fi * 4.0,
+                        315.0 + fi * 1.5,
+                        245.0 + fi * 4.0,
+                        380.0 + fi * 1.5,
+                        0.25,
+                        cid=5,
+                    )
+                )
+            rp = t_py.update(dets, frame_idx=fi, ts_ms=ts, frame_wh=(1280, 720))
+            rr = t_rs.update(dets, frame_idx=fi, ts_ms=ts, frame_wh=(1280, 720))
+        assert len(rp) == len(rr)
+        rp_sorted = sorted(rp, key=lambda t: t.track_id)
+        rr_sorted = sorted(rr, key=lambda t: t.track_id)
+        for a, b in zip(rp_sorted, rr_sorted, strict=True):
+            assert a.track_id == b.track_id
+            assert a.class_id == b.class_id
+            diff = max(abs(x - y) for x, y in zip(a.xyxy, b.xyxy, strict=True))
+            max_diff = max(max_diff, diff)
+            if a.class_id in (0, 4):
+                moto_ids.add(a.track_id)
+            elif a.class_id in (1, 2, 3):
+                car_ids.add(a.track_id)
+    assert max_diff < 1e-10
+    # Cross-class compatible recovery should keep single stable ID across {0,4} and {1,2,3}
+    assert len(moto_ids) == 1
+    assert len(car_ids) == 1

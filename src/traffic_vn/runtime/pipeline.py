@@ -20,6 +20,7 @@ from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES
 from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
 from traffic_vn.errors import ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, get_logger
+from traffic_vn.lpr.async_worker import AsyncLprWorker
 from traffic_vn.lpr.lpd_onnx_adapter import OnnxLpdPoseDetector
 from traffic_vn.lpr.ocr_onnx_adapter import OnnxPlateOcr
 from traffic_vn.lpr.pipeline import LprCascade
@@ -347,6 +348,7 @@ class EdgeTrafficPipeline:
         self.lpd: OnnxLpdPoseDetector | None = None
         self.ocr: OnnxPlateOcr | None = None
         self.lpr_cascade: LprCascade | None = None
+        self._async_lpr: AsyncLprWorker | None = None
         if profile.enable_lpr:
             lpd_runner = create_tensor_runner(
                 resolved_models["lpd"][0], resolved_models["lpd"][1], hard_cap=3_000_000
@@ -368,7 +370,12 @@ class EdgeTrafficPipeline:
                 cam_id=self._cam_cfg.camera_id,
                 logger=self._logger,
             )
-            lpr_desc = f"|lpd={lpd_runner.backend_name}|ocr={ocr_runner.backend_name}"
+            if profile.async_lpr:
+                self._async_lpr = AsyncLprWorker(self.lpr_cascade)
+            lpr_async_tag = "|lpr_async=1" if self._async_lpr is not None else ""
+            lpr_desc = (
+                f"|lpd={lpd_runner.backend_name}|ocr={ocr_runner.backend_name}{lpr_async_tag}"
+            )
         else:
             lpr_desc = "|lpr=disabled"
 
@@ -464,6 +471,10 @@ class EdgeTrafficPipeline:
 
         if self.lpr_cascade is None:
             plate_states: dict[int, TrackPlateState] = {}
+        elif self._async_lpr is not None:
+            if did_detect or not self._profile.run_lpr_on_detect_only:
+                self._async_lpr.submit(frame_bgr, tracks, frame_idx=frame_idx)
+            plate_states = self._async_lpr.latest_states()
         elif did_detect or not self._profile.run_lpr_on_detect_only:
             plate_states = self.lpr_cascade.process_frame(frame_bgr, tracks, frame_idx=frame_idx)
         else:
@@ -552,6 +563,11 @@ class EdgeTrafficPipeline:
 
         return (analytics, snap)
 
+    def close(self) -> None:
+        """Stop background workers cleanly so cascade metrics are safe to summarize."""
+        if self._async_lpr is not None:
+            self._async_lpr.close()
+
     def build_summary(self, *, frames_processed: int) -> dict[str, Any]:
         """Compute aggregate performance metrics across the full run."""
         warm = self._latencies_ms[15:] if len(self._latencies_ms) > 15 else self._latencies_ms
@@ -637,6 +653,7 @@ def run_edge_pipeline_on_source(
                 if on_frame is not None:
                     on_frame(res, snap)
     finally:
+        pipeline.close()
         if rerun_sink is not None:
             rerun_sink.close()
         if owns_store:
