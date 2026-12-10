@@ -26,9 +26,16 @@ def _build_lpd_box_view(src_dir: Path, view_dir: Path) -> Path:
 
     for split in ("train", "val"):
         src_imgs = (src_dir / "images" / split).resolve()
-        dst_imgs_parent = tmp_dir / "images"
-        dst_imgs_parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(src_imgs, dst_imgs_parent / split, target_is_directory=True)
+        dst_img_dir = tmp_dir / "images" / split
+        dst_img_dir.mkdir(parents=True, exist_ok=True)
+        for img_file in sorted(src_imgs.iterdir()):
+            if not img_file.is_file():
+                continue
+            dst_file = dst_img_dir / img_file.name
+            try:
+                os.link(img_file, dst_file)
+            except OSError:
+                shutil.copy2(img_file, dst_file)
 
         src_lbl_dir = src_dir / "labels" / split
         dst_lbl_dir = tmp_dir / "labels" / split
