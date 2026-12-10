@@ -1,0 +1,51 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# Datasets & raw/prepared video media (never commit large datasets or videos)
+data/
+*.mp4
+*.mov
+*.MOV
+*.avi
+*.mkv
+*.webm
+
+# Model weights, ONNX, TensorRT engines & calibration caches
+models/
+runs/
+*.pt
+*.pth
+*.onnx
+*.engine
+*.calib
+*.xml
+*.bin
+
+# Benchmark replay artifacts & Rerun logs
+*.rrd
+eval/results/*.mp4
+
+# Secrets & Kaggle / Drive credentials
+.kaggle/
+*.env
+.env*
+secret*
+credentials*.json
+token*.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

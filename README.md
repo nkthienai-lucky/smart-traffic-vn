@@ -1,0 +1,98 @@
+# Smart-Traffic-VN
+
+**All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal Voting, Homography Speed & Data-Centric CV**
+
+> **Trạng thái:** `M0 Complete — Architecture, PRD, Dataset Inventory & ADRs (M1 Pending)`  
+> Dự án thứ hai (**Project 2**) trong không gian [`AI-Engineer-CV`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap), triển khai theo mô hình **Independent Polyrepo** nằm ngang hàng với [`edge-mtmc-tracker`](https://github.com/nkthienai-lucky/edge-mtmc-tracker) (`M0–M7 Complete`).
+
+**`smart-traffic-vn`** giải quyết trực diện các bài toán đặc thù của **giao thông đường phố Việt Nam** trên phần cứng **Edge giới hạn tài nguyên**:
+1. **All-Nano Edge Cascade (`<= 3M` tham số mỗi model):** Toàn bộ pipeline từ phát hiện phương tiện, phát hiện 4 góc biển số đến đọc ký tự OCR đều sử dụng kiến trúc **Nano**, tối ưu chạy mượt cả trên **Edge GPU** (`RTX 5060` / `Jetson` qua `TensorRT FP16/INT8`) lẫn **Edge CPU / NPU** (`ONNX Runtime` / `OpenVINO` + Adaptive Detect Stride + Motion Gate).
+2. **Xe máy mật độ cao & góc camera xiên (`10–15 FPS`):** Fine-tune Data-Centric trên video giao thông Việt Nam thực tế (`VID_2107`, `VID_1908`) kết hợp **Perspective-Aware Tracking (`C-BIoU + NSA Kalman`)** bù biến dạng phối cảnh theo chiều sâu ảnh.
+3. **LPR 4 góc + Biển số 1 dòng / 2 dòng (`LpD` / `LpV`) + Temporal Voting:** Dự đoán 4 điểm góc biển số để nắn phẳng phối cảnh (*Perspective Rectification*), đọc bằng OCR Nano siêu nhẹ và tổng hợp đa khung hình có trọng số chất lượng kèm kiểm tra ngữ pháp biển số Việt Nam.
+4. **Đo tốc độ Homography & Chống báo động giả:** Quy chiếu điểm chân xe xuống mặt đường thực tế, lọc nhiễu vùng xa, đếm lưu lượng đa làn và phát hiện vi phạm.
+5. **Data-Centric Active Learning & Proxy Metrics:** Khai thác các ca khó từ video thực tế không có nhãn GT đầy đủ, kiểm soát chặt *zero session/frame leakage*.
+
+---
+
+## Kiến trúc tổng quan (All-Nano Edge + Data-Centric Loop)
+
+```mermaid
+flowchart LR
+    subgraph EDGE["Online Edge Pipeline (Profile A: GPU NVDEC+TRT | Profile B: CPU/NPU ONNX/OpenVINO)"]
+        INGEST["MediaMTX RTSP / Clip Reader"] --> GATE["Motion Gate & Adaptive Stride"]
+        GATE --> DET["Nano Vehicle Detector (YOLO11n / DEIMv2-Nano)"]
+        DET --> TRK["Perspective-Aware Tracker (C-BIoU + NSA Kalman)"]
+        TRK --> LAZY["Lazy Best-Zone LPR Trigger"]
+        LAZY -->|"Quality Crop + Cooldown"| LPD["Nano 4-Corner LPD (LpD 1-line / LpV 2-line)"]
+        LPD --> WARP["4-Corner Perspective Warp + 2-Line Split"]
+        WARP --> OCR["Nano LPR OCR (CCT-XS / CRNN-Nano)"]
+        OCR --> VOTE["Temporal Voting + VN Plate Regex"]
+        TRK --> HOMO["Homography Speed & Lane/Violation Rules"]
+        VOTE --> API["FastAPI REST/WS + Live UI / Rerun .rrd"]
+        HOMO --> API
+    end
+
+    subgraph DATACENTRIC["Offline Data-Centric Loop (M1–M3)"]
+        RAW["Google Drive VID_2107 / VID_1908 + Kaggle LPD/LPR/Vehicles"] --> AUDIT["QA + Hard-Case Miner (Disagreement / Track Break)"]
+        AUDIT --> LABEL["Semi-Auto Labeling & Session-Split Registry"]
+        LABEL --> FT["Fine-Tune Nano Models (Ablation Gate)"]
+        FT -.-> DET
+        FT -.-> LPD
+        FT -.-> OCR
+    end
+```
+
+---
+
+## Nguồn Dataset thực tế (Đã kiểm kê tại M0)
+
+| Nhóm dữ liệu | Nguồn xác nhận | Quy mô & Đặc điểm | Mục đích & Chính sách |
+|---|---|---|---|
+| **Video Giao thông VN (`VID_2107`)** | Google Drive Folder [`1XxIQckKnaxcQdNUlHv9-rkbWO4J6BZ9m`](https://drive.google.com/drive/folders/1XxIQckKnaxcQdNUlHv9-rkbWO4J6BZ9m) | 3 file `.mp4` (`20260721_101121.mp4` `5.7 GB`, `105650.mp4` `4.3 GB`, `113031.mp4` `4.3 GB` — tổng `14.3 GB`) | Fine-tune / Active Learning / Proxy Metrics / Live Demo (chia train/val/test theo **session/thời gian**, tải chọn lọc & cắt clip) |
+| **Video Giao thông VN (`VID_1908`)** | Google Drive Folder [`1XUkgvEYWAj1IF3E6KHsvA9007_v01Ihc`](https://drive.google.com/drive/folders/1XUkgvEYWAj1IF3E6KHsvA9007_v01Ihc) | 4 file (`20260819_100801.mp4` `5.8 GB`, `104500.mp4` `5.6 GB`, `4K_..._IMG_0577.MOV` `2.0 GB`, `HD_..._IMG_0578.MOV` `1.1 GB` — tổng `14.5 GB`) | Khởi đầu nhanh M1 bằng `HD_..._IMG_0578.MOV` (`1.1 GB`) & `4K_..._IMG_0577.MOV` (`2.0 GB`); tách hold-out benchmark không trùng session |
+| **VN License Plate Detection (`LPD`)** | Kaggle [`duydieunguyen/licenseplates`](https://www.kaggle.com/datasets/duydieunguyen/licenseplates) | `~5,000` ảnh (`~1.01 GB`), nhãn Polygon 4 góc: `LpD` (1 dòng `~3,510`), `LpV` (2 dòng `~1,625`), chia 70/30 | Train & eval Nano 4-Corner LPD *(License Kaggle ghi `Unknown` → gắn nhãn `research/benchmark-only`, không phân phối lại weights thương mại nếu chưa rõ nguồn)* |
+| **VN License Plate OCR (`LPR`)** | Kaggle [`wirqhuy/vietnamese-license-plate-ocr`](https://www.kaggle.com/datasets/wirqhuy/vietnamese-license-plate-ocr) | `10.97 MB`, License **`MIT`** | Train & eval Nano LPR OCR (Single-frame Exact Match / CER) và seed ngữ cảnh cho Temporal Voting |
+| **VN Vehicle Detection (Crawl bổ sung)** | Kaggle (`Vietnamese Vehicles`, `Traffic Violation`, v.v.) + Local `VisDrone2019-MOT` | Crawl & lọc license/taxonomy ở **M1** | Chuẩn hóa 6 lớp chuẩn (`motorbike`, `car`, `bus`, `truck`, `bicycle`, `person`); `VisDrone2019-MOT` dùng làm anchor benchmark SCT (`TrackEval`) |
+
+*(Chi tiết từng File ID, chính sách tải chọn lọc và chuẩn hóa xem tại [docs/03-DATASETS-AND-BENCHMARKS.md](./docs/03-DATASETS-AND-BENCHMARKS.md).)*
+
+---
+
+## Lộ trình Quickstart dự kiến (Triển khai từ M1–M5)
+
+> *Lưu ý: Repo đang ở trạng thái **`M0` (Documentation & Architecture Complete)**; mã nguồn Python `src/`, `eval/`, `ops/` sẽ được dựng tuần tự từ `M1` trở đi theo đúng lộ trình.*
+
+```bash
+# M1 (Sắp tới): Tạo môi trường uv ghim Python 3.12 (tương thích RTX 5060 sm_120)
+uv sync --python 3.12
+
+# M1: Tải video mẫu HD từ VID_1908 và crawl/tải dataset LPD + LPR trên Kaggle
+.venv/bin/python -m traffic_vn.data_centric.fetch_datasets --profile m1-smoke
+
+# M2–M3: Fine-tune Nano Vehicle Detector, Nano 4-Corner LPD & Nano LPR OCR
+.venv/bin/python -m traffic_vn.data_centric.train --stage all-nano
+
+# M4–M5: Chạy Edge Pipeline (GPU TRT FP16 hoặc CPU/NPU ONNX/OpenVINO)
+.venv/bin/python -m traffic_vn.runtime.run --config configs/edge_nano_gpu.yaml
+```
+
+---
+
+## Mục lục tài liệu dự án
+
+| Tài liệu | Nội dung chính |
+|---|---|
+| **[STATUS.md](./STATUS.md)** | Tiến độ milestone `M0–M6` và **Benchmark Ledger** (tuyệt đối chỉ ghi số đo thật từ script sau khi chạy) |
+| **[LESSONS.md](./LESSONS.md)** | Bài học kỹ thuật kế thừa (`Pre-Code Research`) tách riêng khỏi nhật ký sự cố thực thi (`Post-Execution Incidents`) |
+| **[01 — PRD & Scope](./docs/01-PRD-AND-SCOPE.md)** | Bài toán giao thông VN, Personas, Goals/Non-Goals, KPIs định lượng & lộ trình `M0–M6` |
+| **[02 — System Architecture](./docs/02-ARCHITECTURE.md)** | Kiến trúc **All-Nano Edge Cascade** (GPU TRT & CPU/NPU OpenVINO/ONNX) + Data-Centric Active Learning loop |
+| **[03 — Datasets & Benchmarks](./docs/03-DATASETS-AND-BENCHMARKS.md)** | Kiểm kê `VID_2107`/`VID_1908` Drive IDs, Kaggle LPD/LPR/Vehicles, chống rò rỉ dữ liệu & VN Proxy Metrics |
+| **[04 — Algorithms & Nano Models](./docs/04-ALGORITHMS-AND-NANO-MODELS.md)** | Thiết kế toán học & mô hình: `YOLO11n`/`DEIMv2-Nano`, Perspective `C-BIoU + NSA Kalman`, 4-Corner LPD + Warp, `CCT-XS`/`CRNN-Nano` + Temporal Voting, Homography Speed |
+| **[05 — Edge Optimization & Error Conventions](./docs/05-EDGE-OPTIMIZATION-AND-ERROR-CONVENTIONS.md)** | Tối ưu GPU (`TRT FP16/INT8`) vs CPU/NPU (`ONNX/OpenVINO` + Adaptive Stride), mã lỗi `CV_*`, JSON log & Runbooks |
+
+### Architecture Decision Records (ADRs)
+
+- **[ADR-001](./docs/adr/ADR-001-all-nano-edge-cascade-and-lazy-lpr.md):** Ràng buộc **All-Nano Edge Cascade**, Lazy Best-Zone LPR Trigger và chiến lược chạy CPU/NPU
+- **[ADR-002](./docs/adr/ADR-002-4corner-plate-rectification-and-temporal-voting.md):** 4-Corner Plate Rectification (`LpD`/`LpV`) + OCR Temporal Voting + VN Regex Grammar
+- **[ADR-003](./docs/adr/ADR-003-data-centric-active-learning-and-proxy-metrics.md):** Quy trình Data-Centric Active Learning, chống rò rỉ theo session và VN Traffic Proxy Metrics
+- **[ADR-004](./docs/adr/ADR-004-license-boundary-and-standalone-repo.md):** Ranh giới bản quyền (`AGPL-3.0` / Kaggle `Unknown` vs `MIT`/`Apache-2.0`), không Monolith VMS & chuẩn bị tách `cv-edge-sdk`
