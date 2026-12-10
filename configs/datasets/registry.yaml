@@ -3,6 +3,7 @@ datasets:
   - name: vid_1908
     source_type: google_drive
     source_id: 1XUkgvEYWAj1IF3E6KHsvA9007_v01Ihc
+    access: public
     license: Internal Field Video (User Provided)
     usage_scope: internal-benchmark-and-active-learning
     split_policy: session-boundary (file_id / >= 600s temporal gap)
@@ -10,6 +11,7 @@ datasets:
   - name: vid_2107
     source_type: google_drive
     source_id: 1XxIQckKnaxcQdNUlHv9-rkbWO4J6BZ9m
+    access: public
     license: Internal Field Video (User Provided)
     usage_scope: internal-benchmark-and-active-learning
     split_policy: session-boundary (file_id / >= 600s temporal gap)

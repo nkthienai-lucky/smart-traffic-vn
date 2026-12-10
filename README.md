@@ -90,7 +90,8 @@ uv sync --python 3.12 --extra gpu
 | **[03 — Datasets & Benchmarks](./docs/03-DATASETS-AND-BENCHMARKS.md)** | Kiểm kê `VID_2107`/`VID_1908` Drive IDs, Kaggle LPD/LPR/Vehicles, chống rò rỉ dữ liệu & VN Proxy Metrics |
 | **[04 — Algorithms & Nano Models](./docs/04-ALGORITHMS-AND-NANO-MODELS.md)** | Thiết kế toán học & mô hình: `YOLO11n`/`DEIMv2-Nano`, Perspective `C-BIoU + NSA Kalman`, 4-Corner LPD + Warp, `CCT-XS`/`CRNN-Nano` + Temporal Voting, Homography Speed |
 | **[05 — Edge Optimization & Error Conventions](./docs/05-EDGE-OPTIMIZATION-AND-ERROR-CONVENTIONS.md)** | Tối ưu GPU (`TRT FP16/INT8`) vs CPU/NPU (`ONNX/OpenVINO` + Adaptive Stride), mã lỗi `CV_*`, JSON log & Runbooks |
-| **[M1 Spec — Env, Data QA & Nano Baseline](./docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md)** | Đặc tả triển khai chi tiết Milestone `M1` (đã audit): `uv` `3.12`, Drive/Kaggle QA, `BaseDetector`, `BaselineByteTrack`, `Proxy Metrics` & `VisDrone B0` |
+| **[M1 Spec — Env, Data QA & Nano Baseline](./docs/superpowers/specs/2026-12-10-m1-env-data-qa-and-nano-baseline-design.md)** | Đặc tả triển khai chi tiết Milestone `M1` (đã hoàn thành): `uv` `3.12`, Drive/Kaggle QA, `BaseDetector`, `BaselineByteTrack`, `Proxy Metrics` & `VisDrone B0` |
+| **[M2 Spec — Data-Centric FT & Perspective Tracker](./docs/superpowers/specs/2026-12-10-m2-data-centric-nano-ft-and-perspective-tracker-design.md)** | Đặc tả triển khai Milestone `M2` (đã audit): Public Drive HTTP ingest, `Hard-Case Miner`, Teacher-Student `YOLO11n` FT (`E1`), `Apache-2.0` ONNX contract & `Perspective C-BIoU + NSA` |
 
 ### Architecture Decision Records (ADRs)
 
