@@ -117,23 +117,47 @@ def sanitize_raw_detections(
     frame_id: int | None = None,
 ) -> list[Detection]:
     """Convert raw backend arrays into validated Detection objects, logging CV_TRACK_001."""
+    n = len(boxes_xyxy)
+    if n == 0:
+        return []
+
+    boxes = np.asarray(boxes_xyxy, dtype=np.float64)
+    conf_arr = np.asarray(confs, dtype=np.float64)
+    cid_arr = np.asarray(class_ids, dtype=np.int64)
+    fw = float(frame_w)
+    fh = float(frame_h)
+
+    finite_mask = np.all(np.isfinite(boxes), axis=1) & np.isfinite(conf_arr)
+    cls_ok = (cid_arr >= 0) & (cid_arr <= 5)
+    conf_ok = (conf_arr >= 0.0) & (conf_arr <= 1.0)
+    cx1 = np.clip(boxes[:, 0], 0.0, fw)
+    cy1 = np.clip(boxes[:, 1], 0.0, fh)
+    cx2 = np.clip(boxes[:, 2], 0.0, fw)
+    cy2 = np.clip(boxes[:, 3], 0.0, fh)
+    geom_ok = (cx1 < cx2) & (cy1 < cy2)
+    keep_mask = finite_mask & cls_ok & conf_ok & geom_ok
+
+    invalid_count = int(n - int(np.count_nonzero(keep_mask)))
     valid: list[Detection] = []
-    invalid_count = 0
-    for box, conf, cid in zip(boxes_xyxy, confs, class_ids, strict=True):
-        built = _clip_and_build(
-            float(box[0]),
-            float(box[1]),
-            float(box[2]),
-            float(box[3]),
-            float(conf),
-            int(cid),
-            frame_w,
-            frame_h,
+    for x1, y1, x2, y2, c, cid_raw in zip(
+        cx1[keep_mask].tolist(),
+        cy1[keep_mask].tolist(),
+        cx2[keep_mask].tolist(),
+        cy2[keep_mask].tolist(),
+        conf_arr[keep_mask].tolist(),
+        cid_arr[keep_mask].tolist(),
+        strict=True,
+    ):
+        cid: CanonicalClassId = cid_raw
+        cname: CanonicalClassName = CANONICAL_CLASSES[cid_raw]  # type: ignore[assignment]
+        valid.append(
+            Detection.model_construct(
+                xyxy=(float(x1), float(y1), float(x2), float(y2)),
+                conf=float(c),
+                class_id=cid,
+                class_name=cname,
+            )
         )
-        if built is None:
-            invalid_count += 1
-        else:
-            valid.append(built)
 
     if invalid_count > 0 and logger is not None:
         logger.warning(
@@ -186,52 +210,82 @@ def postprocess_traffic_detections(
         return []
 
     sorted_dets = sorted(detections, key=lambda d: d.conf, reverse=True)
-    kept: list[Detection] = []
-    for cand in sorted_dets:
-        c_cid = int(cand.class_id)
+    n = len(sorted_dets)
+    boxes = np.asarray([d.xyxy for d in sorted_dets], dtype=np.float64)
+    cids = [int(d.class_id) for d in sorted_dets]
+
+    ix1 = np.maximum(boxes[:, None, 0], boxes[None, :, 0])
+    iy1 = np.maximum(boxes[:, None, 1], boxes[None, :, 1])
+    ix2 = np.minimum(boxes[:, None, 2], boxes[None, :, 2])
+    iy2 = np.minimum(boxes[:, None, 3], boxes[None, :, 3])
+    inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+    areas = np.maximum(1e-6, (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]))
+    union = np.maximum(1e-6, areas[:, None] + areas[None, :] - inter)
+    min_area = np.maximum(1e-6, np.minimum(areas[:, None], areas[None, :]))
+    iou_mat = (inter / union).tolist()
+    iomin_mat = (inter / min_area).tolist()
+
+    kept_idx: list[int] = []
+    for i in range(n):
+        c_cid = cids[i]
+        c_is_veh = c_cid in _VEHICLE_CLASSES
+        iou_row = iou_mat[i]
+        iomin_row = iomin_mat[i]
         suppressed = False
-        for existing in kept:
-            e_cid = int(existing.class_id)
-            iou, iomin = box_iou_and_iomin(cand.xyxy, existing.xyxy)
+        for j in kept_idx:
+            iou = iou_row[j]
+            if iou == 0.0:
+                continue
+            e_cid = cids[j]
             if c_cid == e_cid:
                 if iou >= same_class_iou_thres or (
-                    iou >= nested_iou_thres and iomin >= nested_iomin_thres
+                    iou >= nested_iou_thres and iomin_row[j] >= nested_iomin_thres
                 ):
                     suppressed = True
                     break
             elif (
-                c_cid in _VEHICLE_CLASSES
+                c_is_veh
                 and e_cid in _VEHICLE_CLASSES
                 and (
                     iou >= cross_vehicle_iou_thres
-                    or (iou >= cross_vehicle_nested_iou and iomin >= cross_vehicle_nested_iomin)
+                    or (
+                        iou >= cross_vehicle_nested_iou
+                        and iomin_row[j] >= cross_vehicle_nested_iomin
+                    )
                 )
             ):
                 suppressed = True
                 break
         if not suppressed:
-            kept.append(cand)
+            kept_idx.append(i)
 
     if not suppress_riders:
-        return kept
+        return [sorted_dets[i] for i in kept_idx]
 
-    bikes = [d for d in kept if int(d.class_id) in _BIKE_CLASSES and d.conf >= rider_min_bike_conf]
-    if not bikes:
-        return kept
+    bike_indices = [
+        j
+        for j in kept_idx
+        if cids[j] in _BIKE_CLASSES and sorted_dets[j].conf >= rider_min_bike_conf
+    ]
+    if not bike_indices:
+        return [sorted_dets[i] for i in kept_idx]
 
     final_dets: list[Detection] = []
-    for det in kept:
-        if int(det.class_id) != 5:
+    for i in kept_idx:
+        det = sorted_dets[i]
+        if cids[i] != 5:
             final_dets.append(det)
             continue
         p_cx = 0.5 * (det.xyxy[0] + det.xyxy[2])
         p_w = max(1.0, det.xyxy[2] - det.xyxy[0])
         p_y2 = det.xyxy[3]
         is_rider = False
-        for bike in bikes:
-            iou, iomin = box_iou_and_iomin(det.xyxy, bike.xyxy)
-            if iou < 0.20 and iomin < 0.45:
+        iou_row = iou_mat[i]
+        iomin_row = iomin_mat[i]
+        for j in bike_indices:
+            if iou_row[j] < 0.20 and iomin_row[j] < 0.45:
                 continue
+            bike = sorted_dets[j]
             m_cx = 0.5 * (bike.xyxy[0] + bike.xyxy[2])
             m_w = max(1.0, bike.xyxy[2] - bike.xyxy[0])
             m_h = max(1.0, bike.xyxy[3] - bike.xyxy[1])

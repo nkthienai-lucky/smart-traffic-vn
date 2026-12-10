@@ -258,11 +258,20 @@ class OnnxNanoDetector:
         for _ in range(max(1, iters)):
             self.predict(dummy)
 
-    def _preprocess(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, float, float, float]:
+    def _preprocess_blob(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, float, float, float]:
         padded, scale, pad_l, pad_t = letterbox_square(frame_bgr, new_shape=self._imgsz)
-        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-        chw = np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0
-        return chw, scale, pad_l, pad_t
+        blob = cv2.dnn.blobFromImage(
+            padded,
+            scalefactor=1.0 / 255.0,
+            size=padded.shape[1::-1],
+            swapRB=True,
+            crop=False,
+        )
+        return blob, scale, pad_l, pad_t
+
+    def _preprocess(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, float, float, float]:
+        blob, scale, pad_l, pad_t = self._preprocess_blob(frame_bgr)
+        return blob[0], scale, pad_l, pad_t
 
     def predict(self, frame_bgr: np.ndarray) -> list[Detection]:
         """Run single-frame inference."""
@@ -278,11 +287,14 @@ class OnnxNanoDetector:
 
         outputs: list[list[Detection]] = []
         if static_bs == 1 or len(frames_bgr) == 1:
+            fast_fn = getattr(self._runner, "infer_bgr_letterbox", None)
             for frame in frames_bgr:
                 h, w = frame.shape[:2]
-                chw, scale, pad_l, pad_t = self._preprocess(frame)
-                batch = np.expand_dims(chw, axis=0)
-                raw = self._runner.infer(batch)
+                if callable(fast_fn):
+                    raw, scale, pad_l, pad_t = fast_fn(frame, imgsz=self._imgsz)
+                else:
+                    batch, scale, pad_l, pad_t = self._preprocess_blob(frame)
+                    raw = self._runner.infer(batch)
                 decoded = decode_yolo_onnx_output(
                     raw[0],
                     orig_wh=(w, h),

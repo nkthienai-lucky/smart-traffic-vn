@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 
 import numpy as np
 
 from traffic_vn.analytics.homography import HomographyProjector
 from traffic_vn.schemas import SpeedConfig, SpeedSample, TrackState
+
+
+def _fast_median_1d(arr: np.ndarray) -> float:
+    """Linear-time median of a non-empty 1D array without np.median ureduce overhead."""
+    n = int(arr.shape[0])
+    if n == 1:
+        return float(arr[0])
+    mid = n // 2
+    if n % 2 == 1:
+        return float(np.partition(arr, mid)[mid])
+    part = np.partition(arr, (mid - 1, mid))
+    return 0.5 * (float(part[mid - 1]) + float(part[mid]))
 
 
 class SlidingWindowSpeedEstimator:
@@ -33,7 +46,7 @@ class SlidingWindowSpeedEstimator:
         )
 
         if track.time_since_update > 0:
-            return SpeedSample(
+            return SpeedSample.model_construct(
                 track_id=tid,
                 frame_idx=track.frame_idx,
                 ts_ms=ts_ms,
@@ -45,7 +58,7 @@ class SlidingWindowSpeedEstimator:
             )
 
         if reject_reason is not None or world_xy is None:
-            return SpeedSample(
+            return SpeedSample.model_construct(
                 track_id=tid,
                 frame_idx=track.frame_idx,
                 ts_ms=ts_ms,
@@ -83,7 +96,7 @@ class SlidingWindowSpeedEstimator:
     ) -> SpeedSample:
         min_win_ms = self._cfg.min_window_sec * 1000.0
         if len(hist) < self._cfg.min_samples or (hist[-1][0] - hist[0][0]) < min_win_ms:
-            return SpeedSample(
+            return SpeedSample.model_construct(
                 track_id=tid,
                 frame_idx=track.frame_idx,
                 ts_ms=track.ts_ms,
@@ -111,7 +124,7 @@ class SlidingWindowSpeedEstimator:
             vy = dy[valid] / dt_s
             finite_mask = np.isfinite(vx) & np.isfinite(vy)
             if not bool(np.any(finite_mask)):
-                return SpeedSample(
+                return SpeedSample.model_construct(
                     track_id=tid,
                     frame_idx=track.frame_idx,
                     ts_ms=track.ts_ms,
@@ -121,13 +134,13 @@ class SlidingWindowSpeedEstimator:
                     speed_kmh=None,
                     rejected_reason="implausible_speed",
                 )
-            med_vx = float(np.median(vx[finite_mask]))
-            med_vy = float(np.median(vy[finite_mask]))
-            median_kmh = float(np.hypot(med_vx, med_vy) * 3.6)
+            med_vx = _fast_median_1d(vx[finite_mask])
+            med_vy = _fast_median_1d(vy[finite_mask])
+            median_kmh = math.hypot(med_vx, med_vy) * 3.6
         else:
             dt_ms = float(t_arr[-1] - t_arr[0])
             if dt_ms <= 0.0:
-                return SpeedSample(
+                return SpeedSample.model_construct(
                     track_id=tid,
                     frame_idx=track.frame_idx,
                     ts_ms=track.ts_ms,
@@ -137,10 +150,10 @@ class SlidingWindowSpeedEstimator:
                     speed_kmh=None,
                     rejected_reason="insufficient_window",
                 )
-            dist_m = float(np.hypot(x_arr[-1] - x_arr[0], y_arr[-1] - y_arr[0]))
+            dist_m = math.hypot(float(x_arr[-1] - x_arr[0]), float(y_arr[-1] - y_arr[0]))
             median_kmh = (dist_m / (dt_ms / 1000.0)) * 3.6
-        if not np.isfinite(median_kmh) or median_kmh > float(self._cfg.max_plausible_kmh):
-            return SpeedSample(
+        if not math.isfinite(median_kmh) or median_kmh > float(self._cfg.max_plausible_kmh):
+            return SpeedSample.model_construct(
                 track_id=tid,
                 frame_idx=track.frame_idx,
                 ts_ms=track.ts_ms,
@@ -151,7 +164,7 @@ class SlidingWindowSpeedEstimator:
                 rejected_reason="implausible_speed",
             )
 
-        return SpeedSample(
+        return SpeedSample.model_construct(
             track_id=tid,
             frame_idx=track.frame_idx,
             ts_ms=track.ts_ms,

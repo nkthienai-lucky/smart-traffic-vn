@@ -127,3 +127,43 @@ def test_perspective_tracker_blocks_nested_duplicate_spawn() -> None:
     for f in range(5):
         out = trk.update([outer, inner], frame_idx=f, ts_ms=f * 33, frame_wh=(1280, 720))
     assert len(out) == 1
+
+
+def test_kalman_batch_matches_scalar_predict_and_update_exact_parity() -> None:
+    kf = ScaleProportionalKalman()
+    raw_zs = [
+        np.array([120.0, 220.0, 48.0, 82.0]),
+        np.array([640.0, 380.0, 140.0, 95.0]),
+        np.array([980.0, 110.0, 1.1, 1.2]),
+        np.array([310.0, 500.0, 32.0, 44.0]),
+    ]
+    means_list: list[np.ndarray] = []
+    covs_list: list[np.ndarray] = []
+    for idx, z in enumerate(raw_zs):
+        m, c = kf.initiate(z)
+        m[4:] = np.array([2.5 - idx, -1.2 + 0.5 * idx, -1.8, -0.4])
+        means_list.append(m)
+        covs_list.append(c)
+
+    lost = np.array([False, True, True, False], dtype=bool)
+    p_m_b, p_c_b = kf.predict_batch(np.stack(means_list), np.stack(covs_list), lost)
+    for idx, (m, c, is_l) in enumerate(zip(means_list, covs_list, lost.tolist(), strict=True)):
+        p_m_s, p_c_s = kf.predict(m, c, is_lost=is_l)
+        assert np.allclose(p_m_b[idx], p_m_s, atol=1e-11, rtol=1e-11)
+        assert np.allclose(p_c_b[idx], p_c_s, atol=1e-11, rtol=1e-11)
+
+    meas = np.array(
+        [
+            [123.0, 219.0, 49.0, 81.0],
+            [642.0, 381.0, 138.0, 96.0],
+            [979.0, 111.0, 1.0, 1.0],
+            [312.0, 498.0, 33.0, 45.0],
+        ],
+        dtype=np.float64,
+    )
+    confs = np.array([0.92, 0.35, 0.65, 0.12], dtype=np.float64)
+    u_m_b, u_c_b = kf.update_batch(p_m_b, p_c_b, meas, confs)
+    for idx in range(len(raw_zs)):
+        u_m_s, u_c_s = kf.update(p_m_b[idx], p_c_b[idx], meas[idx], conf=float(confs[idx]))
+        assert np.allclose(u_m_b[idx], u_m_s, atol=1e-11, rtol=1e-11)
+        assert np.allclose(u_c_b[idx], u_c_s, atol=1e-11, rtol=1e-11)

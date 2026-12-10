@@ -75,7 +75,7 @@ class ScaleProportionalKalman:
     def config(self) -> KalmanConfig:
         return self._config
 
-    def _state_cov_diag(
+    def _state_cov_diag_vec(
         self,
         w: float,
         h: float,
@@ -99,7 +99,17 @@ class ScaleProportionalKalman:
             ],
             dtype=np.float64,
         )
-        return np.diag(std * std)
+        return std * std
+
+    def _state_cov_diag(
+        self,
+        w: float,
+        h: float,
+        *,
+        pos_scale: float,
+        vel_scale: float,
+    ) -> np.ndarray:
+        return np.diag(self._state_cov_diag_vec(w, h, pos_scale=pos_scale, vel_scale=vel_scale))
 
     def initiate(self, z_xc_yc_w_h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         z_arr = np.asarray(z_xc_yc_w_h, dtype=np.float64)
@@ -127,7 +137,7 @@ class ScaleProportionalKalman:
             if coasting_velocity_damping is None
             else float(coasting_velocity_damping)
         )
-        q_mat = self._state_cov_diag(
+        q_vec = self._state_cov_diag_vec(
             float(mean_arr[2]),
             float(mean_arr[3]),
             pos_scale=1.0,
@@ -137,8 +147,29 @@ class ScaleProportionalKalman:
         if is_lost:
             x_in[6] *= damping
             x_in[7] *= damping
-        x_pred = _clamp_state_dimensions(_F @ x_in)
-        p_pred = _symmetrize(_F @ cov_arr @ _F.T + q_mat)
+        x_pred = np.empty(8, dtype=np.float64)
+        x_pred[:4] = x_in[:4] + x_in[4:]
+        x_pred[4:] = x_in[4:]
+        if x_pred[2] <= _MIN_BOX_SIZE:
+            x_pred[2] = _MIN_BOX_SIZE
+            if x_pred[6] < 0.0:
+                x_pred[6] = 0.0
+        if x_pred[3] <= _MIN_BOX_SIZE:
+            x_pred[3] = _MIN_BOX_SIZE
+            if x_pred[7] < 0.0:
+                x_pred[7] = 0.0
+
+        p00 = cov_arr[:4, :4]
+        p01 = cov_arr[:4, 4:]
+        p10 = cov_arr[4:, :4]
+        p11 = cov_arr[4:, 4:]
+        p_raw = np.empty((8, 8), dtype=np.float64)
+        p_raw[:4, :4] = p00 + p01 + p10 + p11
+        p_raw[:4, 4:] = p01 + p11
+        p_raw[4:, :4] = p10 + p11
+        p_raw[4:, 4:] = p11
+        p_raw.flat[::9] += q_vec
+        p_pred = _symmetrize(p_raw)
         return x_pred, p_pred
 
     def update(
@@ -171,15 +202,137 @@ class ScaleProportionalKalman:
         if cfg.use_nsa_kalman:
             c = min(1.0, max(_MIN_NSA_CONF, conf_val))
             alpha = min(cfg.nsa_alpha_max, max(cfg.nsa_alpha_min, (1.0 - c) / c))
-            r_mat = np.diag(alpha * r_diag)
+            r_eff = alpha * r_diag
         else:
-            r_mat = np.diag(r_diag)
+            r_eff = r_diag
 
-        s_mat = _H @ cov_arr @ _H.T + r_mat
-        k_mat = _solve_kalman_gain(s_mat, _H @ cov_arr.T)
-        x_post = _clamp_state_dimensions(mean_arr + k_mat @ (z_arr - (_H @ mean_arr)))
-        i_kh = _I8 - (k_mat @ _H)
-        p_post = _symmetrize(i_kh @ cov_arr @ i_kh.T + k_mat @ r_mat @ k_mat.T)
+        s_mat = cov_arr[:4, :4].copy()
+        s_mat.flat[::5] += r_eff
+        k_mat = _solve_kalman_gain(s_mat, cov_arr[:, :4].T)
+        x_post = _clamp_state_dimensions(mean_arr + k_mat @ (z_arr - mean_arr[:4]))
+        t_mat = cov_arr - k_mat @ cov_arr[:4, :]
+        p_post = _symmetrize(t_mat - t_mat[:, :4] @ k_mat.T + (k_mat * r_eff) @ k_mat.T)
+        return x_post, p_post
+
+    def predict_batch(
+        self,
+        means: np.ndarray,
+        covs: np.ndarray,
+        is_lost: np.ndarray,
+        *,
+        coasting_velocity_damping: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Vectorized batch prediction for (N, 8) means and (N, 8, 8) covariances."""
+        n = int(means.shape[0])
+        if n == 0:
+            return means.copy(), covs.copy()
+        cfg = self._config
+        damping = (
+            cfg.coasting_velocity_damping
+            if coasting_velocity_damping is None
+            else float(coasting_velocity_damping)
+        )
+        x_in = means.astype(np.float64, copy=True)
+        if bool(np.any(is_lost)):
+            lost_mask = np.asarray(is_lost, dtype=bool)
+            x_in[lost_mask, 6] *= damping
+            x_in[lost_mask, 7] *= damping
+
+        x_pred = np.empty_like(x_in)
+        x_pred[:, :4] = x_in[:, :4] + x_in[:, 4:]
+        x_pred[:, 4:] = x_in[:, 4:]
+        w_low = x_pred[:, 2] <= _MIN_BOX_SIZE
+        if bool(np.any(w_low)):
+            x_pred[w_low, 2] = _MIN_BOX_SIZE
+            x_pred[w_low, 6] = np.maximum(0.0, x_pred[w_low, 6])
+        h_low = x_pred[:, 3] <= _MIN_BOX_SIZE
+        if bool(np.any(h_low)):
+            x_pred[h_low, 3] = _MIN_BOX_SIZE
+            x_pred[h_low, 7] = np.maximum(0.0, x_pred[h_low, 7])
+
+        w_safe = np.maximum(means[:, 2], _MIN_BOX_SIZE)
+        h_safe = np.maximum(means[:, 3], _MIN_BOX_SIZE)
+        q_diag = np.empty((n, 8), dtype=np.float64)
+        q_diag[:, 0] = (cfg.sigma_qp * w_safe) ** 2
+        q_diag[:, 1] = (cfg.sigma_qp * h_safe) ** 2
+        q_diag[:, 2] = (cfg.sigma_qs * w_safe) ** 2
+        q_diag[:, 3] = (cfg.sigma_qs * h_safe) ** 2
+        q_diag[:, 4] = (cfg.sigma_qv * w_safe) ** 2
+        q_diag[:, 5] = (cfg.sigma_qv * h_safe) ** 2
+        q_diag[:, 6] = (cfg.sigma_qvs * w_safe) ** 2
+        q_diag[:, 7] = (cfg.sigma_qvs * h_safe) ** 2
+
+        p00 = covs[:, :4, :4]
+        p01 = covs[:, :4, 4:]
+        p10 = covs[:, 4:, :4]
+        p11 = covs[:, 4:, 4:]
+        p_raw = np.empty((n, 8, 8), dtype=np.float64)
+        p_raw[:, :4, :4] = p00 + p01 + p10 + p11
+        p_raw[:, :4, 4:] = p01 + p11
+        p_raw[:, 4:, :4] = p10 + p11
+        p_raw[:, 4:, 4:] = p11
+        idx = np.arange(8)
+        p_raw[:, idx, idx] += q_diag
+        p_pred = 0.5 * (p_raw + np.swapaxes(p_raw, 1, 2))
+        return x_pred, p_pred
+
+    def update_batch(
+        self,
+        means: np.ndarray,
+        covs: np.ndarray,
+        zs: np.ndarray,
+        confs: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Vectorized batch Kalman update for (K, 8), (K, 8, 8), (K, 4), and (K,) confs."""
+        k = int(means.shape[0])
+        if k == 0:
+            return means.copy(), covs.copy()
+        cfg = self._config
+        w_prior = np.maximum(means[:, 2], _MIN_BOX_SIZE)
+        h_prior = np.maximum(means[:, 3], _MIN_BOX_SIZE)
+        r_eff = np.empty((k, 4), dtype=np.float64)
+        r_eff[:, 0] = (cfg.sigma_p * w_prior) ** 2
+        r_eff[:, 1] = (cfg.sigma_p * h_prior) ** 2
+        r_eff[:, 2] = (cfg.sigma_s * w_prior) ** 2
+        r_eff[:, 3] = (cfg.sigma_s * h_prior) ** 2
+
+        if cfg.use_nsa_kalman:
+            c_safe = np.where(np.isfinite(confs), confs, 1.0)
+            c_clip = np.clip(c_safe, _MIN_NSA_CONF, 1.0)
+            alpha = np.clip((1.0 - c_clip) / c_clip, cfg.nsa_alpha_min, cfg.nsa_alpha_max)
+            r_eff *= alpha[:, None]
+
+        s_mat = covs[:, :4, :4].copy()
+        idx4 = np.arange(4)
+        s_mat[:, idx4, idx4] += r_eff
+        rhs = np.swapaxes(covs[:, :, :4], 1, 2)  # (K, 4, 8)
+        try:
+            sol = np.linalg.solve(np.swapaxes(s_mat, 1, 2), rhs)
+            k_mats = np.swapaxes(sol, 1, 2)
+        except np.linalg.LinAlgError:
+            k_mats = np.empty((k, 8, 4), dtype=np.float64)
+            for i in range(k):
+                k_mats[i] = _solve_kalman_gain(s_mat[i], rhs[i])
+
+        innov = zs - means[:, :4]  # (K, 4)
+        x_post = means + np.einsum("kij,kj->ki", k_mats, innov)
+        w_low = x_post[:, 2] <= _MIN_BOX_SIZE
+        if bool(np.any(w_low)):
+            x_post[w_low, 2] = _MIN_BOX_SIZE
+            x_post[w_low, 6] = np.maximum(0.0, x_post[w_low, 6])
+        h_low = x_post[:, 3] <= _MIN_BOX_SIZE
+        if bool(np.any(h_low)):
+            x_post[h_low, 3] = _MIN_BOX_SIZE
+            x_post[h_low, 7] = np.maximum(0.0, x_post[h_low, 7])
+
+        t_mat = covs - np.matmul(k_mats, covs[:, :4, :])
+        k_r = k_mats * r_eff[:, None, :]
+        p_raw = (
+            t_mat
+            - np.matmul(t_mat[:, :, :4], np.swapaxes(k_mats, 1, 2))
+            + np.matmul(k_r, np.swapaxes(k_mats, 1, 2))
+        )
+        p_post = 0.5 * (p_raw + np.swapaxes(p_raw, 1, 2))
         return x_post, p_post
 
     @staticmethod

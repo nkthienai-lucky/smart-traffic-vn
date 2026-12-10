@@ -173,6 +173,41 @@ class PerspectiveCBIoUTracker:
         if trk.hits >= self._cfg.min_consecutive_frames:
             trk.confirmed = True
 
+    def _apply_match_updates_batch(
+        self,
+        tracks_pool: list[_Tracklet],
+        dets_pool: list[Detection],
+        matches: list[tuple[int, int]],
+    ) -> None:
+        if not matches:
+            return
+        if len(matches) == 1:
+            ti, di = matches[0]
+            self._apply_match_update(tracks_pool[ti], dets_pool[di])
+            return
+        sel_trks = [tracks_pool[ti] for ti, _ in matches]
+        sel_dets = [dets_pool[di] for _, di in matches]
+        means = np.stack([t.mean for t in sel_trks], axis=0)
+        covs = np.stack([t.cov for t in sel_trks], axis=0)
+        d_boxes = np.asarray([d.xyxy for d in sel_dets], dtype=np.float64)
+        zs = np.empty((len(matches), 4), dtype=np.float64)
+        zs[:, 0] = 0.5 * (d_boxes[:, 0] + d_boxes[:, 2])
+        zs[:, 1] = 0.5 * (d_boxes[:, 1] + d_boxes[:, 3])
+        zs[:, 2] = d_boxes[:, 2] - d_boxes[:, 0]
+        zs[:, 3] = d_boxes[:, 3] - d_boxes[:, 1]
+        confs = np.asarray([d.conf for d in sel_dets], dtype=np.float64)
+        new_means, new_covs = self._kf.update_batch(means, covs, zs, confs)
+        min_cons = self._cfg.min_consecutive_frames
+        for idx, (trk, det) in enumerate(zip(sel_trks, sel_dets, strict=True)):
+            trk.mean = new_means[idx]
+            trk.cov = new_covs[idx]
+            trk.last_obs_xy = (float(zs[idx, 0]), float(zs[idx, 1]))
+            trk.conf = det.conf
+            trk.hits += 1
+            trk.time_since_update = 0
+            if trk.hits >= min_cons:
+                trk.confirmed = True
+
     def _emit_active(
         self,
         frame_idx: int,
@@ -185,7 +220,7 @@ class PerspectiveCBIoUTracker:
                 if not trk.confirmed or trk.time_since_update > 0:
                     continue
                 states.append(
-                    TrackState(
+                    TrackState.model_construct(
                         track_id=trk.track_id,
                         frame_idx=frame_idx,
                         ts_ms=ts_ms,
@@ -220,7 +255,7 @@ class PerspectiveCBIoUTracker:
                     kept.append(trk)
                     if trk.confirmed and trk.time_since_update == 0:
                         states.append(
-                            TrackState(
+                            TrackState.model_construct(
                                 track_id=trk.track_id,
                                 frame_idx=frame_idx,
                                 ts_ms=ts_ms,
@@ -234,7 +269,7 @@ class PerspectiveCBIoUTracker:
                 elif trk.confirmed and trk.time_since_update <= self.lost_track_buffer_frames:
                     kept.append(trk)
                     states.append(
-                        TrackState(
+                        TrackState.model_construct(
                             track_id=trk.track_id,
                             frame_idx=frame_idx,
                             ts_ms=ts_ms,
@@ -264,7 +299,20 @@ class PerspectiveCBIoUTracker:
 
         for cid, cls_dets in dets_by_cls.items():
             tracks = self._tracks_by_cls[cid]
-            for trk in tracks:
+            if not tracks and not cls_dets:
+                continue
+            if len(tracks) >= 2:
+                means_b = np.stack([t.mean for t in tracks], axis=0)
+                covs_b = np.stack([t.cov for t in tracks], axis=0)
+                lost_b = np.asarray([t.time_since_update > 0 for t in tracks], dtype=bool)
+                p_means, p_covs = self._kf.predict_batch(means_b, covs_b, lost_b)
+                for idx, trk in enumerate(tracks):
+                    trk.mean = p_means[idx]
+                    trk.cov = p_covs[idx]
+                    trk.age_frames += 1
+                    trk.time_since_update += 1
+            elif len(tracks) == 1:
+                trk = tracks[0]
                 trk.mean, trk.cov = self._kf.predict(
                     trk.mean, trk.cov, is_lost=(trk.time_since_update > 0)
                 )
@@ -275,119 +323,95 @@ class PerspectiveCBIoUTracker:
             low_dets = [d for d in cls_dets if self._cfg.conf_low <= d.conf < self._cfg.high_conf]
 
             # Before matching, time_since_update == 1 means active on previous frame; > 1 means lost
-            confirmed_active = [t for t in tracks if t.confirmed and t.time_since_update == 1]
-            lost_tracks = [t for t in tracks if t.confirmed and t.time_since_update > 1]
-            tentative_pool = [t for t in tracks if not t.confirmed]
+            confirmed_active: list[_Tracklet] = []
+            lost_tracks: list[_Tracklet] = []
+            tentative_pool: list[_Tracklet] = []
+            pred_box_by_id: dict[int, tuple[float, float, float, float]] = {}
+            for t in tracks:
+                pred_box_by_id[t.track_id] = ScaleProportionalKalman.mean_to_xyxy(t.mean, frame_wh)
+                if t.confirmed:
+                    if t.time_since_update == 1:
+                        confirmed_active.append(t)
+                    else:
+                        lost_tracks.append(t)
+                else:
+                    tentative_pool.append(t)
 
             # Stage 1: tight high-conf matching on active confirmed tracks
-            s1_t_boxes = (
-                np.asarray(
-                    [
-                        ScaleProportionalKalman.mean_to_xyxy(t.mean, frame_wh)
-                        for t in confirmed_active
-                    ],
-                    dtype=np.float64,
+            if confirmed_active and high_dets:
+                s1_t_boxes = np.asarray(
+                    [pred_box_by_id[t.track_id] for t in confirmed_active], dtype=np.float64
                 )
-                if confirmed_active
-                else np.empty((0, 4), dtype=np.float64)
-            )
-            s1_d_boxes = (
-                np.asarray([d.xyxy for d in high_dets], dtype=np.float64)
-                if high_dets
-                else np.empty((0, 4), dtype=np.float64)
-            )
-            m1, rem_act_s1, rem_high_s1 = linear_match(
-                s1_t_boxes,
-                s1_d_boxes,
-                beta_a=self._cfg.beta_1,
-                min_biou=self._cfg.min_biou_s1,
-                size_ratio_max=self._cfg.size_ratio_max,
-            )
-            for ti, di in m1:
-                self._apply_match_update(confirmed_active[ti], high_dets[di])
+                s1_d_boxes = np.asarray([d.xyxy for d in high_dets], dtype=np.float64)
+                m1, rem_act_s1, rem_high_s1 = linear_match(
+                    s1_t_boxes,
+                    s1_d_boxes,
+                    beta_a=self._cfg.beta_1,
+                    min_biou=self._cfg.min_biou_s1,
+                    size_ratio_max=self._cfg.size_ratio_max,
+                )
+                self._apply_match_updates_batch(confirmed_active, high_dets, m1)
+            else:
+                rem_act_s1 = list(range(len(confirmed_active)))
+                rem_high_s1 = list(range(len(high_dets)))
 
             # Stage 2: fast-motion & lost recovery on remaining high-conf dets via beta_2(y)
             s2_tracks = [confirmed_active[i] for i in rem_act_s1] + lost_tracks
             s2_dets = [high_dets[j] for j in rem_high_s1]
-            s2_t_boxes = (
-                np.asarray(
-                    [ScaleProportionalKalman.mean_to_xyxy(t.mean, frame_wh) for t in s2_tracks],
-                    dtype=np.float64,
+            if s2_tracks and s2_dets:
+                s2_t_boxes = np.asarray(
+                    [pred_box_by_id[t.track_id] for t in s2_tracks], dtype=np.float64
                 )
-                if s2_tracks
-                else np.empty((0, 4), dtype=np.float64)
-            )
-            s2_d_boxes = (
-                np.asarray([d.xyxy for d in s2_dets], dtype=np.float64)
-                if s2_dets
-                else np.empty((0, 4), dtype=np.float64)
-            )
-            m2, rem_s2_t, rem_high_s2 = linear_match(
-                s2_t_boxes,
-                s2_d_boxes,
-                beta_a=self._perspective_betas(s2_t_boxes, frame_wh),
-                beta_b=self._perspective_betas(s2_d_boxes, frame_wh),
-                min_biou=self._cfg.min_biou_s2,
-                size_ratio_max=self._cfg.size_ratio_max,
-                extra_disallow_mask=self._direction_disallow_mask(s2_tracks, s2_dets),
-            )
-            for ti, di in m2:
-                self._apply_match_update(s2_tracks[ti], s2_dets[di])
+                s2_d_boxes = np.asarray([d.xyxy for d in s2_dets], dtype=np.float64)
+                m2, rem_s2_t, rem_high_s2 = linear_match(
+                    s2_t_boxes,
+                    s2_d_boxes,
+                    beta_a=self._perspective_betas(s2_t_boxes, frame_wh),
+                    beta_b=self._perspective_betas(s2_d_boxes, frame_wh),
+                    min_biou=self._cfg.min_biou_s2,
+                    size_ratio_max=self._cfg.size_ratio_max,
+                    extra_disallow_mask=self._direction_disallow_mask(s2_tracks, s2_dets),
+                )
+                self._apply_match_updates_batch(s2_tracks, s2_dets, m2)
+            else:
+                rem_s2_t = list(range(len(s2_tracks)))
+                rem_high_s2 = list(range(len(s2_dets)))
 
             # Stage 3: low-conf association on still-unmatched recently active confirmed tracks
             s3_tracks = [s2_tracks[i] for i in rem_s2_t if s2_tracks[i].time_since_update <= 2]
-            s3_t_boxes = (
-                np.asarray(
-                    [ScaleProportionalKalman.mean_to_xyxy(t.mean, frame_wh) for t in s3_tracks],
-                    dtype=np.float64,
+            if s3_tracks and low_dets:
+                s3_t_boxes = np.asarray(
+                    [pred_box_by_id[t.track_id] for t in s3_tracks], dtype=np.float64
                 )
-                if s3_tracks
-                else np.empty((0, 4), dtype=np.float64)
-            )
-            s3_d_boxes = (
-                np.asarray([d.xyxy for d in low_dets], dtype=np.float64)
-                if low_dets
-                else np.empty((0, 4), dtype=np.float64)
-            )
-            m3, _, _ = linear_match(
-                s3_t_boxes,
-                s3_d_boxes,
-                beta_a=self._perspective_betas(s3_t_boxes, frame_wh),
-                beta_b=self._perspective_betas(s3_d_boxes, frame_wh),
-                min_biou=self._cfg.min_biou_s3,
-                size_ratio_max=self._cfg.size_ratio_max,
-                extra_disallow_mask=self._direction_disallow_mask(s3_tracks, low_dets),
-            )
-            for ti, di in m3:
-                self._apply_match_update(s3_tracks[ti], low_dets[di])
+                s3_d_boxes = np.asarray([d.xyxy for d in low_dets], dtype=np.float64)
+                m3, _, _ = linear_match(
+                    s3_t_boxes,
+                    s3_d_boxes,
+                    beta_a=self._perspective_betas(s3_t_boxes, frame_wh),
+                    beta_b=self._perspective_betas(s3_d_boxes, frame_wh),
+                    min_biou=self._cfg.min_biou_s3,
+                    size_ratio_max=self._cfg.size_ratio_max,
+                    extra_disallow_mask=self._direction_disallow_mask(s3_tracks, low_dets),
+                )
+                self._apply_match_updates_batch(s3_tracks, low_dets, m3)
 
             # Stage 4: tentative tracks vs remaining high-conf detections + spawn
             rem_high_dets = [s2_dets[j] for j in rem_high_s2]
-            s4_t_boxes = (
-                np.asarray(
-                    [
-                        ScaleProportionalKalman.mean_to_xyxy(t.mean, frame_wh)
-                        for t in tentative_pool
-                    ],
-                    dtype=np.float64,
+            if tentative_pool and rem_high_dets:
+                s4_t_boxes = np.asarray(
+                    [pred_box_by_id[t.track_id] for t in tentative_pool], dtype=np.float64
                 )
-                if tentative_pool
-                else np.empty((0, 4), dtype=np.float64)
-            )
-            s4_d_boxes = (
-                np.asarray([d.xyxy for d in rem_high_dets], dtype=np.float64)
-                if rem_high_dets
-                else np.empty((0, 4), dtype=np.float64)
-            )
-            m4, _, spawn_idx = linear_match(
-                s4_t_boxes,
-                s4_d_boxes,
-                beta_a=self._cfg.beta_1,
-                min_biou=self._cfg.min_biou_s1,
-                size_ratio_max=self._cfg.size_ratio_max,
-            )
-            for ti, di in m4:
-                self._apply_match_update(tentative_pool[ti], rem_high_dets[di])
+                s4_d_boxes = np.asarray([d.xyxy for d in rem_high_dets], dtype=np.float64)
+                m4, _, spawn_idx = linear_match(
+                    s4_t_boxes,
+                    s4_d_boxes,
+                    beta_a=self._cfg.beta_1,
+                    min_biou=self._cfg.min_biou_s1,
+                    size_ratio_max=self._cfg.size_ratio_max,
+                )
+                self._apply_match_updates_batch(tentative_pool, rem_high_dets, m4)
+            else:
+                spawn_idx = list(range(len(rem_high_dets)))
 
             next_tracks: list[_Tracklet] = []
             for trk in confirmed_active + lost_tracks:
@@ -409,20 +433,41 @@ class PerspectiveCBIoUTracker:
             )
             kept_confirmed_boxes: list[tuple[float, float, float, float]] = []
             suppressed_idx: set[int] = set()
-            for idx, _trk, box in active_confirmed:
-                dup = False
-                for kept_box in kept_confirmed_boxes:
-                    iou, iomin = box_iou_and_iomin(box, kept_box)
-                    if iou >= self._cfg.dup_track_iou_thres or (
-                        iou >= self._cfg.dup_track_nested_iou
-                        and iomin >= self._cfg.dup_track_nested_iomin
-                    ):
-                        dup = True
-                        break
-                if dup:
-                    suppressed_idx.add(idx)
-                else:
-                    kept_confirmed_boxes.append(box)
+            n_ac = len(active_confirmed)
+            if n_ac >= 2:
+                ac_boxes = np.asarray([b for _, _, b in active_confirmed], dtype=np.float64)
+                ix1 = np.maximum(ac_boxes[:, None, 0], ac_boxes[None, :, 0])
+                iy1 = np.maximum(ac_boxes[:, None, 1], ac_boxes[None, :, 1])
+                ix2 = np.minimum(ac_boxes[:, None, 2], ac_boxes[None, :, 2])
+                iy2 = np.minimum(ac_boxes[:, None, 3], ac_boxes[None, :, 3])
+                inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+                areas = np.maximum(
+                    1e-6, (ac_boxes[:, 2] - ac_boxes[:, 0]) * (ac_boxes[:, 3] - ac_boxes[:, 1])
+                )
+                union = np.maximum(1e-6, areas[:, None] + areas[None, :] - inter)
+                min_area = np.maximum(1e-6, np.minimum(areas[:, None], areas[None, :]))
+                iou_ac = (inter / union).tolist()
+                iomin_ac = (inter / min_area).tolist()
+                kept_ac_pos: list[int] = []
+                dup_t = self._cfg.dup_track_iou_thres
+                nest_iou = self._cfg.dup_track_nested_iou
+                nest_iomin = self._cfg.dup_track_nested_iomin
+                for i_ac in range(n_ac):
+                    iou_r = iou_ac[i_ac]
+                    iomin_r = iomin_ac[i_ac]
+                    dup = False
+                    for j_ac in kept_ac_pos:
+                        iou_v = iou_r[j_ac]
+                        if iou_v >= dup_t or (iou_v >= nest_iou and iomin_r[j_ac] >= nest_iomin):
+                            dup = True
+                            break
+                    if dup:
+                        suppressed_idx.add(active_confirmed[i_ac][0])
+                    else:
+                        kept_ac_pos.append(i_ac)
+                        kept_confirmed_boxes.append(active_confirmed[i_ac][2])
+            elif n_ac == 1:
+                kept_confirmed_boxes.append(active_confirmed[0][2])
             if suppressed_idx:
                 next_tracks = [t for i, t in enumerate(next_tracks) if i not in suppressed_idx]
 

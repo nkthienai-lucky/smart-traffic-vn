@@ -117,15 +117,17 @@ def test_fastapi_rest_ws_and_503_handling(tmp_path: Path) -> None:
 
     dash_resp = client.get("/")
     assert dash_resp.status_code == 200
-    assert "Confirmed VN Plates" not in dash_resp.text
-    assert "plates-body" not in dash_resp.text
-    assert "k-plt" not in dash_resp.text
+    assert '<img id="hud"' in dash_resp.text
+    for removed_el in ("Confirmed VN Plates", "plates-body", "vio-body", "flow-json", "k-plt"):
+        assert removed_el not in dash_resp.text
     h = client.get("/health")
     assert h.status_code == 200 and h.json()["db_mode"].lower() == "wal"
     assert client.get("/api/v1/telemetry").json()["items"][0]["camera_id"] == "cam_unit"
     assert "totals" in client.get("/api/v1/flow").json()
-    assert "items" in client.get("/api/v1/plates").json()
-    assert "items" in client.get("/api/v1/violations").json()
+    plates_resp = client.get("/api/v1/plates")
+    assert plates_resp.status_code == 200 and "items" in plates_resp.json()
+    vios_resp = client.get("/api/v1/violations")
+    assert vios_resp.status_code == 200 and "items" in vios_resp.json()
 
     with client.websocket_connect("/ws/live") as ws:
         msg = ws.receive_json()
@@ -337,3 +339,10 @@ def test_live_frame_hub_lazy_b64_and_mjpeg_stream_endpoint(tmp_path: Path) -> No
         assert b"\xff\xd8" in resp.content and b"\xff\xd9" in resp.content
     finally:
         store.close()
+
+
+def test_edge_profile_config_accepts_enable_lpr_false() -> None:
+    cfg = load_edge_profile(_REPO_ROOT / "configs/edge_nano_gpu.yaml")
+    assert cfg.enable_lpr is True
+    no_lpr = cfg.model_copy(update={"enable_lpr": False})
+    assert no_lpr.enable_lpr is False

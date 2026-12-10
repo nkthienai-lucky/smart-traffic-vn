@@ -23,98 +23,108 @@ _DASHBOARD_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>smart-traffic-vn — Edge Live Dashboard</title>
 <style>
-  :root { --bg: #0f172a; --card: #1e293b; --fg: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; }
-  body {
-    margin: 0; font-family: ui-sans-serif, system-ui, sans-serif;
+  :root { --bg: #020617; --card: #0f172a; --fg: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    font-family: ui-sans-serif, system-ui, sans-serif;
     background: var(--bg); color: var(--fg);
   }
   header {
-    padding: 14px 24px; background: #020617; border-bottom: 1px solid #334155;
-    display: flex; justify-content: space-between; align-items: center;
+    height: 44px; padding: 0 12px; background: var(--card); border-bottom: 1px solid #1e293b;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; overflow: hidden;
   }
-  .grid {
-    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 12px; padding: 16px 24px;
+  .brand { display: flex; align-items: center; gap: 8px; font-size: 0.86rem; white-space: nowrap; }
+  #profile-badge { color: var(--accent); font-size: 0.78rem; font-weight: 600; }
+  .kpis { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+  .chip {
+    display: flex; align-items: baseline; gap: 5px; padding: 3px 8px;
+    background: #1e293b; border: 1px solid #334155; border-radius: 999px; white-space: nowrap;
   }
-  @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, 1fr); } }
-  .card { background: var(--card); border: 1px solid #334155; border-radius: 10px; padding: 14px; }
-  .kpi-val { font-size: 1.5rem; font-weight: 700; color: var(--accent); margin-top: 4px; }
-  .kpi-lbl { font-size: 0.78rem; text-transform: uppercase; color: var(--muted); }
-  .main { display: grid; grid-template-columns: 1.85fr 1fr; gap: 16px; padding: 0 24px 24px; }
-  @media (max-width: 900px) { .main { grid-template-columns: 1fr; } }
-  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-  th, td { padding: 8px; text-align: left; border-bottom: 1px solid #334155; }
-  th { color: var(--muted); font-weight: 600; }
+  .chip-lbl {
+    font-size: 0.66rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.02em;
+  }
+  .chip-val {
+    font-size: 0.84rem; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums;
+  }
+  main {
+    width: 100vw; height: calc(100vh - 44px); padding: 4px;
+    display: flex; align-items: center; justify-content: center; background: var(--bg);
+  }
   img#hud {
-    width: 100%; border-radius: 8px; background: #020617;
-    min-height: 240px; object-fit: contain;
-  }
-  pre {
-    background: #020617; padding: 10px; border-radius: 8px;
-    overflow-x: auto; font-size: 0.8rem;
+    width: 100%; height: 100%; object-fit: contain; border-radius: 6px; background: var(--bg);
   }
 </style>
 </head>
 <body>
 <header>
-  <div><strong>smart-traffic-vn</strong> · All-Nano Edge Analytics</div>
-  <div id="profile-badge" style="color:#38bdf8;font-size:0.9rem;">connecting...</div>
+  <div class="brand">
+    <strong>smart-traffic-vn</strong>
+    <span style="color:#475569;">·</span>
+    <span style="color:#cbd5e1;">Detection &amp; Tracking</span>
+    <span id="profile-badge">connecting...</span>
+  </div>
+  <div class="kpis">
+    <div class="chip">
+      <span class="chip-lbl">FPS</span><span class="chip-val" id="k-fps">-</span>
+    </div>
+    <div class="chip">
+      <span class="chip-lbl">P95</span><span class="chip-val" id="k-p95">-</span>
+    </div>
+    <div class="chip">
+      <span class="chip-lbl">Tracks</span><span class="chip-val" id="k-trk">-</span>
+    </div>
+    <div class="chip">
+      <span class="chip-lbl">Flow</span><span class="chip-val" id="k-flw">0</span>
+    </div>
+    <div class="chip">
+      <span class="chip-lbl">Vio</span><span class="chip-val" id="k-vio">0</span>
+    </div>
+    <div class="chip">
+      <span class="chip-lbl">Mem</span><span class="chip-val" id="k-mem">-</span>
+    </div>
+  </div>
 </header>
-<section class="grid">
-  <div class="card"><div class="kpi-lbl">Effective FPS</div>
-    <div class="kpi-val" id="k-fps">-</div></div>
-  <div class="card"><div class="kpi-lbl">Latency P95 (ms)</div>
-    <div class="kpi-val" id="k-p95">-</div></div>
-  <div class="card"><div class="kpi-lbl">Active Tracks</div>
-    <div class="kpi-val" id="k-trk">-</div></div>
-  <div class="card"><div class="kpi-lbl">Violations</div>
-    <div class="kpi-val" id="k-vio">-</div></div>
-  <div class="card"><div class="kpi-lbl">Peak RSS / VRAM</div>
-    <div class="kpi-val" id="k-mem">-</div></div>
-</section>
-<section class="main">
-  <div class="card">
-    <div class="kpi-lbl" style="margin-bottom:8px;">Live HUD Preview — Detection & Tracking</div>
-    <img id="hud" src="/api/v1/stream.mjpeg" alt="Live HUD frame waiting..." />
-  </div>
-  <div class="card">
-    <div class="kpi-lbl" style="margin-bottom:6px;">Bidirectional Flow Totals</div>
-    <pre id="flow-json">{}</pre>
-    <div class="kpi-lbl" style="margin:14px 0 8px;">Recent Violations</div>
-    <table>
-      <thead><tr><th>Type</th><th>Class</th><th>Speed</th></tr></thead>
-      <tbody id="vio-body"></tbody>
-    </table>
-  </div>
-</section>
+<main>
+  <img id="hud" src="/api/v1/stream.mjpeg" alt="Live HUD frame waiting..." />
+</main>
 <script>
+function sumFlowTotals(totals) {
+  let total = 0;
+  for (const line of Object.values(totals || {})) {
+    for (const dirMap of Object.values(line || {})) {
+      for (const cnt of Object.values(dirMap || {})) {
+        total += Number(cnt || 0);
+      }
+    }
+  }
+  return total;
+}
+let lastVramMb = 0;
+function applyTelemetry(t) {
+  if (!t) return;
+  document.getElementById('profile-badge').textContent = t.profile_name + ' (' + t.backend + ')';
+  document.getElementById('k-fps').textContent = t.effective_fps;
+  document.getElementById('k-p95').textContent = t.latency_p95_ms + ' ms';
+  document.getElementById('k-trk').textContent = t.active_tracks;
+  document.getElementById('k-vio').textContent = t.total_violations;
+  if (Number(t.peak_vram_mb || 0) > 0) lastVramMb = Number(t.peak_vram_mb);
+  document.getElementById('k-mem').textContent =
+    Math.round(t.peak_rss_mb) + ' / ' + Math.round(lastVramMb) + ' MB';
+}
 async function refreshTables() {
   try {
-    const [tel, fl, vi] = await Promise.all([
+    const [tel, fl] = await Promise.all([
       fetch('/api/v1/telemetry?limit=1').then(r => r.json()),
       fetch('/api/v1/flow?limit=20').then(r => r.json()),
-      fetch('/api/v1/violations?limit=15').then(r => r.json()),
     ]);
     if (tel.items && tel.items.length > 0) {
-      const t = tel.items[0];
-      const badge = t.profile_name + ' (' + t.backend + ')';
-      document.getElementById('profile-badge').textContent = badge;
-      document.getElementById('k-fps').textContent = t.effective_fps;
-      document.getElementById('k-p95').textContent = t.latency_p95_ms;
-      document.getElementById('k-trk').textContent = t.active_tracks;
-      document.getElementById('k-vio').textContent = t.total_violations;
-      const mem = Math.round(t.peak_rss_mb) + ' / ' + Math.round(t.peak_vram_mb) + ' MB';
-      document.getElementById('k-mem').textContent = mem;
+      applyTelemetry(tel.items[0]);
     }
-    document.getElementById('flow-json').textContent = JSON.stringify(fl.totals || {}, null, 2);
-    document.getElementById('vio-body').innerHTML = (vi.items || []).map(v => {
-      const spd = v.speed_kmh ? v.speed_kmh.toFixed(1) : '-';
-      return '<tr><td>' + v.violation_type + '</td><td>' + v.class_name +
-        '</td><td>' + spd + '</td></tr>';
-    }).join('');
+    document.getElementById('k-flw').textContent = sumFlowTotals(fl.totals);
   } catch (e) {}
 }
-setInterval(refreshTables, 2000);
+setInterval(refreshTables, 1500);
 refreshTables();
 try {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -125,18 +135,10 @@ try {
       document.getElementById('hud').src = 'data:image/jpeg;base64,' + msg.frame_jpeg_b64;
     }
     if (msg.telemetry) {
-      const t = msg.telemetry;
-      const badge = t.profile_name + ' (' + t.backend + ')';
-      document.getElementById('profile-badge').textContent = badge;
-      document.getElementById('k-fps').textContent = t.effective_fps;
-      document.getElementById('k-p95').textContent = t.latency_p95_ms;
-      document.getElementById('k-trk').textContent = t.active_tracks;
-      document.getElementById('k-vio').textContent = t.total_violations;
-      document.getElementById('k-mem').textContent =
-        Math.round(t.peak_rss_mb) + ' / ' + Math.round(t.peak_vram_mb) + ' MB';
+      applyTelemetry(msg.telemetry);
     }
     if (msg.flow_totals) {
-      document.getElementById('flow-json').textContent = JSON.stringify(msg.flow_totals, null, 2);
+      document.getElementById('k-flw').textContent = sumFlowTotals(msg.flow_totals);
     }
   };
 } catch (e) {}

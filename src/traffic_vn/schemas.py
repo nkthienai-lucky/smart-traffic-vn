@@ -653,6 +653,7 @@ class EdgeProfileConfig(_StrictModel):
     target_width: PositiveInt | None = None
     target_height: PositiveInt | None = None
     detect_stride: PositiveInt = 1
+    enable_lpr: bool = True
     run_lpr_on_detect_only: bool = True
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
     camera_config_path: str = Field(min_length=1)

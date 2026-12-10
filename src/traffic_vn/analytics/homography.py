@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -216,6 +217,15 @@ class HomographyProjector:
             )
 
         self._h = h_mat
+        self._h00 = float(h_mat[0, 0])
+        self._h01 = float(h_mat[0, 1])
+        self._h02 = float(h_mat[0, 2])
+        self._h10 = float(h_mat[1, 0])
+        self._h11 = float(h_mat[1, 1])
+        self._h12 = float(h_mat[1, 2])
+        self._h20 = float(h_mat[2, 0])
+        self._h21 = float(h_mat[2, 1])
+        self._h22 = float(h_mat[2, 2])
         self.cond_norm = cond_norm
         self.reproj_rmse_m = reproj_rmse
         self._speed_roi_px: list[tuple[float, float]] = [
@@ -236,35 +246,35 @@ class HomographyProjector:
 
     def pixel_to_world(self, u: float, v: float) -> Point2D | None:
         """Project pixel (u, v) to ground plane (X_m, Y_m) or None if behind horizon."""
-        h = self._h
-        w_prime = float(h[2, 0] * u + h[2, 1] * v + h[2, 2])
-        if not np.isfinite(w_prime) or w_prime <= _MIN_DEPTH_EPS:
+        w_prime = self._h20 * u + self._h21 * v + self._h22
+        if not math.isfinite(w_prime) or w_prime <= _MIN_DEPTH_EPS:
             return None
-        x_m = float((h[0, 0] * u + h[0, 1] * v + h[0, 2]) / w_prime)
-        y_m = float((h[1, 0] * u + h[1, 1] * v + h[1, 2]) / w_prime)
-        if not (np.isfinite(x_m) and np.isfinite(y_m)):
+        inv_w = 1.0 / w_prime
+        x_m = (self._h00 * u + self._h01 * v + self._h02) * inv_w
+        y_m = (self._h10 * u + self._h11 * v + self._h12) * inv_w
+        if not (math.isfinite(x_m) and math.isfinite(y_m)):
             return None
         return (x_m, y_m)
 
     def local_meters_per_pixel(self, u: float, v: float) -> float | None:
         """Compute worst-case local scale (m / active-frame-px) via Jacobian spectral norm."""
-        h = self._h
-        w_prime = float(h[2, 0] * u + h[2, 1] * v + h[2, 2])
-        if not np.isfinite(w_prime) or w_prime <= _MIN_DEPTH_EPS:
+        w_prime = self._h20 * u + self._h21 * v + self._h22
+        if not math.isfinite(w_prime) or w_prime <= _MIN_DEPTH_EPS:
             return None
-        x_m = float((h[0, 0] * u + h[0, 1] * v + h[0, 2]) / w_prime)
-        y_m = float((h[1, 0] * u + h[1, 1] * v + h[1, 2]) / w_prime)
-        a = (float(h[0, 0]) - x_m * float(h[2, 0])) / w_prime
-        b = (float(h[0, 1]) - x_m * float(h[2, 1])) / w_prime
-        c = (float(h[1, 0]) - y_m * float(h[2, 0])) / w_prime
-        d = (float(h[1, 1]) - y_m * float(h[2, 1])) / w_prime
+        inv_w = 1.0 / w_prime
+        x_m = (self._h00 * u + self._h01 * v + self._h02) * inv_w
+        y_m = (self._h10 * u + self._h11 * v + self._h12) * inv_w
+        a = (self._h00 - x_m * self._h20) * inv_w
+        b = (self._h01 - x_m * self._h21) * inv_w
+        c = (self._h10 - y_m * self._h20) * inv_w
+        d = (self._h11 - y_m * self._h21) * inv_w
         # Exact largest singular value of 2x2 matrix [[a, b], [c, d]] via tr/det of J^T J.
         p = a * a + c * c
         q = b * b + d * d
         r = a * b + c * d
-        disc = float(np.hypot(p - q, 2.0 * r))
-        sigma_max = float(np.sqrt(max(0.0, 0.5 * (p + q + disc))))
-        return sigma_max if np.isfinite(sigma_max) else None
+        disc = math.hypot(p - q, 2.0 * r)
+        sigma_max = math.sqrt(max(0.0, 0.5 * (p + q + disc)))
+        return sigma_max if math.isfinite(sigma_max) else None
 
     def is_in_speed_roi(self, u: float, v: float) -> bool:
         """Return True if pixel lies in speed_roi_norm (or True if no ROI configured)."""
@@ -281,19 +291,33 @@ class HomographyProjector:
     ) -> tuple[Point2D | None, float | None, bool, SpeedRejectReason | None]:
         """Project footpoint, verify ROI + Jacobian scale, and return rejection reason."""
         in_roi = self.is_in_speed_roi(u, v)
-        world_xy = self.pixel_to_world(u, v)
-        if world_xy is None:
+        w_prime = self._h20 * u + self._h21 * v + self._h22
+        if not math.isfinite(w_prime) or w_prime <= _MIN_DEPTH_EPS:
             return (None, None, in_roi, "behind_horizon")
-        m_per_px = self.local_meters_per_pixel(u, v)
-        if m_per_px is None:
+        inv_w = 1.0 / w_prime
+        x_m = (self._h00 * u + self._h01 * v + self._h02) * inv_w
+        y_m = (self._h10 * u + self._h11 * v + self._h12) * inv_w
+        if not (math.isfinite(x_m) and math.isfinite(y_m)):
             return (None, None, in_roi, "behind_horizon")
+        a = (self._h00 - x_m * self._h20) * inv_w
+        b = (self._h01 - x_m * self._h21) * inv_w
+        c = (self._h10 - y_m * self._h20) * inv_w
+        d = (self._h11 - y_m * self._h21) * inv_w
+        p = a * a + c * c
+        q = b * b + d * d
+        r = a * b + c * d
+        disc = math.hypot(p - q, 2.0 * r)
+        sigma_max = math.sqrt(max(0.0, 0.5 * (p + q + disc)))
+        if not math.isfinite(sigma_max):
+            return (None, None, in_roi, "behind_horizon")
+        world_xy = (x_m, y_m)
         if not in_roi:
-            return (world_xy, m_per_px, False, "outside_roi")
+            return (world_xy, sigma_max, False, "outside_roi")
         cap = (
             float(max_meters_per_pixel)
             if max_meters_per_pixel is not None
             else float(self.config.speed.max_meters_per_pixel)
         )
-        if m_per_px > cap:
-            return (world_xy, m_per_px, True, "far_field_jacobian")
-        return (world_xy, m_per_px, True, None)
+        if sigma_max > cap:
+            return (world_xy, sigma_max, True, "far_field_jacobian")
+        return (world_xy, sigma_max, True, None)

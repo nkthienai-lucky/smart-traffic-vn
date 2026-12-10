@@ -88,7 +88,7 @@ def _draw_pill_label(
     bg_color: tuple[int, int, int],
     fg_color: tuple[int, int, int],
     font_scale: float,
-    occupied: list[tuple[int, int, int, int]],
+    occupied: list[tuple[int, int, int, int]] | None,
 ) -> None:
     h, w = canvas.shape[:2]
     font = cv2.FONT_HERSHEY_SIMPLEX
@@ -98,24 +98,30 @@ def _draw_pill_label(
     px1 = max(2, min(w - pw - 2, x))
     py1 = max(2, min(h - ph - 2, y - ph))
 
-    for _ in range(4):
-        py2 = py1 + ph
-        px2 = px1 + pw
-        hit = next(
-            (r for r in occupied if not (px2 <= r[0] or px1 >= r[2] or py2 <= r[1] or py1 >= r[3])),
-            None,
-        )
-        if hit is None:
-            break
-        if hit[1] - ph - 2 >= 2:
-            py1 = hit[1] - ph - 2
-        elif hit[3] + ph + 2 <= h - 2:
-            py1 = hit[3] + 2
-        else:
-            break
+    if occupied is not None:
+        for _ in range(4):
+            py2 = py1 + ph
+            px2 = px1 + pw
+            hit = next(
+                (
+                    r
+                    for r in occupied
+                    if not (px2 <= r[0] or px1 >= r[2] or py2 <= r[1] or py1 >= r[3])
+                ),
+                None,
+            )
+            if hit is None:
+                break
+            if hit[1] - ph - 2 >= 2:
+                py1 = hit[1] - ph - 2
+            elif hit[3] + ph + 2 <= h - 2:
+                py1 = hit[3] + 2
+            else:
+                break
 
     px2, py2 = min(w - 2, px1 + pw), min(h - 2, py1 + ph)
-    occupied.append((px1, py1, px2, py2))
+    if occupied is not None:
+        occupied.append((px1, py1, px2, py2))
     cv2.rectangle(canvas, (px1, py1), (px2, py2), bg_color, -1)
     cv2.putText(
         canvas,
@@ -153,7 +159,9 @@ def draw_hud_overlay(
     h, w = canvas.shape[:2]
     font_scale = max(0.44, min(0.68, w / 1920.0 * 0.65))
     violated_tracks = _extract_confirmed_violations(analytics)
-    occupied: list[tuple[int, int, int, int]] = [(8, 8, min(w - 8, 700), 40)]
+    occupied: list[tuple[int, int, int, int]] | None = (
+        [(8, 8, min(w - 8, 700), 40)] if len(tracks) <= 35 else None
+    )
 
     for line in camera_cfg.counting_lines:
         p1 = (round(line.p1_norm[0] * w), round(line.p1_norm[1] * h))
@@ -323,13 +331,6 @@ class EdgeTrafficPipeline:
         veh_runner = create_tensor_runner(
             resolved_models["vehicle"][0], resolved_models["vehicle"][1], hard_cap=3_000_000
         )
-        lpd_runner = create_tensor_runner(
-            resolved_models["lpd"][0], resolved_models["lpd"][1], hard_cap=3_000_000
-        )
-        ocr_runner = create_tensor_runner(
-            resolved_models["ocr"][0], resolved_models["ocr"][1], hard_cap=2_000_000
-        )
-
         self.detector = OnnxNanoDetector(
             runner=veh_runner,
             model_name=Path(resolved_models["vehicle"][0]).stem,
@@ -340,24 +341,37 @@ class EdgeTrafficPipeline:
             suppress_riders=False,
             logger=self._logger,
         )
-        self.lpd = OnnxLpdPoseDetector(
-            runner=lpd_runner,
-            model_name=Path(resolved_models["lpd"][0]).stem,
-            logger=self._logger,
-        )
-        self.ocr = OnnxPlateOcr(runner=ocr_runner, logger=self._logger)
-
         self.detector.warmup(1)
-        self.lpd.warmup(1)
-        self.ocr.warmup(1)
 
         self.tracker = create_tracker(None, effective_fps=self._fps)
-        self.lpr_cascade = LprCascade(
-            self.lpd,
-            self.ocr,
-            cam_id=self._cam_cfg.camera_id,
-            logger=self._logger,
-        )
+        self.lpd: OnnxLpdPoseDetector | None = None
+        self.ocr: OnnxPlateOcr | None = None
+        self.lpr_cascade: LprCascade | None = None
+        if profile.enable_lpr:
+            lpd_runner = create_tensor_runner(
+                resolved_models["lpd"][0], resolved_models["lpd"][1], hard_cap=3_000_000
+            )
+            ocr_runner = create_tensor_runner(
+                resolved_models["ocr"][0], resolved_models["ocr"][1], hard_cap=2_000_000
+            )
+            self.lpd = OnnxLpdPoseDetector(
+                runner=lpd_runner,
+                model_name=Path(resolved_models["lpd"][0]).stem,
+                logger=self._logger,
+            )
+            self.ocr = OnnxPlateOcr(runner=ocr_runner, logger=self._logger)
+            self.lpd.warmup(1)
+            self.ocr.warmup(1)
+            self.lpr_cascade = LprCascade(
+                self.lpd,
+                self.ocr,
+                cam_id=self._cam_cfg.camera_id,
+                logger=self._logger,
+            )
+            lpr_desc = f"|lpd={lpd_runner.backend_name}|ocr={ocr_runner.backend_name}"
+        else:
+            lpr_desc = "|lpr=disabled"
+
         self.analytics = TrafficAnalyticsEngine(
             self._cam_cfg,
             frame_width=self._frame_wh[0],
@@ -375,10 +389,7 @@ class EdgeTrafficPipeline:
         self._total_violations = 0
         self._confirmed_plate_track_ids: set[int] = set()
         self._latencies_ms: list[float] = []
-        self._active_backend_desc = (
-            f"veh={veh_runner.backend_name}|"
-            f"lpd={lpd_runner.backend_name}|ocr={ocr_runner.backend_name}"
-        )
+        self._active_backend_desc = f"veh={veh_runner.backend_name}{lpr_desc}"
 
     def _resolve_stage_models(
         self,
@@ -451,7 +462,9 @@ class EdgeTrafficPipeline:
         self._had_active_tracks = len(tracks) > 0
         active_ids = {int(t.track_id) for t in tracks}
 
-        if did_detect or not self._profile.run_lpr_on_detect_only:
+        if self.lpr_cascade is None:
+            plate_states: dict[int, TrackPlateState] = {}
+        elif did_detect or not self._profile.run_lpr_on_detect_only:
             plate_states = self.lpr_cascade.process_frame(frame_bgr, tracks, frame_idx=frame_idx)
         else:
             plate_states = self.lpr_cascade.prune_stale_tracks(active_ids, frame_idx=frame_idx)
@@ -557,7 +570,11 @@ class EdgeTrafficPipeline:
             "latency_p95_ms": round(p95_ms, 3),
             "total_violations": self._total_violations,
             "flow_totals": self.analytics.line_counter.totals_snapshot(),
-            "lpr_summary": self.lpr_cascade.summary_metrics(),
+            "lpr_summary": (
+                self.lpr_cascade.summary_metrics()
+                if self.lpr_cascade is not None
+                else {"enabled": False}
+            ),
             "peak_vram_mb": round(_sample_vram_mb(), 2),
             "peak_rss_mb": round(_peak_rss_mb(), 2),
         }
