@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
-from traffic_vn.detectors.budget import check_nano_budget, count_onnx_params
-from traffic_vn.detectors.onnx_adapter import create_onnx_session
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, get_logger
 from traffic_vn.lpr.ctc_decode import ctc_greedy_decode_with_probs
 from traffic_vn.lpr.grammar import VN_OCR_ALPHABET, correct_plate_with_grammar
 from traffic_vn.schemas import OcrReadResult
+
+if TYPE_CHECKING:
+    from traffic_vn.runtime.backends import TensorRunner
 
 _OCR_MAX_PARAMS = 2_000_000
 
@@ -34,45 +36,59 @@ def prepare_ocr_input_chw(plate_bgr: np.ndarray, out_wh: tuple[int, int] = (160,
 
 
 class OnnxPlateOcr:
-    """License-clean ONNX Runtime Nano CRNN OCR reader."""
+    """License-clean Nano CRNN OCR reader (ONNX Runtime, OpenVINO, TensorRT)."""
 
     def __init__(
         self,
-        onnx_path: Path | str,
+        onnx_path: Path | str | None = None,
         *,
         providers: Sequence[str] | None = None,
+        runner: TensorRunner | None = None,
         out_wh: tuple[int, int] = (160, 40),
         logger: StructuredLogger | None = None,
     ) -> None:
-        self._onnx_path = Path(onnx_path)
+        from traffic_vn.runtime.backends import OnnxTensorRunner
+
+        if runner is None and onnx_path is None:
+            raise AppError(ErrorCode.CV_MODEL_001, "OnnxPlateOcr needs onnx_path or runner")
+
+        self._onnx_path = Path(onnx_path) if onnx_path is not None else None
         self._out_wh = out_wh
         self._logger = logger or get_logger("ocr_onnx_detector")
 
-        self._param_count = count_onnx_params(self._onnx_path)
-        check_nano_budget(self._param_count, self._onnx_path, hard_cap=_OCR_MAX_PARAMS)
+        if runner is not None:
+            self._runner: TensorRunner = runner
+        else:
+            assert self._onnx_path is not None
+            self._runner = OnnxTensorRunner(
+                self._onnx_path, providers=providers, hard_cap=_OCR_MAX_PARAMS
+            )
 
-        self._session = create_onnx_session(self._onnx_path, providers=providers)
-        self._active_provider = self._session.get_providers()[0]
-        inp = self._session.get_inputs()[0]
-        out = self._session.get_outputs()[0]
-        self._input_name = inp.name
-        self._output_name = out.name
+        self._param_count = self._runner.param_count or 0
+        if self._runner.param_count is not None and self._param_count > _OCR_MAX_PARAMS:
+            raise AppError(
+                ErrorCode.CV_MODEL_005,
+                f"OCR params {self._param_count} exceed cap {_OCR_MAX_PARAMS}",
+            )
+        self._active_provider = self._runner.backend_name
+        in_shape = self._runner.input_shape
+        out_shape = self._runner.output_shape
 
         if (
-            len(inp.shape) != 4
-            or (isinstance(inp.shape[2], int) and inp.shape[2] != out_wh[1])
-            or (isinstance(inp.shape[3], int) and inp.shape[3] != out_wh[0])
+            len(in_shape) != 4
+            or (in_shape[2] is not None and in_shape[2] != out_wh[1])
+            or (in_shape[3] is not None and in_shape[3] != out_wh[0])
         ):
             exp = f"(B, 3, {out_wh[1]}, {out_wh[0]})"
             raise AppError(
                 ErrorCode.CV_MODEL_001,
-                f"Unexpected OCR ONNX input shape {inp.shape}; expected {exp}",
+                f"Unexpected OCR input shape {in_shape}; expected {exp}",
             )
         expected_cls = 1 + len(VN_OCR_ALPHABET)
-        if len(out.shape) != 3 or (isinstance(out.shape[2], int) and out.shape[2] != expected_cls):
+        if len(out_shape) != 3 or (out_shape[2] is not None and out_shape[2] != expected_cls):
             raise AppError(
                 ErrorCode.CV_MODEL_001,
-                f"Unexpected OCR ONNX output shape {out.shape}; expected (B, T, {expected_cls})",
+                f"Unexpected OCR output shape {out_shape}; expected (B, T, {expected_cls})",
             )
 
     @property
@@ -81,7 +97,7 @@ class OnnxPlateOcr:
 
     @property
     def backend(self) -> str:
-        return f"onnxruntime-ocr:{self._active_provider}"
+        return f"ocr:{self._runner.backend_name}"
 
     def warmup(self, iters: int = 2) -> None:
         dummy = np.zeros((self._out_wh[1], self._out_wh[0], 3), dtype=np.uint8)
@@ -91,7 +107,7 @@ class OnnxPlateOcr:
     def predict_raw_logits(self, plate_bgr: np.ndarray) -> np.ndarray:
         """Run static `(1, 3, 40, 160)` inference and return `(40, 38)` logits."""
         chw = prepare_ocr_input_chw(plate_bgr, out_wh=self._out_wh)
-        raw = self._session.run([self._output_name], {self._input_name: chw[None, ...]})[0]
+        raw = self._runner.infer(chw[None, ...])
         arr = np.asarray(raw, dtype=np.float32)
         if arr.ndim == 3:
             return np.asarray(arr[0], dtype=np.float32)

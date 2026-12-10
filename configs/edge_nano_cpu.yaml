@@ -1,0 +1,25 @@
+profile_name: edge_nano_cpu
+backend: openvino_cpu
+ingest_kind: opencv
+target_width: 1280
+target_height: 720
+detect_stride: 3
+run_lpr_on_detect_only: true
+motion_gate:
+  enabled: true
+  downscale_width: 160
+  downscale_height: 90
+  pixel_diff_threshold: 18
+  min_changed_ratio: 0.004
+  hold_frames: 8
+  max_skip_frames: 15
+camera_config_path: configs/cameras/vid1908_img0578.yaml
+vehicle_model_path: models/openvino/yolo11n_vn_e1.xml
+lpd_model_path: models/openvino/lpd_pose_4corner.xml
+ocr_model_path: models/openvino/lpr_ocr_nano.xml
+fallback_fp16_paths: {}
+precision_gate_report_path: null
+db_path: runs/edge_cpu_events.db
+telemetry_interval_frames: 15
+rerun_rrd_path: null
+rerun_image_stride: 3

@@ -1,0 +1,14 @@
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp]
+
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+
+paths:
+  vid1908_img0578: {}
+  vid1908_img0577: {}
+  vid2107_105650: {}
+  vid2107_113031: {}

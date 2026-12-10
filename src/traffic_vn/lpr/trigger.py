@@ -58,7 +58,7 @@ class LazyLprTrigger:
 
         selected: list[TrackState] = []
         for tr in tracks:
-            if tr.class_id not in self._eligible_set:
+            if tr.time_since_update > 0 or tr.class_id not in self._eligible_set:
                 continue
             self.eligible_track_observations += 1
 
