@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "00263e3",
+  "created_at_iso": "2026-12-10T04:14:36Z",
+  "dataset": "../edge-mtmc-tracker/data/prepared/visdrone_mot/val",
+  "detector": {
+    "model": "yolo11n",
+    "param_count": 2624080,
+    "backend": "ultralytics:cuda:0",
+    "total_detector_ms_native": 14178.22
+  },
+  "modes": {
+    "native_30fps": {
+      "HOTA": 22.56,
+      "DetA": 10.08,
+      "AssA": 50.97,
+      "IDF1": 20.06,
+      "MOTA": 11.8,
+      "IDSW": 54,
+      "Frag": 277,
+      "num_frames": 2846,
+      "tracker_ms": 1242.59
+    },
+    "simulated_10fps": {
+      "HOTA": 18.2,
+      "DetA": 7.71,
+      "AssA": 43.39,
+      "IDF1": 15.4,
+      "MOTA": 9.02,
+      "IDSW": 76,
+      "Frag": 136,
+      "num_frames": 951,
+      "tracker_ms": 369.05
+    }
+  }
+}
