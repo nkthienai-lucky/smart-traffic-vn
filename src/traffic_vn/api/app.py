@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sqlite3
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from traffic_vn.errors import ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, get_logger
@@ -76,7 +77,7 @@ _DASHBOARD_HTML = """<!doctype html>
 <section class="main">
   <div class="card">
     <div class="kpi-lbl" style="margin-bottom:8px;">Live HUD Preview</div>
-    <img id="hud" alt="Live HUD frame waiting..." />
+    <img id="hud" src="/api/v1/stream.mjpeg" alt="Live HUD frame waiting..." />
     <div class="kpi-lbl" style="margin:14px 0 6px;">Bidirectional Flow Totals</div>
     <pre id="flow-json">{}</pre>
   </div>
@@ -129,11 +130,11 @@ async function refreshTables() {
     }).join('');
   } catch (e) {}
 }
-setInterval(refreshTables, 1500);
+setInterval(refreshTables, 2000);
 refreshTables();
 try {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/ws/live`);
+  const ws = new WebSocket(`${proto}//${location.host}/ws/live?include_frame=0`);
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.frame_jpeg_b64) {
@@ -233,13 +234,39 @@ def create_app(
         except sqlite3.Error as exc:
             return _db_error_response(exc)
 
+    @app.get("/api/v1/stream.mjpeg")
+    async def stream_mjpeg(
+        max_frames: int | None = Query(default=None, ge=1, le=10000),
+    ) -> StreamingResponse:
+        async def _mjpeg_gen() -> AsyncIterator[bytes]:
+            last_seq = 0
+            sent = 0
+            while max_frames is None or sent < max_frames:
+                seq, jpg = await asyncio.to_thread(frame_hub.wait_for_jpeg, last_seq, 1.0)
+                if seq > last_seq and jpg:
+                    last_seq = seq
+                    sent += 1
+                    header = (
+                        f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpg)}\r\n\r\n"
+                    ).encode("ascii")
+                    yield header + jpg + b"\r\n"
+
+        return StreamingResponse(
+            _mjpeg_gen(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
+
     @app.websocket("/ws/live")
-    async def ws_live(websocket: WebSocket) -> None:
+    async def ws_live(
+        websocket: WebSocket,
+        include_frame: bool = Query(default=True),
+    ) -> None:
         await websocket.accept()
         last_seq = -1
         try:
             while True:
-                seq, payload = frame_hub.snapshot()
+                seq, payload = frame_hub.snapshot(include_frame=include_frame)
                 if seq > last_seq and payload:
                     last_seq = seq
                     await asyncio.wait_for(

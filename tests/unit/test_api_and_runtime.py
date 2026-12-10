@@ -288,3 +288,48 @@ def test_draw_hud_overlay_4k_downscales_to_1280_and_plates_api_returns_total(
         assert len(body["items"]) == 1
     finally:
         store.close()
+
+
+def test_live_frame_hub_lazy_b64_and_mjpeg_stream_endpoint(tmp_path: Path) -> None:
+    hub = LiveFrameHub()
+    snap_model = TelemetrySnapshot(
+        ts_iso=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        profile_name="unit_mjpeg",
+        backend="trt_fp16",
+        camera_id="cam_mj",
+        frame_idx=1,
+        detector_runs=1,
+        motion_skipped_frames=0,
+        effective_fps=30.0,
+        latency_p95_ms=12.0,
+        active_tracks=2,
+        confirmed_plates=1,
+        total_violations=0,
+        peak_vram_mb=400.0,
+        peak_rss_mb=800.0,
+    )
+    ok, buf = cv2.imencode(".jpg", np.zeros((32, 48, 3), dtype=np.uint8))
+    assert ok
+    jpg_bytes = buf.tobytes()
+
+    hub.publish(telemetry=snap_model, flow_totals={"l1": {"out": {"car": 1}}}, jpeg_bytes=jpg_bytes)
+    seq_wait, got_bytes = hub.wait_for_jpeg(0, timeout_sec=0.1)
+    assert seq_wait == 1
+    assert got_bytes == jpg_bytes
+
+    _, snap_no_frame = hub.snapshot(include_frame=False)
+    assert snap_no_frame["frame_jpeg_b64"] is None
+    _, snap_with_frame = hub.snapshot(include_frame=True)
+    assert isinstance(snap_with_frame["frame_jpeg_b64"], str)
+    assert len(snap_with_frame["frame_jpeg_b64"]) > 10
+
+    store = SQLiteEventStore(tmp_path / "mjpeg_test.db")
+    try:
+        app = create_app(store, hub=hub, camera_id="cam_mj")
+        client = TestClient(app)
+        resp = client.get("/api/v1/stream.mjpeg?max_frames=1")
+        assert resp.status_code == 200
+        assert "multipart/x-mixed-replace" in resp.headers["content-type"]
+        assert b"\xff\xd8" in resp.content and b"\xff\xd9" in resp.content
+    finally:
+        store.close()
