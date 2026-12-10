@@ -1,0 +1,13 @@
+dataset_dir: data/prepared/lpr
+preprocess: split_2line
+out_w: 160
+out_h: 40
+epochs: 60
+batch: 64
+lr0: 0.0015
+weight_decay: 0.0001
+seed: 42
+device: "cuda:0"
+workers: 4
+out_pt: models/lpr_ocr_nano.pt
+out_onnx: models/lpr_ocr_nano.onnx

@@ -20,37 +20,17 @@ from PIL import Image, UnidentifiedImageError
 
 from traffic_vn.data_centric.hash_utils import _POPCOUNT_LUT, hex_hashes_to_uint8
 from traffic_vn.errors import AppError, ErrorCode
+from traffic_vn.lpr.grammar import (
+    is_valid_vn_plate as is_valid_vn_plate,
+)
+from traffic_vn.lpr.grammar import (
+    normalize_plate_text as normalize_plate_text,
+)
 from traffic_vn.schemas import DatasetAuditReport, LprCropSample, SplitName
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _PHASH16_MAX_DIST = 4
 _DHASH16_MAX_DIST = 4
-
-# Civil & common special VN plate patterns per Circular 24/2023 & 79/2024 (after stripping - / .)
-_VN_PLATE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^[0-9]{2}[A-Z][0-9]{4,5}$"),  # Civil car: 30H12345
-    re.compile(r"^[0-9]{2}[A-Z][A-Z0-9][0-9]{4,5}$"),  # Motorbike/2-letter: 59Y173281, 60CD00016
-    re.compile(r"^[0-9]{2}MĐ[0-9][0-9]{4,5}$"),  # Electric motorbike: 60MĐ101657
-    re.compile(r"^[0-9]{2}(?:LD|KT|NG|NN|QT|CV|DA|MK|MD|TD|HC)[0-9]{4,5}$"),
-    re.compile(r"^[0-9]{2}(?:NG|NN|QT|CV)[0-9]{5,7}$"),
-    re.compile(
-        r"^(?:AA|AB|AC|AD|AT|AV|BB|BC|BH|BK|BL|BP|BT|BV|CA|CB|CH|CM|CP|CR|"
-        r"DB|HA|HB|HC|HD|HE|HH|HL|HN|HQ|HT|KA|KB|KC|KD|KH|KP|KT|KV|LA|LB|LD|"
-        r"LK|LP|LS|LT|PA|PB|PC|PH|PK|PM|PP|PQ|PT|PX|PY|QA|QB|QH|QK|QM|QP|QT|"
-        r"TC|TH|TK|TM|TR|TT|VB|VC|VK|VT)[0-9]{4,5}$"
-    ),
-)
-
-
-def normalize_plate_text(raw: str) -> str:
-    """Uppercase and strip separators (-, ., spaces) while preserving Đ."""
-    cleaned = re.sub(r"[^A-Z0-9Đ]", "", raw.strip().upper())
-    return cleaned
-
-
-def is_valid_vn_plate(norm_text: str) -> bool:
-    """Check normalized plate text against Vietnamese license plate grammar."""
-    return any(pat.fullmatch(norm_text) is not None for pat in _VN_PLATE_PATTERNS)
 
 
 def _git_sha() -> str:

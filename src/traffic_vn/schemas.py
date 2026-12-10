@@ -26,6 +26,9 @@ FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
 
 CornerPair = tuple[NormalizedCoord, NormalizedCoord]
 Corners4 = tuple[CornerPair, CornerPair, CornerPair, CornerPair]
+PixelCornerPair = tuple[FiniteFloat, FiniteFloat]
+PixelCorners4 = tuple[PixelCornerPair, PixelCornerPair, PixelCornerPair, PixelCornerPair]
+PlateClass = Literal["LpD", "LpV"]
 BBoxXyxy = tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]
 BBoxXywhNorm = tuple[NormalizedCoord, NormalizedCoord, NormalizedCoord, NormalizedCoord]
 
@@ -256,3 +259,111 @@ class TrackerConfig(_StrictModel):
         "perspective_cbiou_nsa"
     )
     params: PerspectiveTrackerConfig = Field(default_factory=PerspectiveTrackerConfig)
+
+
+class PlateDetection(_StrictModel):
+    """Detected license plate (box + optional 4 CW pixel corners)."""
+
+    xyxy: BBoxXyxy
+    conf: ConfScore
+    plate_class: PlateClass
+    corners_px: PixelCorners4 | None = None
+
+    @model_validator(mode="after")
+    def _check_box(self) -> PlateDetection:
+        _validate_xyxy(self.xyxy)
+        return self
+
+
+class OcrReadResult(_StrictModel):
+    """Single-frame LPR OCR decode and Vietnamese plate grammar result."""
+
+    raw_text: str
+    corrected_text: str
+    conf: ConfScore
+    is_valid_vn_regex: bool
+    char_probs_shape: tuple[NonNegativeInt, NonNegativeInt]
+
+
+class TrackPlateState(_StrictModel):
+    """Per-track temporal voting state for license plate recognition."""
+
+    track_id: NonNegativeInt
+    status: Literal["PENDING", "CONFIRMED", "UNCONFIRMED"]
+    plate_text: str | None = None
+    conf: ConfScore = 0.0
+    attempts: NonNegativeInt = 0
+    valid_votes: NonNegativeInt = 0
+    consensus_ratio: ConfScore = 0.0
+    flip_count: NonNegativeInt = 0
+    locked: bool = False
+
+
+class LpdTrainConfig(_StrictModel):
+    """Configuration for offline Nano LPD training (4-corner pose or box baseline)."""
+
+    mode: Literal["pose", "box"] = "pose"
+    base_weights: str = "models/yolo11n-pose.pt"
+    dataset_yaml: str = "data/prepared/lpd/dataset.yaml"
+    imgsz: PositiveInt = 416
+    epochs: PositiveInt = 80
+    batch: PositiveInt = 32
+    amp: bool = True
+    lr0: PositiveFloat = 0.01
+    seed: NonNegativeInt = 42
+    device: str = "0"
+    workers: NonNegativeInt = 4
+    project: str = "runs/m3_lpd"
+    name: str = "lpd_pose_4corner"
+    out_pt: str = "models/lpd_pose_4corner.pt"
+    out_onnx: str = "models/lpd_pose_4corner.onnx"
+
+
+class OcrTrainConfig(_StrictModel):
+    """Configuration for offline NanoPlateCRNN CTC OCR training."""
+
+    dataset_dir: str = "data/prepared/lpr"
+    preprocess: Literal["split_2line", "raw_resize"] = "split_2line"
+    out_w: PositiveInt = 160
+    out_h: PositiveInt = 40
+    epochs: PositiveInt = 60
+    batch: PositiveInt = 64
+    lr0: PositiveFloat = 0.0015
+    weight_decay: NonNegativeFloat = 0.0001
+    seed: NonNegativeInt = 42
+    device: str = "cuda:0"
+    workers: NonNegativeInt = 4
+    out_pt: str = "models/lpr_ocr_nano.pt"
+    out_onnx: str = "models/lpr_ocr_nano.onnx"
+
+
+class LprTriggerConfig(_StrictModel):
+    """Lazy Best-Zone trigger thresholds avoiding redundant LPD+OCR calls."""
+
+    eligible_class_ids: tuple[CanonicalClassId, ...] = (0, 1, 2, 3)
+    roi_x_min: NormalizedCoord = 0.02
+    roi_x_max: NormalizedCoord = 0.98
+    roi_y_min: NormalizedCoord = 0.28
+    roi_y_max: NormalizedCoord = 0.98
+    min_moto_w_px: PositiveFloat = 24.0
+    min_moto_h_px: PositiveFloat = 36.0
+    min_moto_w_frac: Annotated[float, Field(ge=0.0, le=0.5, allow_inf_nan=False)] = 0.022
+    min_moto_h_frac: Annotated[float, Field(ge=0.0, le=0.5, allow_inf_nan=False)] = 0.032
+    min_four_wheel_w_px: PositiveFloat = 48.0
+    min_four_wheel_h_px: PositiveFloat = 36.0
+    min_four_wheel_w_frac: Annotated[float, Field(ge=0.0, le=0.5, allow_inf_nan=False)] = 0.045
+    min_four_wheel_h_frac: Annotated[float, Field(ge=0.0, le=0.5, allow_inf_nan=False)] = 0.035
+    min_crop_sharpness: NonNegativeFloat = 15.0
+    cooldown_frames: NonNegativeInt = 4
+    max_lpr_attempts: PositiveInt = 7
+
+
+class TemporalVotingConfig(_StrictModel):
+    """Quality-weighted temporal plate voting & hysteresis lock parameters."""
+
+    min_valid_votes: PositiveInt = 3
+    min_lock_weight: PositiveFloat = 1.6
+    consensus_min: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.65
+    max_lpr_attempts: PositiveInt = 7
+    crop_pad_frac: Annotated[float, Field(ge=0.0, le=0.35, allow_inf_nan=False)] = 0.08
+    min_plate_area_px: PositiveFloat = 64.0
