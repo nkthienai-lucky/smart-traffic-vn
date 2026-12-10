@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "a47039c",
+  "created_at_iso": "2026-12-10T07:52:18.571982Z",
+  "clip": "data/prepared/vn_clips/vid1908_img0578_val_01.mp4",
+  "frames_completed": 1800,
+  "elapsed_sec": 49.1,
+  "ingest_active_kind": "ffmpeg_nvdec",
+  "overall_effective_fps": 38.53,
+  "overall_latency_p95_ms": 49.796,
+  "checkpoints": {
+    "300": {
+      "effective_fps": 57.16,
+      "latency_p95_ms": 29.829,
+      "rss_mb": 2439.39,
+      "vram_mb": 982.26,
+      "active_tracks": 19,
+      "total_violations": 0
+    },
+    "900": {
+      "effective_fps": 49.86,
+      "latency_p95_ms": 34.516,
+      "rss_mb": 2439.39,
+      "vram_mb": 982.26,
+      "active_tracks": 41,
+      "total_violations": 0
+    },
+    "1800": {
+      "effective_fps": 38.99,
+      "latency_p95_ms": 49.623,
+      "rss_mb": 2439.39,
+      "vram_mb": 982.26,
+      "active_tracks": 47,
+      "total_violations": 0
+    }
+  },
+  "rss_drift_300_to_end_mb": 0.0,
+  "db_journal_mode": "wal",
+  "db_row_counts": {
+    "flow_events": 193,
+    "violations": 0,
+    "confirmed_plates": 30,
+    "telemetry_snapshots": 60
+  },
+  "rrd_size_mb": 41.402,
+  "flow_totals": {
+    "main_line": {
+      "toward_cam": {},
+      "away_from_cam": {
+        "person": 66,
+        "motorbike": 105,
+        "car": 17,
+        "bus": 1,
+        "truck": 4
+      }
+    }
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "a47039c",
+  "created_at_iso": "2026-12-10T07:49:52.023467Z",
+  "calibration_split": "train",
+  "records": [
+    {
+      "stage": "vehicle",
+      "metric_name": "mAP50",
+      "fp32_metric": 0.4938,
+      "fp16_metric": 0.4937,
+      "int8_metric": 0.0759,
+      "drop": 0.4179,
+      "max_allowed_drop": 0.015,
+      "passed": false,
+      "selected_backend": "trt_fp16",
+      "calibration_split": "train",
+      "engine_size_mb": 10.1863,
+      "onnx_path": "models/yolo11n_vn_e1.onnx",
+      "engine_path": "models/trt/yolo11n_vn_e1.int8.engine"
+    },
+    {
+      "stage": "lpd",
+      "metric_name": "mAP50",
+      "fp32_metric": 0.9844,
+      "fp16_metric": 0.9844,
+      "int8_metric": 0.925,
+      "drop": 0.0594,
+      "max_allowed_drop": 0.015,
+      "passed": false,
+      "selected_backend": "trt_fp16",
+      "calibration_split": "train",
+      "engine_size_mb": 6.9824,
+      "onnx_path": "models/lpd_pose_4corner.onnx",
+      "engine_path": "models/trt/lpd_pose_4corner.int8.engine"
+    },
+    {
+      "stage": "ocr",
+      "metric_name": "ExactMatch",
+      "fp32_metric": 0.6811,
+      "fp16_metric": 0.6788,
+      "int8_metric": 0.0,
+      "drop": 0.6811,
+      "max_allowed_drop": 0.015,
+      "passed": false,
+      "selected_backend": "trt_fp16",
+      "calibration_split": "train",
+      "engine_size_mb": 4.007,
+      "onnx_path": "models/lpr_ocr_nano.onnx",
+      "engine_path": "models/trt/lpr_ocr_nano.int8.engine"
+    }
+  ],
+  "all_passed": false
+}

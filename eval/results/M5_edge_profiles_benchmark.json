@@ -1,0 +1,344 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "a47039c",
+  "created_at_iso": "2026-12-10T07:51:29.053379Z",
+  "max_frames_per_clip": 300,
+  "clips": {
+    "vid1908_img0578_1080p": {
+      "profile_a_gpu_trt_fp16": {
+        "profile_name": "profile_a_gpu_trt_fp16",
+        "backend": "trt_fp16",
+        "backend_detail": "veh=tensorrt:fp16|lpd=tensorrt:fp16|ocr=tensorrt:fp16",
+        "camera_id": "vid1908_img0578",
+        "frames": 300,
+        "detector_runs": 300,
+        "motion_skipped_frames": 0,
+        "effective_fps": 55.88,
+        "latency_mean_ms": 17.897,
+        "latency_p95_ms": 33.06,
+        "total_violations": 0,
+        "flow_totals": {
+          "main_line": {
+            "toward_cam": {},
+            "away_from_cam": {
+              "person": 5,
+              "motorbike": 8,
+              "car": 1
+            }
+          }
+        },
+        "lpr_summary": {
+          "eligible_track_observations": 3770,
+          "triggered_lpd_calls": 196,
+          "lazy_lpr_call_reduction_pct": 94.8,
+          "single_frame_reads": 97,
+          "single_frame_regex_valid_rate": 0.9485,
+          "temporal_voting_regex_valid_rate": 0.4286,
+          "total_tracks_seen": 54,
+          "confirmed_tracks": 3,
+          "unconfirmed_tracks": 1,
+          "pending_tracks": 6,
+          "total_flips": 31,
+          "lpr_consensus_flip_rate": 0.5741
+        },
+        "peak_vram_mb": 493.1,
+        "peak_rss_mb": 1150.44,
+        "ingest_active_kind": "ffmpeg_nvdec",
+        "bundle_size_mb": 19.348
+      },
+      "profile_a_gpu_trt_int8_gated": {
+        "profile_name": "profile_a_gpu_trt_int8_gated",
+        "backend": "trt_int8",
+        "backend_detail": "veh=tensorrt:fp16|lpd=tensorrt:fp16|ocr=tensorrt:fp16",
+        "camera_id": "vid1908_img0578",
+        "frames": 300,
+        "detector_runs": 300,
+        "motion_skipped_frames": 0,
+        "effective_fps": 56.32,
+        "latency_mean_ms": 17.755,
+        "latency_p95_ms": 29.281,
+        "total_violations": 0,
+        "flow_totals": {
+          "main_line": {
+            "toward_cam": {},
+            "away_from_cam": {
+              "person": 5,
+              "motorbike": 8,
+              "car": 1
+            }
+          }
+        },
+        "lpr_summary": {
+          "eligible_track_observations": 3770,
+          "triggered_lpd_calls": 196,
+          "lazy_lpr_call_reduction_pct": 94.8,
+          "single_frame_reads": 97,
+          "single_frame_regex_valid_rate": 0.9485,
+          "temporal_voting_regex_valid_rate": 0.4286,
+          "total_tracks_seen": 54,
+          "confirmed_tracks": 3,
+          "unconfirmed_tracks": 1,
+          "pending_tracks": 6,
+          "total_flips": 31,
+          "lpr_consensus_flip_rate": 0.5741
+        },
+        "peak_vram_mb": 539.1,
+        "peak_rss_mb": 1159.89,
+        "ingest_active_kind": "ffmpeg_nvdec",
+        "bundle_size_mb": 21.176
+      },
+      "profile_b_cpu_openvino_stride3": {
+        "profile_name": "profile_b_cpu_openvino_stride3",
+        "backend": "openvino_cpu",
+        "backend_detail": "veh=openvino:CPU|lpd=openvino:CPU|ocr=openvino:CPU",
+        "camera_id": "vid1908_img0578",
+        "frames": 300,
+        "detector_runs": 69,
+        "motion_skipped_frames": 105,
+        "effective_fps": 80.61,
+        "latency_mean_ms": 12.406,
+        "latency_p95_ms": 59.991,
+        "total_violations": 0,
+        "flow_totals": {
+          "main_line": {
+            "toward_cam": {},
+            "away_from_cam": {
+              "person": 6,
+              "motorbike": 7,
+              "car": 1
+            }
+          }
+        },
+        "lpr_summary": {
+          "eligible_track_observations": 667,
+          "triggered_lpd_calls": 108,
+          "lazy_lpr_call_reduction_pct": 83.81,
+          "single_frame_reads": 58,
+          "single_frame_regex_valid_rate": 0.9483,
+          "temporal_voting_regex_valid_rate": 0.0,
+          "total_tracks_seen": 31,
+          "confirmed_tracks": 0,
+          "unconfirmed_tracks": 1,
+          "pending_tracks": 4,
+          "total_flips": 20,
+          "lpr_consensus_flip_rate": 0.6452
+        },
+        "peak_vram_mb": 471.1,
+        "peak_rss_mb": 1577.74,
+        "ingest_active_kind": "opencv_cpu",
+        "bundle_size_mb": 26.472
+      },
+      "profile_b_cpu_onnx_stride3": {
+        "profile_name": "profile_b_cpu_onnx_stride3",
+        "backend": "onnx_cpu",
+        "backend_detail": "veh=onnxruntime:CPUExecutionProvider|lpd=onnxruntime:CPUExecutionProvider|ocr=onnxruntime:CPUExecutionProvider",
+        "camera_id": "vid1908_img0578",
+        "frames": 300,
+        "detector_runs": 69,
+        "motion_skipped_frames": 105,
+        "effective_fps": 51.83,
+        "latency_mean_ms": 19.293,
+        "latency_p95_ms": 98.826,
+        "total_violations": 0,
+        "flow_totals": {
+          "main_line": {
+            "toward_cam": {},
+            "away_from_cam": {
+              "person": 6,
+              "motorbike": 7,
+              "car": 1
+            }
+          }
+        },
+        "lpr_summary": {
+          "eligible_track_observations": 667,
+          "triggered_lpd_calls": 108,
+          "lazy_lpr_call_reduction_pct": 83.81,
+          "single_frame_reads": 58,
+          "single_frame_regex_valid_rate": 0.9483,
+          "temporal_voting_regex_valid_rate": 0.0,
+          "total_tracks_seen": 31,
+          "confirmed_tracks": 0,
+          "unconfirmed_tracks": 1,
+          "pending_tracks": 4,
+          "total_flips": 20,
+          "lpr_consensus_flip_rate": 0.6452
+        },
+        "peak_vram_mb": 471.1,
+        "peak_rss_mb": 1697.69,
+        "ingest_active_kind": "opencv_cpu",
+        "bundle_size_mb": 26.153
+      }
+    },
+    "vid2107_113031_4k": {
+      "profile_a_gpu_trt_fp16": {
+        "profile_name": "profile_a_gpu_trt_fp16",
+        "backend": "trt_fp16",
+        "backend_detail": "veh=tensorrt:fp16|lpd=tensorrt:fp16|ocr=tensorrt:fp16",
+        "camera_id": "vid2107_113031",
+        "frames": 300,
+        "detector_runs": 300,
+        "motion_skipped_frames": 0,
+        "effective_fps": 84.71,
+        "latency_mean_ms": 11.805,
+        "latency_p95_ms": 23.09,
+        "total_violations": 8,
+        "flow_totals": {
+          "main_line": {
+            "toward_cam": {},
+            "away_from_cam": {
+              "truck": 3,
+              "person": 5,
+              "motorbike": 9,
+              "car": 2
+            }
+          }
+        },
+        "lpr_summary": {
+          "eligible_track_observations": 1510,
+          "triggered_lpd_calls": 69,
+          "lazy_lpr_call_reduction_pct": 95.43,
+          "single_frame_reads": 69,
+          "single_frame_regex_valid_rate": 0.971,
+          "temporal_voting_regex_valid_rate": 0.9167,
+          "total_tracks_seen": 18,
+          "confirmed_tracks": 11,
+          "unconfirmed_tracks": 1,
+          "pending_tracks": 1,
+          "total_flips": 11,
+          "lpr_consensus_flip_rate": 0.6111
+        },
+        "peak_vram_mb": 585.1,
+        "peak_rss_mb": 1697.69,
+        "ingest_active_kind": "ffmpeg_nvdec",
+        "bundle_size_mb": 19.348
+      },
+      "profile_a_gpu_trt_int8_gated": {
+        "profile_name": "profile_a_gpu_trt_int8_gated",
+        "backend": "trt_int8",
+        "backend_detail": "veh=tensorrt:fp16|lpd=tensorrt:fp16|ocr=tensorrt:fp16",
+        "camera_id": "vid2107_113031",
+        "frames": 300,
+        "detector_runs": 300,
+        "motion_skipped_frames": 0,
+        "effective_fps": 83.03,
+        "latency_mean_ms": 12.044,
+        "latency_p95_ms": 20.16,
+        "total_violations": 8,
+        "flow_totals": {
+          "main_line": {
+            "toward_cam": {},
+            "away_from_cam": {
+              "truck": 3,
+              "person": 5,
+              "motorbike": 9,
+              "car": 2
+            }
+          }
+        },
+        "lpr_summary": {
+          "eligible_track_observations": 1510,
+          "triggered_lpd_calls": 69,
+          "lazy_lpr_call_reduction_pct": 95.43,
+          "single_frame_reads": 69,
+          "single_frame_regex_valid_rate": 0.971,
+          "temporal_voting_regex_valid_rate": 0.9167,
+          "total_tracks_seen": 18,
+          "confirmed_tracks": 11,
+          "unconfirmed_tracks": 1,
+          "pending_tracks": 1,
+          "total_flips": 11,
+          "lpr_consensus_flip_rate": 0.6111
+        },
+        "peak_vram_mb": 631.1,
+        "peak_rss_mb": 1697.69,
+        "ingest_active_kind": "ffmpeg_nvdec",
+        "bundle_size_mb": 21.176
+      },
+      "profile_b_cpu_openvino_stride3": {
+        "profile_name": "profile_b_cpu_openvino_stride3",
+        "backend": "openvino_cpu",
+        "backend_detail": "veh=openvino:CPU|lpd=openvino:CPU|ocr=openvino:CPU",
+        "camera_id": "vid2107_113031",
+        "frames": 300,
+        "detector_runs": 102,
+        "motion_skipped_frames": 0,
+        "effective_fps": 60.95,
+        "latency_mean_ms": 16.408,
+        "latency_p95_ms": 52.714,
+        "total_violations": 10,
+        "flow_totals": {
+          "main_line": {
+            "toward_cam": {},
+            "away_from_cam": {
+              "truck": 3,
+              "person": 5,
+              "motorbike": 7,
+              "car": 2
+            }
+          }
+        },
+        "lpr_summary": {
+          "eligible_track_observations": 447,
+          "triggered_lpd_calls": 66,
+          "lazy_lpr_call_reduction_pct": 85.23,
+          "single_frame_reads": 66,
+          "single_frame_regex_valid_rate": 0.9242,
+          "temporal_voting_regex_valid_rate": 0.5,
+          "total_tracks_seen": 18,
+          "confirmed_tracks": 5,
+          "unconfirmed_tracks": 0,
+          "pending_tracks": 5,
+          "total_flips": 14,
+          "lpr_consensus_flip_rate": 0.7778
+        },
+        "peak_vram_mb": 563.1,
+        "peak_rss_mb": 2206.24,
+        "ingest_active_kind": "opencv_cpu",
+        "bundle_size_mb": 26.472
+      },
+      "profile_b_cpu_onnx_stride3": {
+        "profile_name": "profile_b_cpu_onnx_stride3",
+        "backend": "onnx_cpu",
+        "backend_detail": "veh=onnxruntime:CPUExecutionProvider|lpd=onnxruntime:CPUExecutionProvider|ocr=onnxruntime:CPUExecutionProvider",
+        "camera_id": "vid2107_113031",
+        "frames": 300,
+        "detector_runs": 102,
+        "motion_skipped_frames": 0,
+        "effective_fps": 39.7,
+        "latency_mean_ms": 25.189,
+        "latency_p95_ms": 87.313,
+        "total_violations": 10,
+        "flow_totals": {
+          "main_line": {
+            "toward_cam": {},
+            "away_from_cam": {
+              "truck": 3,
+              "person": 5,
+              "motorbike": 7,
+              "car": 2
+            }
+          }
+        },
+        "lpr_summary": {
+          "eligible_track_observations": 447,
+          "triggered_lpd_calls": 66,
+          "lazy_lpr_call_reduction_pct": 85.23,
+          "single_frame_reads": 66,
+          "single_frame_regex_valid_rate": 0.9242,
+          "temporal_voting_regex_valid_rate": 0.5,
+          "total_tracks_seen": 18,
+          "confirmed_tracks": 5,
+          "unconfirmed_tracks": 0,
+          "pending_tracks": 5,
+          "total_flips": 14,
+          "lpr_consensus_flip_rate": 0.7778
+        },
+        "peak_vram_mb": 563.1,
+        "peak_rss_mb": 2439.39,
+        "ingest_active_kind": "opencv_cpu",
+        "bundle_size_mb": 26.153
+      }
+    }
+  }
+}
