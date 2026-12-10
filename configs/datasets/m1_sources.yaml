@@ -1,0 +1,35 @@
+schema_version: "1.0"
+profile: m1-smoke
+
+drive:
+  folder_name: VID_1908
+  folder_id: 1XUkgvEYWAj1IF3E6KHsvA9007_v01Ihc
+  min_gap_sec: 600.0
+  clips:
+    - clip_id: vid1908_img0578_val_01
+      source_file_id: 1TW7ZnmMuHx2syMIKGz9DUy_tfuKW4Gn9
+      source_filename: HD_1.920 x 1.080_IMG_0578.MOV
+      session_id: vid1908_img0578
+      split: val
+      start_sec: 0.0
+      duration_sec: 60.0
+    - clip_id: vid1908_img0577_test_01
+      source_file_id: 1OIb0qAHkmfACCBMKjmvkV_FYS0Tg_rhl
+      source_filename: 4K_3.840 x 2.160_IMG_0577.MOV
+      session_id: vid1908_img0577
+      split: test
+      start_sec: 0.0
+      duration_sec: 60.0
+
+kaggle:
+  lpd:
+    slug: duydieunguyen/licenseplates
+    raw_dir: data/raw/kaggle_lpd
+    prepared_dir: data/prepared/lpd
+  lpr:
+    slug: wirqhuy/vietnamese-license-plate-ocr
+    raw_dir: data/raw/kaggle_lpr
+    prepared_dir: data/prepared/lpr
+
+visdrone_anchor:
+  val_dir: ../edge-mtmc-tracker/data/prepared/visdrone_mot/val

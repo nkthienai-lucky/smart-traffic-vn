@@ -1,0 +1,36 @@
+schema_version: "1.0"
+datasets:
+  - name: vid_1908
+    source_type: google_drive
+    source_id: 1XUkgvEYWAj1IF3E6KHsvA9007_v01Ihc
+    license: Internal Field Video (User Provided)
+    usage_scope: internal-benchmark-and-active-learning
+    split_policy: session-boundary (file_id / >= 600s temporal gap)
+
+  - name: vid_2107
+    source_type: google_drive
+    source_id: 1XxIQckKnaxcQdNUlHv9-rkbWO4J6BZ9m
+    license: Internal Field Video (User Provided)
+    usage_scope: internal-benchmark-and-active-learning
+    split_policy: session-boundary (file_id / >= 600s temporal gap)
+
+  - name: kaggle_lpd
+    source_type: kaggle
+    source_id: duydieunguyen/licenseplates
+    license: Unknown
+    usage_scope: research/benchmark-only
+    classes: ["LpD", "LpV"]
+    split_policy: source-split-or-70-30-phash-clustered
+
+  - name: kaggle_lpr
+    source_type: kaggle
+    source_id: wirqhuy/vietnamese-license-plate-ocr
+    license: MIT
+    usage_scope: commercial-safe
+    split_policy: source-split-or-70-30-multihash-dedup
+
+  - name: visdrone2019_mot_val
+    source_type: local_anchor
+    source_id: ../edge-mtmc-tracker/data/prepared/visdrone_mot/val
+    license: Research Benchmark Anchor
+    usage_scope: sct-trackeval-anchor
