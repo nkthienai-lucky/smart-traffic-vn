@@ -91,7 +91,7 @@ warn_unreachable = true
 disallow_any_generics = true
 
 [[tool.mypy.overrides]]
-module = ["cv2", "cv2.*", "gdown", "gdown.*", "imagehash", "imagehash.*", "ultralytics", "ultralytics.*", "onnxruntime", "onnxruntime.*", "pynvml", "scipy.*", "trackeval.*"]
+module = ["cv2", "cv2.*", "gdown", "gdown.*", "imagehash", "imagehash.*", "ultralytics", "ultralytics.*", "onnxruntime", "onnxruntime.*", "onnxslim", "onnxslim.*", "pynvml", "scipy.*", "torch", "torch.*", "trackeval.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
