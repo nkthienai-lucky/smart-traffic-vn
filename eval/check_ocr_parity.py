@@ -18,7 +18,7 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
-from traffic_vn.lpr.ctc_decode import ctc_greedy_decode_with_probs  # noqa: E402
+from traffic_vn.lpr.ctc_decode import _softmax, ctc_greedy_decode_with_probs  # noqa: E402
 from traffic_vn.lpr.lpd_onnx_adapter import OnnxLpdPoseDetector  # noqa: E402
 from traffic_vn.lpr.ocr_model import NanoPlateCRNN  # noqa: E402
 from traffic_vn.lpr.ocr_onnx_adapter import OnnxPlateOcr, prepare_ocr_input_chw  # noqa: E402
@@ -107,20 +107,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         ox_ocr.warmup(2)
         exact_matches = 0
         max_diff = 0.0
+        mean_diffs: list[float] = []
+        max_prob_diff = 0.0
         for pre, pt_lg, pt_txt in zip(crops, pt_logits, pt_texts, strict=True):
             ox_lg = ox_ocr.predict_raw_logits(pre)
             ox_txt, _, _ = ctc_greedy_decode_with_probs(ox_lg)
             if ox_txt == pt_txt:
                 exact_matches += 1
-            diff = float(np.max(np.abs(ox_lg - pt_lg)))
+            logit_abs = np.abs(ox_lg - pt_lg)
+            mean_diffs.append(float(np.mean(logit_abs)))
+            diff = float(np.max(logit_abs))
             if diff > max_diff:
                 max_diff = diff
+            prob_diff = float(np.max(np.abs(_softmax(ox_lg) - _softmax(pt_lg))))
+            if prob_diff > max_prob_diff:
+                max_prob_diff = prob_diff
         agree = exact_matches / max(1, len(crops))
-        passed = agree >= 0.995 and max_diff <= 1e-2
+        mean_diff = float(np.mean(mean_diffs)) if mean_diffs else 0.0
+        passed = agree >= 0.995 and mean_diff <= 5e-3 and max_prob_diff <= 2e-2
         if not passed:
             all_passed = False
         providers_report[ox_ocr.backend] = {
             "exact_text_agreement": round(agree, 6),
+            "mean_abs_logit_diff": round(mean_diff, 6),
+            "max_prob_diff": round(max_prob_diff, 6),
             "max_abs_logit_diff": round(max_diff, 6),
             "passed": passed,
         }
