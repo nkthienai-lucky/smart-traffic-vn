@@ -58,9 +58,9 @@ flowchart LR
 
 ---
 
-## Lộ trình Quickstart dự kiến (Triển khai từ M1–M5)
+## Hướng dẫn Khởi chạy & Tái lập End-to-End (`M1–M6`)
 
-> *Lưu ý: Đã hoàn thành **`M1–M3`** (cổng verify 7 lớp, Data QA, `YOLO11n_vn_e1` Fine-Tune, `PerspectiveCBIoUTracker`, `YOLO11n-pose` 4-Corner LPD, `NanoPlateCRNN` OCR + Lazy Best-Zone Temporal Voting); xem đặc tả `M1–M3` trong `docs/superpowers/specs/`.*
+> *Ghi chú: Toàn bộ các mốc **`M0–M6`** đã hoàn tất; xem nhật ký nghiệm thu chi tiết tại [`STATUS.md`](./STATUS.md) và Post-Mortem tại [`docs/06-POST-MORTEM-AND-CV-EDGE-SDK-EXTRACTION.md`](./docs/06-POST-MORTEM-AND-CV-EDGE-SDK-EXTRACTION.md).*
 
 ```bash
 # M1: Tạo môi trường uv ghim Python 3.12 (tương thích RTX 5060 sm_120) & chạy cổng verify 7 lớp

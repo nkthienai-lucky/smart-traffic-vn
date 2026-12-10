@@ -9,7 +9,7 @@
 
 | Hạng mục KPI (`docs/01` §4) | Ngưỡng mục tiêu | Kết quả thực đo | Trạng thái | Git SHA / Artifact đối chứng |
 |---|---|---|---|---|
-| **Kích thước All-Nano** | `<= 3.0M` params/stage; ONNX `< 12.5 MiB` FP32 / `< 5–10 MiB` FP16 | Veh `E1`: `2.64M` (`10.17 MiB` ONNX / `7.36 MiB` TRT FP16); LPD `4-Corner`: `2.68M` (`10.35 MiB` / `8.4 MiB` FP16); OCR: `1.47M` (`5.63 MiB` / `3.7 MiB` FP16) — tổng FP16 `.engine` `19.348 MiB` | **PASS** | `aec0ff5`, `000a711`, `a47039c` · [M5_edge_profiles_benchmark.json](../eval/results/M5_edge_profiles_benchmark.json) |
+| **Kích thước All-Nano** | `<= 3.0M` params/stage; ONNX `< 12.5 MiB` FP32 / `< 5–10 MiB` FP16 | Veh `E1`: `2.64M` (`10.17 MiB` ONNX / `7.36 MiB` TRT FP16); LPD `4-Corner`: `2.68M` (`10.35 MiB` / `8.38 MiB` FP16); OCR: `1.47M` (`5.63 MiB` / `3.61 MiB` FP16) — tổng FP16 `.engine` `19.348 MiB` | **PASS** | `aec0ff5`, `000a711`, `a47039c` · [M5_edge_profiles_benchmark.json](../eval/results/M5_edge_profiles_benchmark.json) |
 | **Vehicle Det (`VN Silver Val`)** | `>= +8% mAP50` so với `YOLO11n` Zero-Shot (`B0`) | `mAP50`: `0.3533 -> 0.4938` (**`+14.05 pt`**); `motorbike`: `0.3541 -> 0.6719` (**`+31.78 pt`**); `mean_low_conf`: `73.14% -> 46.86%` | **PASS** | `aec0ff5` · [M2_detector_ablation.json](../eval/results/M2_detector_ablation.json) |
 | **Perspective Tracking (`10 FPS`)** | Giảm `IDSW`/tăng `HOTA` so với `ByteTrack` & giảm VN Frag/Ghost | `VisDrone 10 FPS`: `HOTA` `18.20 -> 20.04%` (`B0`), `17.65 -> 19.82%` (`E1`, `+2.17 pt`); giảm VN Proxy Frag & Ghost trên cả 4 clip | **PASS** | `aec0ff5` · [M2_tracker_ablation.json](../eval/results/M2_tracker_ablation.json) |
 | **4-Corner LPD (`LpD`/`LpV`)** | `mAP50 >= 0.90` + góc 4 điểm ổn định | `mAP50 = 0.9844` (`LpD=0.9901`, `LpV=0.9788`), `Pose mAP50 = 0.989`, corner error `0.02809` (`2.81%` diag) | **PASS** | `000a711` · [M3_lpd_ablation.json](../eval/results/M3_lpd_ablation.json) |
@@ -30,7 +30,7 @@
 
 ### 2.2. Những hạn chế minh bạch (Known Limitations)
 - **Homography xấp xỉ mặt đường:** Bộ camera YAML mặc định dùng `calibration_mode: approximate_urban_lane_3_5m` (ước lượng chuẩn `3.5 m/làn`) do video Drive không có súng bắn tốc độ / trắc địa mặt đường. Triển khai thực địa cần đo 4 điểm thực trên mặt đường thực tế (`surveyed_ground_truth`) cho từng camera.
-- **LPR trên CPU `detect_stride=3` với góc rộng:** Khi detector chạy thưa mỗi 3 frame ở độ phân giải hạ `1280x720`, số lần thu thập frame đạt chuẩn Best-Zone cho một xe đi nhanh giảm hơn so với `1080p/4K @ 30 FPS`, dẫn đến ít track khóa `CONFIRMED` kịp trong cửa sổ clip 10s (`vid1908_img0577`: `0` CPU vs `13` GPU, dù đếm lưu lượng và tốc độ vẫn đồng nhất).
+- **LPR trên CPU `detect_stride=3` với góc rộng:** Khi detector chạy thưa mỗi 3 frame ở độ phân giải hạ `1280x720`, số lần thu thập frame đạt chuẩn Best-Zone cho một xe đi nhanh giảm hơn so với `1080p/4K @ 30 FPS`, dẫn đến ít track khóa `CONFIRMED` kịp trong cửa sổ clip 10s (`vid1908_img0577`: `0` biển CPU vs `13` GPU, tốc độ cực đại tương đương `62.48` vs `61.47 km/h`, nhưng tổng `flow_events` CPU thấp hơn ở nhóm vật thể nhỏ/xa: `47` vs `61`).
 
 ---
 
