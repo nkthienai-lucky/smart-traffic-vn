@@ -1,0 +1,254 @@
+"""License-clean ONNX Runtime Nano detector implementing BaseDetector."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+from traffic_vn.detectors.base import sanitize_raw_detections
+from traffic_vn.detectors.budget import check_nano_budget, count_onnx_params
+from traffic_vn.errors import AppError, ErrorCode
+from traffic_vn.logging_utils import StructuredLogger, get_logger
+from traffic_vn.schemas import Detection
+
+# COCO column indices aligned with CANONICAL_CLASSES 0..5:
+# 0: motorbike (COCO 3), 1: car (2), 2: bus (5), 3: truck (7), 4: bicycle (1), 5: person (0)
+_CANONICAL_COCO_COLS = np.array([3, 2, 5, 7, 1, 0], dtype=np.int64)
+
+
+def letterbox_square(
+    frame_bgr: np.ndarray,
+    new_shape: int = 640,
+    color: tuple[int, int, int] = (114, 114, 114),
+) -> tuple[np.ndarray, float, float, float]:
+    """Resize and pad frame to square (new_shape, new_shape) matching Ultralytics LetterBox."""
+    orig_h, orig_w = frame_bgr.shape[:2]
+    scale = min(new_shape / orig_h, new_shape / orig_w)
+    new_unpad_w = round(orig_w * scale)
+    new_unpad_h = round(orig_h * scale)
+    dw = (new_shape - new_unpad_w) / 2.0
+    dh = (new_shape - new_unpad_h) / 2.0
+
+    resized = (
+        cv2.resize(frame_bgr, (new_unpad_w, new_unpad_h), interpolation=cv2.INTER_LINEAR)
+        if (orig_w, orig_h) != (new_unpad_w, new_unpad_h)
+        else frame_bgr
+    )
+
+    top = round(dh - 0.1)
+    bottom = round(dh + 0.1)
+    left = round(dw - 0.1)
+    right = round(dw + 0.1)
+    padded = cv2.copyMakeBorder(
+        resized,
+        top,
+        bottom,
+        left,
+        right,
+        cv2.BORDER_CONSTANT,
+        value=color,
+    )
+    return padded, scale, float(left), float(top)
+
+
+def decode_yolo_onnx_output(
+    raw_output: np.ndarray,
+    *,
+    orig_wh: tuple[int, int],
+    scale: float,
+    pad_left: float,
+    pad_top: float,
+    conf_floor: float = 0.10,
+    iou_thres: float = 0.70,
+    max_det: int = 500,
+    logger: StructuredLogger | None = None,
+) -> list[Detection]:
+    """Decode single-frame (84, 8400) YOLO ONNX head output into canonical Detections."""
+    arr = np.asarray(raw_output, dtype=np.float32)
+    if arr.ndim == 3 and arr.shape[0] == 1:
+        arr = arr[0]
+    if arr.ndim != 2 or arr.shape[0] < 12:
+        raise AppError(
+            ErrorCode.CV_MODEL_001,
+            f"Unexpected ONNX output tensor shape {raw_output.shape}",
+        )
+
+    preds = arr.T  # (8400, 84)
+    cls_scores = preds[:, 4 + _CANONICAL_COCO_COLS]  # (8400, 6)
+    cls_ids = np.argmax(cls_scores, axis=1)
+    confs = cls_scores[np.arange(len(preds)), cls_ids]
+
+    keep_mask = confs >= conf_floor
+    if not np.any(keep_mask):
+        return []
+
+    kept_boxes = preds[keep_mask, :4]
+    kept_confs = confs[keep_mask]
+    kept_cids = cls_ids[keep_mask]
+
+    cx = kept_boxes[:, 0]
+    cy = kept_boxes[:, 1]
+    bw = kept_boxes[:, 2]
+    bh = kept_boxes[:, 3]
+    x1 = cx - 0.5 * bw
+    y1 = cy - 0.5 * bh
+
+    nms_boxes = np.stack([x1, y1, bw, bh], axis=1).tolist()
+    nms_scores = kept_confs.astype(float).tolist()
+    indices_raw = cv2.dnn.NMSBoxes(
+        nms_boxes,
+        nms_scores,
+        score_threshold=conf_floor,
+        nms_threshold=iou_thres,
+    )
+    if len(indices_raw) == 0:
+        return []
+
+    indices = np.asarray(indices_raw, dtype=np.int64).reshape(-1)
+    order = indices[np.argsort(-kept_confs[indices])]
+    if len(order) > max_det:
+        order = order[:max_det]
+
+    sel_cx = cx[order]
+    sel_cy = cy[order]
+    sel_bw = bw[order]
+    sel_bh = bh[order]
+
+    ux1 = (sel_cx - 0.5 * sel_bw - pad_left) / scale
+    uy1 = (sel_cy - 0.5 * sel_bh - pad_top) / scale
+    ux2 = (sel_cx + 0.5 * sel_bw - pad_left) / scale
+    uy2 = (sel_cy + 0.5 * sel_bh - pad_top) / scale
+    unletterboxed = np.stack([ux1, uy1, ux2, uy2], axis=1)
+
+    orig_w, orig_h = orig_wh
+    return sanitize_raw_detections(
+        unletterboxed,
+        kept_confs[order],
+        kept_cids[order],
+        orig_w,
+        orig_h,
+        logger=logger,
+    )
+
+
+class OnnxNanoDetector:
+    """ONNX Runtime detector enforcing All-Nano budget and deterministic YOLO parity."""
+
+    def __init__(
+        self,
+        onnx_path: Path | str,
+        *,
+        providers: Sequence[str] | None = None,
+        imgsz: int = 640,
+        conf_floor: float = 0.10,
+        iou_thres: float = 0.70,
+        max_det: int = 500,
+        logger: StructuredLogger | None = None,
+    ) -> None:
+        self._onnx_path = Path(onnx_path)
+        self._imgsz = imgsz
+        self._conf_floor = conf_floor
+        self._iou_thres = iou_thres
+        self._max_det = max_det
+        self._logger = logger or get_logger("onnx_nano_detector")
+
+        self._param_count = count_onnx_params(self._onnx_path)
+        check_nano_budget(self._param_count, self._onnx_path)
+
+        available = set(ort.get_available_providers())
+        req_providers = list(providers) if providers is not None else ["CPUExecutionProvider"]
+        selected = [p for p in req_providers if p in available]
+        if not selected:
+            selected = ["CPUExecutionProvider"]
+
+        self._session = ort.InferenceSession(str(self._onnx_path), providers=selected)
+        self._active_provider = self._session.get_providers()[0]
+        self._input_name = self._session.get_inputs()[0].name
+        self._output_name = self._session.get_outputs()[0].name
+
+    @property
+    def model_name(self) -> str:
+        return self._onnx_path.stem
+
+    @property
+    def param_count(self) -> int:
+        return self._param_count
+
+    @property
+    def backend(self) -> str:
+        return f"onnxruntime:{self._active_provider}"
+
+    def warmup(self, iters: int = 2) -> None:
+        """Warm up ONNX Runtime session with blank frames."""
+        dummy = np.zeros((self._imgsz, self._imgsz, 3), dtype=np.uint8)
+        for _ in range(max(1, iters)):
+            self.predict(dummy)
+
+    def _preprocess(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, float, float, float]:
+        padded, scale, pad_l, pad_t = letterbox_square(frame_bgr, new_shape=self._imgsz)
+        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+        chw = np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0
+        return chw, scale, pad_l, pad_t
+
+    def predict(self, frame_bgr: np.ndarray) -> list[Detection]:
+        """Run single-frame ONNX inference."""
+        return self.predict_batch([frame_bgr])[0]
+
+    def predict_batch(self, frames_bgr: Sequence[np.ndarray]) -> list[list[Detection]]:
+        """Run inference over a sequence of frames (micro-batched at 1 if static batch=1)."""
+        if not frames_bgr:
+            return []
+
+        input_shape = self._session.get_inputs()[0].shape
+        static_bs = input_shape[0] if isinstance(input_shape[0], int) else None
+
+        outputs: list[list[Detection]] = []
+        if static_bs == 1 or len(frames_bgr) == 1:
+            for frame in frames_bgr:
+                h, w = frame.shape[:2]
+                chw, scale, pad_l, pad_t = self._preprocess(frame)
+                batch = np.expand_dims(chw, axis=0)
+                raw = self._session.run([self._output_name], {self._input_name: batch})[0]
+                outputs.append(
+                    decode_yolo_onnx_output(
+                        raw[0],
+                        orig_wh=(w, h),
+                        scale=scale,
+                        pad_left=pad_l,
+                        pad_top=pad_t,
+                        conf_floor=self._conf_floor,
+                        iou_thres=self._iou_thres,
+                        max_det=self._max_det,
+                        logger=self._logger,
+                    )
+                )
+            return outputs
+
+        metas: list[tuple[int, int, float, float, float]] = []
+        batch_list: list[np.ndarray] = []
+        for frame in frames_bgr:
+            h, w = frame.shape[:2]
+            chw, scale, pad_l, pad_t = self._preprocess(frame)
+            batch_list.append(chw)
+            metas.append((w, h, scale, pad_l, pad_t))
+        batch_arr = np.stack(batch_list, axis=0)
+        raw_batch = self._session.run([self._output_name], {self._input_name: batch_arr})[0]
+        for raw_single, (w, h, scale, pad_l, pad_t) in zip(raw_batch, metas, strict=True):
+            outputs.append(
+                decode_yolo_onnx_output(
+                    raw_single,
+                    orig_wh=(w, h),
+                    scale=scale,
+                    pad_left=pad_l,
+                    pad_top=pad_t,
+                    conf_floor=self._conf_floor,
+                    iou_thres=self._iou_thres,
+                    max_det=self._max_det,
+                    logger=self._logger,
+                )
+            )
+        return outputs

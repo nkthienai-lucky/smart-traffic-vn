@@ -1,0 +1,114 @@
+"""Unit tests for OnnxNanoDetector decoding, letterbox, budget guard, and 4-gate parity."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from eval.check_detector_parity import evaluate_parity
+from traffic_vn.detectors.base import sanitize_raw_detections
+from traffic_vn.detectors.budget import check_nano_budget
+from traffic_vn.detectors.onnx_adapter import decode_yolo_onnx_output, letterbox_square
+from traffic_vn.errors import AppError, ErrorCode
+from traffic_vn.logging_utils import get_logger
+from traffic_vn.schemas import Detection
+
+
+def test_budget_guard_rejects_over_3m_params_and_over_10mb_onnx(tmp_path: Path) -> None:
+    check_nano_budget(2_600_000)
+
+    with pytest.raises(AppError) as param_err:
+        check_nano_budget(3_000_001)
+    assert param_err.value.code == ErrorCode.CV_MODEL_005
+
+    missing_onnx = tmp_path / "missing.onnx"
+    with pytest.raises(AppError) as missing_err:
+        check_nano_budget(2_500_000, missing_onnx)
+    assert missing_err.value.code == ErrorCode.CV_MODEL_001
+
+    big_onnx = tmp_path / "big.onnx"
+    big_onnx.write_bytes(b"\x00" * (10 * 1024 * 1024 + 64))
+    with pytest.raises(AppError) as size_err:
+        check_nano_budget(2_500_000, big_onnx)
+    assert size_err.value.code == ErrorCode.CV_MODEL_005
+
+
+def test_onnx_decode_letterbox_nms_and_boundary_validation() -> None:
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    padded, scale, pad_l, pad_t = letterbox_square(frame, 640)
+    assert padded.shape == (640, 640, 3)
+    assert scale == pytest.approx(640.0 / 1920.0)
+    assert pad_l == pytest.approx(0.0)
+    assert pad_t == pytest.approx(140.0)
+
+    # Dummy (1, 84, 8400) tensor:
+    # Anchor 0: high-conf motorbike (COCO 3 -> canonical 0)
+    # Anchor 1: overlapping lower-conf motorbike (suppressed by NMS iou=0.70)
+    # Anchor 2: below conf_floor (0.05 < 0.10)
+    # Anchor 3: car (COCO 2 -> canonical 1) at 0.35
+    tensor = np.zeros((1, 84, 8400), dtype=np.float32)
+    tensor[0, :4, 0] = [320.0, 320.0, 60.0, 80.0]
+    tensor[0, 4 + 3, 0] = 0.85
+
+    tensor[0, :4, 1] = [321.0, 321.0, 60.0, 80.0]
+    tensor[0, 4 + 3, 1] = 0.60
+
+    tensor[0, :4, 2] = [100.0, 320.0, 40.0, 40.0]
+    tensor[0, 4 + 3, 2] = 0.05
+
+    tensor[0, :4, 3] = [150.0, 260.0, 100.0, 60.0]
+    tensor[0, 4 + 2, 3] = 0.35
+
+    dets = decode_yolo_onnx_output(
+        tensor,
+        orig_wh=(1920, 1080),
+        scale=scale,
+        pad_left=pad_l,
+        pad_top=pad_t,
+        conf_floor=0.10,
+        iou_thres=0.70,
+    )
+    assert len(dets) == 2
+    assert dets[0].class_id == 0
+    assert dets[0].class_name == "motorbike"
+    assert dets[0].conf == pytest.approx(0.85, abs=1e-5)
+    assert dets[1].class_id == 1
+    assert dets[1].class_name == "car"
+
+    # Empty tensor returns []
+    empty = decode_yolo_onnx_output(
+        np.zeros((1, 84, 8400), dtype=np.float32),
+        orig_wh=(1920, 1080),
+        scale=scale,
+        pad_left=pad_l,
+        pad_top=pad_t,
+    )
+    assert empty == []
+
+
+def test_sanitize_raw_detections_logs_cv_track_001_on_invalid_boxes() -> None:
+    buf = io.StringIO()
+    logger = get_logger("det_test", stream=buf)
+    boxes = np.array([[10.0, 10.0, 50.0, 50.0], [np.nan, 0.0, 20.0, 20.0]], dtype=np.float32)
+    confs = np.array([0.8, 0.9], dtype=np.float32)
+    cids = np.array([0, 1], dtype=np.int32)
+    out = sanitize_raw_detections(boxes, confs, cids, 640, 480, logger=logger, frame_id=1)
+    assert len(out) == 1
+    assert "CV_TRACK_001" in buf.getvalue()
+
+
+def test_four_gate_parity_pass_and_fail() -> None:
+    d1 = Detection(xyxy=(10.0, 20.0, 110.0, 120.0), conf=0.8, class_id=0, class_name="motorbike")
+    d2 = Detection(xyxy=(10.2, 20.1, 109.9, 120.0), conf=0.79, class_id=0, class_name="motorbike")
+    ok = evaluate_parity([[d1]], [[d2]])
+    assert ok.passed
+    assert ok.class_agreement == 1.0
+    assert ok.mean_matched_iou >= 0.98
+
+    d_wrong_cls = Detection(xyxy=(10.0, 20.0, 110.0, 120.0), conf=0.8, class_id=1, class_name="car")
+    bad = evaluate_parity([[d1]], [[d_wrong_cls]])
+    assert not bad.passed
+    assert bad.class_agreement == 0.0
