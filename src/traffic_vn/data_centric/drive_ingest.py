@@ -7,9 +7,11 @@ import json
 import os
 import shutil
 import subprocess
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import scrub_secrets
@@ -66,33 +68,58 @@ def resolve_gdrive_bin() -> str:
     return "gdrive"
 
 
-def download_drive_file(
-    file_id: str,
-    dest_path: Path,
-    *,
-    force: bool = False,
-    gdrive_bin: str | None = None,
-) -> Path:
-    """Download a Google Drive file via gdrive readonly download."""
-    if dest_path.is_file() and dest_path.stat().st_size > 0 and not force:
-        return dest_path
+def _download_via_gdown(file_id: str, tmp_path: Path) -> None:
+    import gdown
 
-    cmd_bin = gdrive_bin or resolve_gdrive_bin()
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
-    if tmp_path.exists():
-        tmp_path.unlink()
-
-    cmd = [cmd_bin, "readonly", "download", file_id, "--out", str(tmp_path)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    except OSError as exc:
+        out = gdown.download(id=file_id, output=str(tmp_path), quiet=False)
+    except Exception as exc:
+        if tmp_path.exists():
+            tmp_path.unlink()
         raise AppError(
             ErrorCode.CV_INGEST_001,
-            f"Failed launching gdrive CLI for file_id={file_id}: {scrub_secrets(exc)}",
+            f"gdown download failed for file_id={file_id}: {scrub_secrets(exc)}",
         ) from exc
 
-    if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+    if out is None or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise AppError(
+            ErrorCode.CV_INGEST_001,
+            f"gdown returned empty/None output for file_id={file_id}",
+        )
+
+
+def _download_via_gdrive(
+    file_id: str,
+    tmp_path: Path,
+    *,
+    gdrive_bin: str | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    cmd_bin = gdrive_bin or resolve_gdrive_bin()
+    cmd = [cmd_bin, "readonly", "download", file_id, "--out", str(tmp_path)]
+
+    for attempt in range(2):
+        if tmp_path.exists():
+            tmp_path.unlink()
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        except OSError as exc:
+            raise AppError(
+                ErrorCode.CV_INGEST_001,
+                f"Failed launching gdrive CLI for file_id={file_id}: {scrub_secrets(exc)}",
+            ) from exc
+
+        if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+            return
+
+        output = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        is_rate_limit = "RATE_LIMIT_EXCEEDED" in output or "rateLimitExceeded" in output
+        if is_rate_limit and attempt == 0:
+            sleep_fn(65.0)
+            continue
+
         if tmp_path.exists():
             tmp_path.unlink()
         err_detail = scrub_secrets(proc.stderr or proc.stdout)
@@ -100,6 +127,36 @@ def download_drive_file(
             ErrorCode.CV_INGEST_001,
             f"gdrive download failed for file_id={file_id}: {err_detail}",
         )
+
+
+def download_drive_file(
+    file_id: str,
+    dest_path: Path,
+    *,
+    force: bool = False,
+    gdrive_bin: str | None = None,
+    download_mode: Literal["auto", "http", "gdrive"] = "auto",
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Path:
+    """Download a Google Drive file via public HTTP (gdown) or gdrive CLI."""
+    if dest_path.is_file() and dest_path.stat().st_size > 0 and not force:
+        return dest_path
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
+    if tmp_path.exists():
+        tmp_path.unlink()
+
+    if download_mode == "http":
+        _download_via_gdown(file_id, tmp_path)
+    elif download_mode == "gdrive":
+        _download_via_gdrive(file_id, tmp_path, gdrive_bin=gdrive_bin, sleep_fn=sleep_fn)
+    else:
+        try:
+            _download_via_gdown(file_id, tmp_path)
+        except AppError:
+            _download_via_gdrive(file_id, tmp_path, gdrive_bin=gdrive_bin, sleep_fn=sleep_fn)
+
     tmp_path.replace(dest_path)
     return dest_path
 
