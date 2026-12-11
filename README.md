@@ -2,7 +2,7 @@
 
 **All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal Voting, Homography Speed & Data-Centric CV**
 
-> **Trạng thái:** **`M0–M6 Complete`** (`All-Nano Edge Vietnamese Traffic Analytics — Verified E2E on VID_2107 & VID_1908`; `93` unit/property tests + `6` integration tests + `qa_gate` PASS)  
+> **Trạng thái:** **`M0–M10 Complete`** (`All-Nano Edge Vietnamese Traffic Analytics, Rust PyO3 Tracker, All-Nano Re-ID/MTMC & YOLO11n_vn_v3 — Verified E2E on VID_2107 & VID_1908`; `119` unit/property tests + `6` integration tests + `qa_gate` PASS)  
 > Dự án thứ hai (**Project 2**) trong không gian [`AI-Engineer-CV`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap), triển khai theo mô hình **Independent Polyrepo** nằm ngang hàng với [`edge-mtmc-tracker`](https://github.com/nkthienai-lucky/edge-mtmc-tracker) (`M0–M7 Complete`).
 
 **`smart-traffic-vn`** giải quyết trực diện các bài toán đặc thù của **giao thông đường phố Việt Nam** trên phần cứng **Edge giới hạn tài nguyên**:
@@ -58,9 +58,9 @@ flowchart LR
 
 ---
 
-## Hướng dẫn Khởi chạy & Tái lập End-to-End (`M1–M6`)
+## Hướng dẫn Khởi chạy & Tái lập End-to-End (`M1–M10`)
 
-> *Ghi chú: Toàn bộ các mốc **`M0–M6`** đã hoàn tất; xem nhật ký nghiệm thu chi tiết tại [`STATUS.md`](./STATUS.md) và Post-Mortem tại [`docs/06-POST-MORTEM-AND-CV-EDGE-SDK-EXTRACTION.md`](./docs/06-POST-MORTEM-AND-CV-EDGE-SDK-EXTRACTION.md).*
+> *Ghi chú: Toàn bộ các mốc **`M0–M10`** đã hoàn tất; xem nhật ký nghiệm thu chi tiết tại [`STATUS.md`](./STATUS.md) và Post-Mortem tại [`docs/06-POST-MORTEM-AND-CV-EDGE-SDK-EXTRACTION.md`](./docs/06-POST-MORTEM-AND-CV-EDGE-SDK-EXTRACTION.md).*
 
 ```bash
 # M1: Tạo môi trường uv ghim Python 3.12 (tương thích RTX 5060 sm_120) & chạy cổng verify 7 lớp
@@ -93,11 +93,16 @@ uv sync --python 3.12 --extra gpu
 
 # M6: Nghiệm thu toàn trình E2E trên cả 4 clip VID_2107 / VID_1908 (GPU TRT FP16 & CPU OpenVINO)
 .venv/bin/python -m eval.verify_m6_e2e
+
+# M7–M10: Nâng cấp V2/V3 Detector, Rust PyO3 Tracker & All-Nano Re-ID / MTMC
+.venv/bin/python -m eval.bench_v2_upgrade
+.venv/bin/python -m eval.bench_m9_reid_mtmc
+.venv/bin/python -m eval.bench_v3_upgrade
 ```
 
 ---
 
-## Tóm tắt Kết quả Thực đo (`M1–M6`)
+## Tóm tắt Kết quả Thực đo (`M1–M10`)
 
 | Phân hệ / Milestone | Chỉ số cốt lõi (Số đo thực trên phần cứng đích) | Báo cáo đối chứng |
 |---|---|---|
@@ -107,6 +112,10 @@ uv sync --python 3.12 --extra gpu
 | **M4 Homography Speed & Violation FSM** | Synthetic GT (`10/15/30 FPS`, jitter `±1.5px`): `MAE = 0.207 km/h`; Far-field guard chặn `30/30` (0 tốc độ ảo `> 160 km/h`); FSM `P=1.0, R=1.0` | [M4_speed_and_fsm_synthetic_eval.json](./eval/results/M4_speed_and_fsm_synthetic_eval.json) · [M4_vn_analytics_replay.json](./eval/results/M4_vn_analytics_replay.json) |
 | **M5 Edge Profiles & 1,800-Frame Soak** | GPU (`NVDEC+TRT FP16`): `55.88–84.71 FPS` (`19.35 MiB` engines); CPU (`OpenVINO+Stride=3+MotionGate`): `60.95–80.61 FPS`; Soak `1,800` frames **`0.0 MiB` RSS/VRAM drift** | [M5_edge_profiles_benchmark.json](./eval/results/M5_edge_profiles_benchmark.json) · [M5_soak_test.json](./eval/results/M5_soak_test.json) |
 | **M6 Full 4-Clip E2E (`VID_2107` & `VID_1908`)** | **`8/8` runs PASS** (4 clips × GPU `48.00–83.91 FPS` & CPU `43.65–180.80 FPS`); SQLite WAL + FastAPI REST/WS JPEG + Rerun `.rrd` (`4.4–5.4 MiB/clip`) | [M6_e2e_verification.json](./eval/results/M6_e2e_verification.json) |
+| **M7 (`V2` + Rust Tracker + Async LPR)** | Silver Val `mAP50: 0.5167 -> 0.5968`; VisDrone `HOTA=37.79%`; Rust `15.9x` (`0.1617 ms/f`, `100%` parity); `1-Stream` `69.71 FPS` / `stride=2` `90.54 FPS`; `4-Stream B=4` `76.87` agg FPS | [M7_v2_upgrade_benchmark.json](./eval/results/M7_v2_upgrade_benchmark.json) |
+| **M8 (`Wave 0` GPU Zero-Sync & OpenVINO `384×640`)** | `runtime_020_045 mAP50: 0.5137 -> 0.5507`; VisDrone `HOTA=38.82%`; `4-Stream B=4` `80.55` agg FPS (`-100 MiB` VRAM); CPU `img0578` `118.51 FPS` (`-53.2%` RSS) | [M8_wave0_optimization_benchmark.json](./eval/results/M8_wave0_optimization_benchmark.json) · [M8_wave0_cpu_benchmark.json](./eval/results/M8_wave0_cpu_benchmark.json) |
+| **M9 (`Wave 1` All-Nano Re-ID & LPR-Fused MTMC)** | `OSNetAinDualPart` (`1.16M` ONNX params, `val_rank1=0.9500`); Rust Gallery `12.32× @ 1k` & `20.35× @ 10k`; Synthehicle Offline `IDF1=0.4487 / HOTA=0.3707` & Online `IDF1=0.3708 / HOTA=0.3348`; VN Handover Recall `0.8889 -> 0.9722` & `0/5` clone false merges | [M9_reid_train_and_parity.json](./eval/results/M9_reid_train_and_parity.json) · [M9_reid_mtmc_benchmark.json](./eval/results/M9_reid_mtmc_benchmark.json) |
+| **M10 (`Wave 2` `YOLO11n_vn_v3` Dual-Teacher WBF)** | `eval_010_070` TRT `mAP50: 0.5977 -> 0.6220`, `runtime_020_045` `0.5507 -> 0.5817`, 4-gate parity `all_passed=true`; VisDrone `HOTA=38.30%`; `4-Stream B=4` `99.22` agg FPS (`4–6` plates/stream); CPU `165.06 FPS` | [M10_v3_detector_benchmark.json](./eval/results/M10_v3_detector_benchmark.json) · [M10_v3_detector_parity.json](./eval/results/M10_v3_detector_parity.json) |
 
 ---
 
@@ -114,7 +123,7 @@ uv sync --python 3.12 --extra gpu
 
 | Tài liệu | Nội dung chính |
 |---|---|
-| **[STATUS.md](./STATUS.md)** | Tiến độ milestone `M0–M6` và **Benchmark Ledger** (tuyệt đối chỉ ghi số đo thật từ script sau khi chạy) |
+| **[STATUS.md](./STATUS.md)** | Tiến độ milestone `M0–M10` và **Benchmark Ledger** (tuyệt đối chỉ ghi số đo thật từ script sau khi chạy) |
 | **[LESSONS.md](./LESSONS.md)** | Bài học kỹ thuật kế thừa (`Pre-Code Research`) tách riêng khỏi nhật ký sự cố thực thi (`Post-Execution Incidents`) |
 | **[01 — PRD & Scope](./docs/01-PRD-AND-SCOPE.md)** | Bài toán giao thông VN, Personas, Goals/Non-Goals, KPIs định lượng & lộ trình `M0–M6` |
 | **[02 — System Architecture](./docs/02-ARCHITECTURE.md)** | Kiến trúc **All-Nano Edge Cascade** (GPU TRT & CPU/NPU OpenVINO/ONNX) + Data-Centric Active Learning loop |
