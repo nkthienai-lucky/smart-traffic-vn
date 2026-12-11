@@ -7,13 +7,13 @@ from typing import Any
 
 import cv2
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from traffic_vn.api.app import create_app
 from traffic_vn.data_centric.synth_vn_plates import generate_synthetic_vn_plates
 from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
 from traffic_vn.lpr.grammar import VN_OCR_ALPHABET, is_valid_vn_plate
-from traffic_vn.lpr.ocr_model import NanoPlateCRNNv2, build_ocr_model, export_ocr_onnx
 from traffic_vn.lpr.voting import TemporalPlateVoter
 from traffic_vn.reid.embedder import NanoReIDEmbedder
 from traffic_vn.runtime.multicam import MultiCamEdgeOrchestrator, MultiCamFrameHub
@@ -114,7 +114,8 @@ class _FakeReidRunner:
 
 
 def test_ocr_v2_budget_and_onnx_export(tmp_path: Path) -> None:
-    import torch
+    torch = pytest.importorskip("torch")  # torch ships only with the `gpu` extra
+    from traffic_vn.lpr.ocr_model import NanoPlateCRNNv2, build_ocr_model, export_ocr_onnx
 
     model = build_ocr_model("v2")
     assert isinstance(model, NanoPlateCRNNv2)

@@ -104,6 +104,13 @@ disallow_any_generics = true
 module = ["cv2", "cv2.*", "gdown", "gdown.*", "imagehash", "imagehash.*", "ultralytics", "ultralytics.*", "onnxruntime", "onnxruntime.*", "onnxslim", "onnxslim.*", "openvino", "openvino.*", "pynvml", "rerun", "rerun.*", "scipy.*", "tensorrt", "tensorrt.*", "torch", "torch.*", "torchvision", "torchvision.*", "trackeval.*", "traffic_vn_tracker_rs", "traffic_vn_tracker_rs.*"]
 ignore_missing_imports = true
 
+# torch is only installed by the `gpu` extra; CI type-checks the `cpu` env, where `nn.Module`
+# and `Dataset` resolve to Any. With torch installed the bases are fully typed and this check
+# can never fire, so disabling it here only removes the missing-torch artefact.
+[[tool.mypy.overrides]]
+module = ["traffic_vn.data_centric.train_ocr", "traffic_vn.lpr.ocr_model", "traffic_vn.reid.osnet_model"]
+disallow_subclassing_any = false
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]

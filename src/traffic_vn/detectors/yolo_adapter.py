@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from ultralytics import YOLO  # type: ignore[attr-defined]
+from ultralytics.models import YOLO
 
 from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES, COCO_TO_CANONICAL
 from traffic_vn.detectors.base import sanitize_raw_detections

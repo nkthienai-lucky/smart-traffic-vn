@@ -10,8 +10,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # ffprobe/ffmpeg are runtime deps of the ingest modules (no longer on ubuntu-latest images).
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - run: uv sync --python 3.12 --extra cpu
+      # --locked: fail if uv.lock is stale, so CI always uses the pinned tool versions (mypy, ruff).
+      - run: uv sync --locked --python 3.12 --extra cpu
+      # Rust/Python parity tests need the PyO3 extension in .venv (see LESSONS.md, M9).
+      - run: |
+          uvx --from 'maturin>=1.7,<2.0' maturin build --release -m crates/tracker-rs/Cargo.toml --interpreter .venv/bin/python -o /tmp/rust_wheels
+          uv pip install --reinstall /tmp/rust_wheels/*.whl
       - run: ./ops/verify.sh

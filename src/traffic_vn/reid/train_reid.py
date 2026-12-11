@@ -422,7 +422,7 @@ def train_and_export(
             sim_pk = emb @ emb.t()
             loss_decorr = 0.10 * (sim_pk[diff_mask] ** 2).mean() if bool(diff_mask.any()) else 0.0
             loss_pk = loss_id + loss_tri + loss_decorr
-            loss_pk.backward()  # type: ignore[no-untyped-call]
+            loss_pk.backward()  # type: ignore[no-untyped-call, unused-ignore]
 
             # Pass 2 (RKD + Cosine KD from ResNet34-VeRi776 on vn_vehicle_v2/images/train).
             loss_kd = torch.zeros((), device=device)
@@ -448,7 +448,7 @@ def train_and_export(
                 loss_rkd = F.smooth_l1_loss(s_s, s_t)
                 loss_cos = (1.0 - (proj_s * emb_t).sum(dim=1)).mean()
                 loss_kd = 0.6 * loss_rkd + 0.4 * loss_cos
-                loss_kd.backward()  # type: ignore[no-untyped-call]
+                loss_kd.backward()  # type: ignore[no-untyped-call, unused-ignore]
 
             opt.step()
             ep_loss_sum = ep_loss_sum + loss_pk.detach().float() + loss_kd.detach().float()

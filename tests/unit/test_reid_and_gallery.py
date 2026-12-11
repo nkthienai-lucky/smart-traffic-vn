@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import onnx
+import pytest
 from onnx import TensorProto, helper
 
 from traffic_vn.errors import ErrorCode
@@ -22,14 +23,14 @@ from traffic_vn.reid.embedder import (
     detect_embedding_collapse,
     encode_embedding_f16_b64,
 )
-from traffic_vn.reid.osnet_model import OSNetAinDualPart, count_model_parameters
 from traffic_vn.reid.pooling import DualPrototypePooler, part_aware_cosine_sim
 from traffic_vn.reid.quality_gate import LazyQualityGate
 from traffic_vn.schemas import ReidConfig, TrackState
 
 
 def test_osnet_ain_dual_part_param_budget_and_output_norm() -> None:
-    import torch
+    torch = pytest.importorskip("torch")  # torch ships only with the `gpu` extra
+    from traffic_vn.reid.osnet_model import OSNetAinDualPart, count_model_parameters
 
     model = OSNetAinDualPart(num_classes=50).eval()
     params = count_model_parameters(model)
