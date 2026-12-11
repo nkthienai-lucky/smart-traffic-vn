@@ -83,7 +83,10 @@ def test_normalize_tensor_shape_and_openvino_ort_parity(tmp_path: Path) -> None:
     onnx.save(model, str(onnx_path))
 
     ort_runner = OnnxTensorRunner(onnx_path, providers=["CPUExecutionProvider"])
-    ov_runner = OpenVinoTensorRunner(onnx_path, device_name="CPU")
+    # Pin fp32: OpenVINO's CPU plugin defaults to bf16 inference on CPUs with AVX512-BF16/AMX
+    # (some GitHub runners), which costs ~3 significant digits and breaks fp32 parity.
+    ov_runner = OpenVinoTensorRunner(onnx_path, device_name="CPU", inference_precision="f32")
+    assert ov_runner.inference_precision == "f32"
 
     x = np.random.default_rng(7).normal(0.0, 1.0, size=(1, 3, 32, 32)).astype(np.float32)
     y_ort = ort_runner.infer(x)

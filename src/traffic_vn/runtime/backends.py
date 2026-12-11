@@ -7,7 +7,7 @@ import os
 import threading
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import cv2
 import numpy as np
@@ -189,8 +189,20 @@ class OpenVinoTensorRunner:
         *,
         device_name: str = "CPU",
         hard_cap: int = 3_000_000,
+        inference_precision: Literal["f32", "bf16", "f16"] | None = None,
     ) -> None:
+        """Compile `model_path` on `device_name`.
+
+        `inference_precision` maps to OpenVINO's `INFERENCE_PRECISION_HINT`. When None, the
+        plugin default applies: bf16 on x86 CPUs with AVX512-BF16/AMX, f16 on ARM, f32
+        elsewhere. Pass "f32" where parity with an fp32 reference is required.
+        """
         path = Path(model_path)
+        self._precision_cfg: dict[str, str] = (
+            {"INFERENCE_PRECISION_HINT": inference_precision}
+            if inference_precision is not None
+            else {}
+        )
         if not path.is_file():
             raise AppError(
                 ErrorCode.CV_MODEL_001,
@@ -212,9 +224,11 @@ class OpenVinoTensorRunner:
             core = _get_ov_core()
             model = core.read_model(str(path))
             try:
-                compiled = core.compile_model(model, device_name, {"PERFORMANCE_HINT": "LATENCY"})
+                compiled = core.compile_model(
+                    model, device_name, {"PERFORMANCE_HINT": "LATENCY", **self._precision_cfg}
+                )
             except Exception:
-                compiled = core.compile_model(model, device_name)
+                compiled = core.compile_model(model, device_name, self._precision_cfg)
         except Exception as exc:
             raise AppError(
                 ErrorCode.CV_MODEL_001,
@@ -251,6 +265,11 @@ class OpenVinoTensorRunner:
     @property
     def backend_name(self) -> str:
         return f"openvino:{self._device_name}"
+
+    @property
+    def inference_precision(self) -> str:
+        """Effective inference precision of the compiled model (e.g. "f32", "bf16")."""
+        return str(self._compiled.get_property("INFERENCE_PRECISION_HINT").get_type_name())
 
     @property
     def input_name(self) -> str:
@@ -306,9 +325,11 @@ class OpenVinoTensorRunner:
         ppp.input(0).model().set_layout(ov.Layout("NCHW"))
         built = ppp.build()
         try:
-            compiled = core.compile_model(built, self._device_name, {"PERFORMANCE_HINT": "LATENCY"})
+            compiled = core.compile_model(
+                built, self._device_name, {"PERFORMANCE_HINT": "LATENCY", **self._precision_cfg}
+            )
         except Exception:
-            compiled = core.compile_model(built, self._device_name)
+            compiled = core.compile_model(built, self._device_name, self._precision_cfg)
         self._bgr_request = compiled.create_infer_request()
         return self._bgr_request
 
