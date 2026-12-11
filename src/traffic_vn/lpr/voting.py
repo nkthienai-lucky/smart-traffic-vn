@@ -227,6 +227,19 @@ class TemporalPlateVoter:
             hist.locked = True
             return
 
+        if (
+            self._cfg.fast_lock_enabled
+            and final_valid
+            and is_valid_vn_plate(final_text)
+            and hist.valid_votes >= self._cfg.fast_lock_min_votes
+            and mean_char_conf >= self._cfg.fast_lock_min_conf
+            and winner_weight_sum >= self._cfg.fast_lock_min_weight
+            and hist.consensus_ratio >= self._cfg.fast_lock_consensus_min
+        ):
+            hist.status = "CONFIRMED"
+            hist.locked = True
+            return
+
         self._check_exhausted(hist, cam_id=cam_id, frame_id=frame_id)
 
     def prune_stale_tracks(

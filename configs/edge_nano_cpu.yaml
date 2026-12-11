@@ -7,6 +7,16 @@ detect_stride: 3
 run_lpr_on_detect_only: false
 enable_lpr: true
 async_lpr: true
+lpr_trigger:
+  cooldown_frames: 1
+  min_crop_sharpness: 10.0
+  max_candidates_per_frame: 3
+lpr_voting:
+  fast_lock_enabled: true
+  fast_lock_min_votes: 2
+  fast_lock_min_conf: 0.88
+  fast_lock_min_weight: 0.60
+  fast_lock_consensus_min: 0.95
 motion_gate:
   enabled: true
   downscale_width: 160
@@ -16,9 +26,9 @@ motion_gate:
   hold_frames: 8
   max_skip_frames: 15
 camera_config_path: configs/cameras/vid1908_img0578.yaml
-vehicle_model_path: models/openvino/yolo11n_vn_v3_384x640.xml
+vehicle_model_path: models/openvino/yolo11n_vn_v3_480x832.xml
 lpd_model_path: models/openvino/lpd_pose_4corner.xml
-ocr_model_path: models/openvino/lpr_ocr_nano.xml
+ocr_model_path: models/openvino/lpr_ocr_nano_v2.xml
 fallback_fp16_paths: {}
 precision_gate_report_path: null
 db_path: runs/edge_cpu_events.db

@@ -173,15 +173,16 @@ def build_trt_engine(
     onnx_path: Path,
     out_engine: Path,
     *,
-    precision: Literal["fp16", "int8"],
+    precision: Literal["fp32", "fp16", "int8"],
     calibrator: _ArrayCalibrator | None = None,
     workspace_bytes: int = 1 << 30,
     min_batch: int = 1,
     opt_batch: int = 1,
     max_batch: int = 4,
     imgsz_hw: tuple[int, int] | None = None,
+    fp32_from_layer_substring: str | None = None,
 ) -> Path:
-    """Compile a static/dynamic ONNX model into a TensorRT 10.x FP16 or INT8 CUDA engine."""
+    """Compile a static/dynamic ONNX model into a TensorRT 10.x FP32/FP16/INT8 CUDA engine."""
     import tensorrt as trt
 
     out_engine.parent.mkdir(parents=True, exist_ok=True)
@@ -219,8 +220,41 @@ def build_trt_engine(
         )
         config.add_optimization_profile(profile)
 
-    if precision == "fp16":
+    if precision == "fp32":
+        config.clear_flag(trt.BuilderFlag.TF32)
+    elif precision == "fp16":
         config.set_flag(trt.BuilderFlag.FP16)
+        if fp32_from_layer_substring is not None:
+            config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
+            fp32_compute_types = {
+                trt.LayerType.MATRIX_MULTIPLY,
+                trt.LayerType.CONVOLUTION,
+                trt.LayerType.ELEMENTWISE,
+                trt.LayerType.ACTIVATION,
+                trt.LayerType.UNARY,
+                trt.LayerType.NORMALIZATION,
+                trt.LayerType.REDUCE,
+                trt.LayerType.SCALE,
+                trt.LayerType.SOFTMAX,
+            }
+            needle = fp32_from_layer_substring.lower()
+            in_fp32_tail = False
+            for idx in range(network.num_layers):
+                layer = network.get_layer(idx)
+                if needle in layer.name.lower():
+                    in_fp32_tail = True
+                if not (in_fp32_tail or layer.type == trt.LayerType.NORMALIZATION):
+                    continue
+                if layer.type not in fp32_compute_types or layer.num_inputs <= 0:
+                    continue
+                in0 = layer.get_input(0)
+                if in0 is None or in0.dtype != trt.DataType.FLOAT:
+                    continue
+                layer.precision = trt.DataType.FLOAT
+                for out_idx in range(layer.num_outputs):
+                    out_t = layer.get_output(out_idx)
+                    if out_t is not None and out_t.dtype == trt.DataType.FLOAT:
+                        layer.set_output_type(out_idx, trt.DataType.FLOAT)
     elif precision == "int8":
         # TensorRT 10.16 on Blackwell sm_120 hits MyelinCheckException with FP16+INT8;
         # keep pure INT8 (with FP32 fallback for unsupported layers), matching Project 1.
@@ -240,6 +274,7 @@ def build_trt_engine(
         "onnx_sha256": _sha256_file(onnx_path),
         "param_count": count_onnx_params(onnx_path),
         "precision": precision,
+        "fp32_from_layer_substring": fp32_from_layer_substring,
         "tensorrt_version": str(trt.__version__),
         "input_name": str(in_tensor.name),
         "input_shape": list(in_shape),

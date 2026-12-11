@@ -6,7 +6,7 @@ import os
 import resource
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -154,6 +154,7 @@ def draw_hud_overlay(
     fps: float,
     did_detect: bool,
     show_plates: bool = False,
+    global_ids: Mapping[int, str] | None = None,
 ) -> np.ndarray:
     """Render readable headless HUD overlay (downscaled to 1280px max width) without imshow."""
     orig_h, orig_w = frame_bgr.shape[:2]
@@ -205,7 +206,11 @@ def draw_hud_overlay(
 
         cv2.rectangle(canvas, (x1, y1), (x2, y2), box_color, thickness)
         cls_name = CANONICAL_CLASSES[int(tr.class_id)]
-        parts = [f"#{tr.track_id} {cls_name}"]
+        parts = [f"#{tr.track_id}"]
+        gid = global_ids.get(int(tr.track_id)) if global_ids is not None else None
+        if gid:
+            parts.append(gid)
+        parts.append(cls_name)
         sp = analytics.speeds.get(tr.track_id)
         if sp is not None and sp.speed_kmh is not None and int(tr.class_id) != 5:
             parts.append(f"{sp.speed_kmh:.0f}km/h")
@@ -376,6 +381,8 @@ class EdgeTrafficPipeline:
             self.lpr_cascade = LprCascade(
                 self.lpd,
                 self.ocr,
+                trigger_cfg=profile.lpr_trigger,
+                voting_cfg=profile.lpr_voting,
                 cam_id=self._cam_cfg.camera_id,
                 logger=self._logger,
             )
@@ -404,6 +411,7 @@ class EdgeTrafficPipeline:
         self._motion_skipped_frames = 0
         self._total_violations = 0
         self._confirmed_plate_track_ids: set[int] = set()
+        self._last_frame_idx = 0
         self._latencies_ms: list[float] = []
         self._active_backend_desc = f"veh={veh_runner.backend_name}{lpr_desc}"
 
@@ -448,6 +456,7 @@ class EdgeTrafficPipeline:
     ) -> tuple[AnalyticsFrameResult, TelemetrySnapshot]:
         """Run one frame through MotionGate, Adaptive Stride, LPR, Analytics, and sinks."""
         t0 = time.perf_counter()
+        self._last_frame_idx = max(self._last_frame_idx, int(frame_idx))
         gate_dec = self.motion_gate.step(frame_bgr)
         did_detect = False
 
@@ -575,6 +584,15 @@ class EdgeTrafficPipeline:
     def close(self) -> None:
         """Stop background workers cleanly so cascade metrics are safe to summarize."""
         if self._async_lpr is not None:
+            self._async_lpr.wait_idle(timeout_sec=1.5)
+            final_states = self._async_lpr.latest_states()
+            for tid, st in final_states.items():
+                if st.status == "CONFIRMED" and st.plate_text:
+                    self._confirmed_plate_track_ids.add(int(tid))
+            if self.store is not None and final_states:
+                self.store.upsert_confirmed_plates(
+                    self._cam_cfg.camera_id, final_states, frame_idx=self._last_frame_idx
+                )
             self._async_lpr.close()
 
     def build_summary(self, *, frames_processed: int) -> dict[str, Any]:

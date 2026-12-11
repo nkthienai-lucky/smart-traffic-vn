@@ -1,0 +1,45 @@
+profile_name: edge_multicam_gpu
+backend: trt_fp16
+ingest_kind: nvdec
+target_width: 1280
+target_height: 720
+detect_stride: 1
+enable_lpr: true
+async_lpr: true
+enable_reid_mtmc: true
+reid_sync_interval_frames: 15
+reid_backend: trt_fp16
+vehicle_model_path: models/trt/yolo11n_vn_v3.fp16.engine
+lpd_model_path: models/trt/lpd_pose_4corner.fp16.engine
+ocr_model_path: models/trt/lpr_ocr_nano_v2.fp32.engine
+reid_model_path: models/trt/osnet_ain_x0_5_vn.fp16.engine
+db_path: runs/multicam_gpu_events.db
+telemetry_interval_frames: 15
+streams:
+  - camera_id: vid1908_img0578
+    source_uri: data/prepared/vn_clips/vid1908_img0578_val_01.mp4
+    camera_config_path: configs/cameras/vid1908_img0578.yaml
+  - camera_id: vid1908_img0577
+    source_uri: data/prepared/vn_clips/vid1908_img0577_test_01.mp4
+    camera_config_path: configs/cameras/vid1908_img0577.yaml
+  - camera_id: vid2107_105650
+    source_uri: data/prepared/vn_clips/vid2107_105650_val_01.mp4
+    camera_config_path: configs/cameras/vid2107_105650.yaml
+  - camera_id: vid2107_113031
+    source_uri: data/prepared/vn_clips/vid2107_113031_test_01.mp4
+    camera_config_path: configs/cameras/vid2107_113031.yaml
+transitions:
+  - from_cam: vid1908_img0578
+    to_cam: vid1908_img0577
+    t_min_ms: 0
+    t_max_ms: 120000
+    mu_ms: 15000.0
+    sigma_ms: 10000.0
+    distance_m: 120.0
+  - from_cam: vid2107_105650
+    to_cam: vid2107_113031
+    t_min_ms: 0
+    t_max_ms: 120000
+    mu_ms: 15000.0
+    sigma_ms: 10000.0
+    distance_m: 150.0

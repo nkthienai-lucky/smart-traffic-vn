@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "8f4f56d",
+  "created_at_iso": "2026-12-11T02:27:22.582959Z",
+  "summary": {
+    "profile_name": "edge_multicam_gpu",
+    "backend": "trt_fp16",
+    "streams": 4,
+    "batches_processed": 300,
+    "total_frames_processed": 1200,
+    "aggregate_fps": 93.99,
+    "per_stream_fps": 23.5,
+    "batch_mean_ms": 42.558,
+    "batch_p95_ms": 64.522,
+    "confirmed_plates_by_cam": {
+      "vid1908_img0578": 0,
+      "vid1908_img0577": 0,
+      "vid2107_105650": 2,
+      "vid2107_113031": 6
+    },
+    "total_global_tracks": 152,
+    "total_plate_anomalies": 0,
+    "async_lpr_errors": {
+      "vid1908_img0578": null,
+      "vid1908_img0577": null,
+      "vid2107_105650": null,
+      "vid2107_113031": null
+    },
+    "peak_vram_mb": 2892.3,
+    "peak_rss_mb": 1731.07,
+    "wall_sec": 29.948,
+    "wall_aggregate_fps": 40.07
+  },
+  "row_counts": {
+    "flow_events": 45,
+    "violations": 0,
+    "confirmed_plates": 8,
+    "telemetry_snapshots": 20,
+    "global_tracks": 152,
+    "tracklet_links": 152,
+    "plate_anomalies": 0
+  },
+  "api_checks": {
+    "cameras_status": 200,
+    "cameras_count": 4,
+    "global_tracks_status": 200,
+    "global_tracks_total": 152,
+    "plates_status": 200,
+    "plates_total": 8,
+    "anomalies_status": 200,
+    "grid_mjpeg_ok": true
+  }
+}

@@ -20,9 +20,10 @@ import torch  # noqa: E402
 
 from traffic_vn.lpr.ctc_decode import _softmax, ctc_greedy_decode_with_probs  # noqa: E402
 from traffic_vn.lpr.lpd_onnx_adapter import OnnxLpdPoseDetector  # noqa: E402
-from traffic_vn.lpr.ocr_model import NanoPlateCRNN  # noqa: E402
+from traffic_vn.lpr.ocr_model import build_ocr_model  # noqa: E402
 from traffic_vn.lpr.ocr_onnx_adapter import OnnxPlateOcr, prepare_ocr_input_chw  # noqa: E402
 from traffic_vn.lpr.rectify import preprocess_lpr_crop, rectify_lpr_crop_with_lpd  # noqa: E402
+from traffic_vn.runtime.backends import create_tensor_runner  # noqa: E402
 from traffic_vn.schemas import LprCropSample  # noqa: E402
 
 
@@ -44,6 +45,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify PyTorch vs ONNX parity for NanoPlateCRNN.")
     parser.add_argument("--weights", type=Path, default=Path("models/lpr_ocr_nano.pt"))
     parser.add_argument("--onnx", type=Path, default=Path("models/lpr_ocr_nano.onnx"))
+    parser.add_argument("--trt-engine", type=Path, default=None)
+    parser.add_argument("--arch", choices=["auto", "v1", "v2"], default="auto")
     parser.add_argument("--dataset-dir", type=Path, default=Path("data/prepared/lpr"))
     parser.add_argument("--lpd-onnx", type=Path, default=Path("models/lpd_pose_4corner.onnx"))
     parser.add_argument("--limit", type=int, default=200)
@@ -56,7 +59,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     preprocess: Literal["rectify_4corner", "split_2line", "raw_resize"] = ckpt.get(
         "preprocess", "rectify_4corner"
     )
-    pt_model = NanoPlateCRNN().eval()
+    resolved_arch: Literal["v1", "v2"] = (
+        ckpt.get("arch", "v1") if args.arch == "auto" else args.arch
+    )
+    pt_model = build_ocr_model(resolved_arch).eval()
     pt_model.load_state_dict(ckpt["model_state"])
     lpd = (
         OnnxLpdPoseDetector(
@@ -102,8 +108,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     providers_report: dict[str, dict[str, object]] = {}
     all_passed = True
-    for ep in ("CPUExecutionProvider", "CUDAExecutionProvider"):
-        ox_ocr = OnnxPlateOcr(args.onnx, providers=[ep])
+    runners_to_check: list[OnnxPlateOcr] = [
+        OnnxPlateOcr(args.onnx, providers=[ep])
+        for ep in ("CPUExecutionProvider", "CUDAExecutionProvider")
+    ]
+    if args.trt_engine is not None and args.trt_engine.is_file():
+        runners_to_check.append(
+            OnnxPlateOcr(runner=create_tensor_runner(args.trt_engine, "trt_fp16"))
+        )
+
+    for ox_ocr in runners_to_check:
         ox_ocr.warmup(2)
         exact_matches = 0
         max_diff = 0.0
@@ -138,6 +152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = {
         "schema_version": "1.0",
         "git_sha": _git_sha(),
+        "arch": resolved_arch,
         "crops_evaluated": len(crops),
         "preprocess": preprocess,
         "param_count": sum(int(p.numel()) for p in pt_model.parameters()),

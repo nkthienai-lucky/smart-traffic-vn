@@ -1,4 +1,4 @@
-"""FastAPI REST/WebSocket server and Live HUD Dashboard backed by SQLite WAL."""
+"""FastAPI REST/WebSocket server and Multi-Camera Live HUD Dashboard backed by SQLite WAL."""
 
 from __future__ import annotations
 
@@ -6,15 +6,24 @@ import asyncio
 import contextlib
 import sqlite3
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
-from traffic_vn.errors import ErrorCode
+from traffic_vn.analytics.homography import HomographyProjector
+from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, get_logger
 from traffic_vn.runtime.pipeline import LiveFrameHub
 from traffic_vn.runtime.storage import SQLiteEventStore
+from traffic_vn.schemas import (
+    CalibrationValidateRequest,
+    CameraCalibrationConfig,
+    SpeedConfig,
+)
+
+if TYPE_CHECKING:
+    from traffic_vn.runtime.multicam import MultiCamFrameHub
 
 _DASHBOARD_HTML = """<!doctype html>
 <html lang="vi">
@@ -23,7 +32,10 @@ _DASHBOARD_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>smart-traffic-vn — Edge Live Dashboard</title>
 <style>
-  :root { --bg: #020617; --card: #0f172a; --fg: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; }
+  :root {
+    --bg: #020617; --card: #0f172a; --fg: #f8fafc; --muted: #94a3b8;
+    --accent: #38bdf8; --warn: #f59e0b; --danger: #ef4444; --ok: #22c55e;
+  }
   * { box-sizing: border-box; }
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
@@ -31,29 +43,63 @@ _DASHBOARD_HTML = """<!doctype html>
     background: var(--bg); color: var(--fg);
   }
   header {
-    height: 44px; padding: 0 12px; background: var(--card); border-bottom: 1px solid #1e293b;
-    display: flex; justify-content: space-between; align-items: center; gap: 8px; overflow: hidden;
+    height: 46px; padding: 0 12px; background: var(--card); border-bottom: 1px solid #1e293b;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; overflow-x: auto;
   }
-  .brand { display: flex; align-items: center; gap: 8px; font-size: 0.86rem; white-space: nowrap; }
-  #profile-badge { color: var(--accent); font-size: 0.78rem; font-weight: 600; }
-  .kpis { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+  .brand { display: flex; align-items: center; gap: 8px; font-size: 0.85rem; white-space: nowrap; }
+  #profile-badge { color: var(--accent); font-size: 0.76rem; font-weight: 600; }
+  .controls { display: flex; align-items: center; gap: 6px; }
+  select, button {
+    background: #1e293b; color: var(--fg); border: 1px solid #334155; border-radius: 6px;
+    padding: 4px 8px; font-size: 0.78rem; cursor: pointer;
+  }
+  button.active { border-color: var(--accent); color: var(--accent); }
+  .kpis { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; }
   .chip {
-    display: flex; align-items: baseline; gap: 5px; padding: 3px 8px;
+    display: flex; align-items: baseline; gap: 4px; padding: 3px 7px;
     background: #1e293b; border: 1px solid #334155; border-radius: 999px; white-space: nowrap;
   }
   .chip-lbl {
-    font-size: 0.66rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.02em;
+    font-size: 0.64rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.02em;
   }
   .chip-val {
-    font-size: 0.84rem; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums;
+    font-size: 0.82rem; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums;
+  }
+  .workspace {
+    width: 100vw; height: calc(100vh - 46px); display: flex; background: var(--bg);
   }
   main {
-    width: 100vw; height: calc(100vh - 44px); padding: 4px;
+    flex: 1 1 auto; min-width: 0; height: 100%; padding: 4px;
     display: flex; align-items: center; justify-content: center; background: var(--bg);
   }
   img#hud {
     width: 100%; height: 100%; object-fit: contain; border-radius: 6px; background: var(--bg);
   }
+  aside#drawer {
+    width: 390px; max-width: 42vw; height: 100%; background: var(--card);
+    border-left: 1px solid #1e293b; display: none; flex-direction: column;
+  }
+  aside#drawer.open { display: flex; }
+  .tabs {
+    display: flex; gap: 4px; padding: 8px; border-bottom: 1px solid #1e293b; flex-wrap: wrap;
+  }
+  .tab-btn { font-size: 0.75rem; padding: 4px 8px; }
+  .tab-btn.active { background: #0c4a6e; border-color: var(--accent); color: #e0f2fe; }
+  .drawer-body {
+    flex: 1 1 auto; overflow-y: auto; padding: 8px; font-size: 0.78rem;
+  }
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    text-align: left; padding: 5px 6px; border-bottom: 1px solid #1e293b;
+    font-variant-numeric: tabular-nums;
+  }
+  th { color: var(--muted); font-size: 0.7rem; text-transform: uppercase; }
+  .badge {
+    display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 0.7rem;
+    font-weight: 600; background: #1e293b; color: var(--accent);
+  }
+  .badge-danger { background: rgba(239,68,68,0.18); color: #fca5a5; }
+  .badge-ok { background: rgba(34,197,94,0.18); color: #86efac; }
 </style>
 </head>
 <body>
@@ -61,8 +107,13 @@ _DASHBOARD_HTML = """<!doctype html>
   <div class="brand">
     <strong>smart-traffic-vn</strong>
     <span style="color:#475569;">·</span>
-    <span style="color:#cbd5e1;">Detection &amp; Tracking</span>
     <span id="profile-badge">connecting...</span>
+  </div>
+  <div class="controls">
+    <select id="cam-select" title="Camera / Mosaic">
+      <option value="grid">Grid / Default</option>
+    </select>
+    <button id="btn-panels" type="button">Panels</button>
   </div>
   <div class="kpis">
     <div class="chip">
@@ -72,10 +123,19 @@ _DASHBOARD_HTML = """<!doctype html>
       <span class="chip-lbl">P95</span><span class="chip-val" id="k-p95">-</span>
     </div>
     <div class="chip">
-      <span class="chip-lbl">Tracks</span><span class="chip-val" id="k-trk">-</span>
+      <span class="chip-lbl">Trk</span><span class="chip-val" id="k-trk">-</span>
     </div>
     <div class="chip">
       <span class="chip-lbl">Flow</span><span class="chip-val" id="k-flw">0</span>
+    </div>
+    <div class="chip">
+      <span class="chip-lbl">Plates</span><span class="chip-val" id="k-plates">0</span>
+    </div>
+    <div class="chip">
+      <span class="chip-lbl">G-IDs</span><span class="chip-val" id="k-gid">0</span>
+    </div>
+    <div class="chip">
+      <span class="chip-lbl">Anom</span><span class="chip-val" id="k-anom">0</span>
     </div>
     <div class="chip">
       <span class="chip-lbl">Vio</span><span class="chip-val" id="k-vio">0</span>
@@ -85,10 +145,25 @@ _DASHBOARD_HTML = """<!doctype html>
     </div>
   </div>
 </header>
-<main>
-  <img id="hud" src="/api/v1/stream.mjpeg" alt="Live HUD frame waiting..." />
-</main>
+<div class="workspace">
+  <main>
+    <img id="hud" src="/api/v1/grid.mjpeg" alt="Live HUD frame waiting..." />
+  </main>
+  <aside id="drawer">
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="plates">Plates</button>
+      <button class="tab-btn" data-tab="global">Global Tracks</button>
+      <button class="tab-btn" data-tab="anomalies">Anomalies</button>
+      <button class="tab-btn" data-tab="violations">Violations</button>
+    </div>
+    <div class="drawer-body" id="drawer-content">Loading...</div>
+  </aside>
+</div>
 <script>
+let activeTab = 'plates';
+let drawerOpen = false;
+let lastVramMb = 0;
+
 function sumFlowTotals(totals) {
   let total = 0;
   for (const line of Object.values(totals || {})) {
@@ -100,7 +175,13 @@ function sumFlowTotals(totals) {
   }
   return total;
 }
-let lastVramMb = 0;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
+}
+
 function applyTelemetry(t) {
   if (!t) return;
   document.getElementById('profile-badge').textContent = t.profile_name + ' (' + t.backend + ')';
@@ -112,18 +193,122 @@ function applyTelemetry(t) {
   document.getElementById('k-mem').textContent =
     Math.round(t.peak_rss_mb) + ' / ' + Math.round(lastVramMb) + ' MB';
 }
-async function refreshTables() {
+
+async function initCameras() {
   try {
-    const [tel, fl] = await Promise.all([
-      fetch('/api/v1/telemetry?limit=1').then(r => r.json()),
-      fetch('/api/v1/flow?limit=20').then(r => r.json()),
-    ]);
-    if (tel.items && tel.items.length > 0) {
-      applyTelemetry(tel.items[0]);
+    const data = await fetch('/api/v1/cameras').then(r => r.json());
+    const sel = document.getElementById('cam-select');
+    sel.innerHTML = '';
+    if (data.mode === 'multi' && (data.cameras || []).length > 0) {
+      const optG = document.createElement('option');
+      optG.value = 'grid';
+      optG.textContent = 'Grid (' + data.cameras.length + ' cams)';
+      sel.appendChild(optG);
+      for (const cid of data.cameras) {
+        const opt = document.createElement('option');
+        opt.value = cid;
+        opt.textContent = cid;
+        sel.appendChild(opt);
+      }
+      document.getElementById('hud').src = '/api/v1/grid.mjpeg';
+    } else {
+      const opt = document.createElement('option');
+      opt.value = 'single';
+      opt.textContent = (data.cameras && data.cameras[0]) || 'cam0';
+      sel.appendChild(opt);
+      document.getElementById('hud').src = '/api/v1/stream.mjpeg';
     }
-    document.getElementById('k-flw').textContent = sumFlowTotals(fl.totals);
   } catch (e) {}
 }
+
+document.getElementById('cam-select').addEventListener('change', (ev) => {
+  const val = ev.target.value;
+  const img = document.getElementById('hud');
+  if (val === 'grid') img.src = '/api/v1/grid.mjpeg';
+  else if (val === 'single') img.src = '/api/v1/stream.mjpeg';
+  else img.src = '/api/v1/cameras/' + encodeURIComponent(val) + '/stream.mjpeg';
+});
+
+document.getElementById('btn-panels').addEventListener('click', () => {
+  drawerOpen = !drawerOpen;
+  document.getElementById('drawer').classList.toggle('open', drawerOpen);
+  document.getElementById('btn-panels').classList.toggle('active', drawerOpen);
+  if (drawerOpen) refreshTables();
+});
+
+for (const btn of document.querySelectorAll('.tab-btn')) {
+  btn.addEventListener('click', () => {
+    activeTab = btn.dataset.tab;
+    for (const b of document.querySelectorAll('.tab-btn')) {
+      b.classList.toggle('active', b.dataset.tab === activeTab);
+    }
+    refreshTables();
+  });
+}
+
+function renderDrawer(plates, globals, anomalies, violations) {
+  const box = document.getElementById('drawer-content');
+  if (activeTab === 'plates') {
+    const rows = (plates.items || []).map(p =>
+      `<tr><td>${esc(p.camera_id)}</td><td>#${esc(p.track_id)}</td>` +
+      `<td><span class="badge badge-ok">${esc(p.plate_text)}</span></td>` +
+      `<td>${Number(p.conf || 0).toFixed(2)}</td></tr>`
+    ).join('');
+    box.innerHTML =
+      '<table><thead><tr><th>Cam</th><th>Trk</th><th>Plate</th><th>Conf</th></tr></thead>' +
+      `<tbody>${rows || '<tr><td colspan="4">No confirmed plates yet</td></tr>'}</tbody></table>`;
+  } else if (activeTab === 'global') {
+    const rows = (globals.items || []).map(g => {
+      const cams = (g.tracklets || [])
+        .map(t => `${esc(t.camera_id)}#${esc(t.track_id)}`)
+        .join(', ');
+      return `<tr><td><span class="badge">${esc(g.global_id)}</span></td>` +
+        `<td>${esc(g.class_name)}</td><td>${esc(g.plate_text || '-')}</td>` +
+        `<td>${cams}</td></tr>`;
+    }).join('');
+    box.innerHTML =
+      '<table><thead><tr><th>G-ID</th><th>Cls</th><th>Plate</th><th>Tracklets</th></tr></thead>' +
+      `<tbody>${rows || '<tr><td colspan="4">No global tracks yet</td></tr>'}</tbody></table>`;
+  } else if (activeTab === 'anomalies') {
+    const rows = (anomalies.items || []).map(a =>
+      `<tr><td><span class="badge badge-danger">${esc(a.plate_text)}</span></td>` +
+      `<td>${esc(a.cam_a)}#${esc(a.track_a)} → ${esc(a.cam_b)}#${esc(a.track_b)}</td>` +
+      `<td>${Number(a.visual_sim || 0).toFixed(2)}</td></tr>`
+    ).join('');
+    box.innerHTML = `<table><thead><tr><th>Plate</th><th>Conflict</th><th>Sim</th></tr></thead>` +
+      `<tbody>${rows || '<tr><td colspan="3">No plate anomalies</td></tr>'}</tbody></table>`;
+  } else {
+    const rows = (violations.items || []).map(v =>
+      `<tr><td>${esc(v.camera_id)}</td><td>#${esc(v.track_id)}</td>` +
+      `<td><span class="badge badge-danger">${esc(v.violation_type)}</span></td>` +
+      `<td>${esc(v.plate_text || '-')}</td></tr>`
+    ).join('');
+    box.innerHTML =
+      '<table><thead><tr><th>Cam</th><th>Trk</th><th>Type</th><th>Plate</th></tr></thead>' +
+      `<tbody>${rows || '<tr><td colspan="4">No violations</td></tr>'}</tbody></table>`;
+  }
+}
+
+async function refreshTables() {
+  try {
+    const [tel, fl, plt, glb, anom, vio] = await Promise.all([
+      fetch('/api/v1/telemetry?limit=1').then(r => r.json()),
+      fetch('/api/v1/flow?limit=20').then(r => r.json()),
+      fetch('/api/v1/plates?limit=50').then(r => r.json()),
+      fetch('/api/v1/global-tracks?limit=50').then(r => r.json()),
+      fetch('/api/v1/plate-anomalies?limit=50').then(r => r.json()),
+      fetch('/api/v1/violations?limit=50').then(r => r.json()),
+    ]);
+    if (tel.items && tel.items.length > 0) applyTelemetry(tel.items[0]);
+    document.getElementById('k-flw').textContent = sumFlowTotals(fl.totals);
+    document.getElementById('k-plates').textContent = Number(plt.total || 0);
+    document.getElementById('k-gid').textContent = Number(glb.total || 0);
+    document.getElementById('k-anom').textContent = Number(anom.total || 0);
+    if (drawerOpen) renderDrawer(plt, glb, anom, vio);
+  } catch (e) {}
+}
+
+initCameras();
 setInterval(refreshTables, 1500);
 refreshTables();
 try {
@@ -131,12 +316,7 @@ try {
   const ws = new WebSocket(`${proto}//${location.host}/ws/live?include_frame=0`);
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
-    if (msg.frame_jpeg_b64) {
-      document.getElementById('hud').src = 'data:image/jpeg;base64,' + msg.frame_jpeg_b64;
-    }
-    if (msg.telemetry) {
-      applyTelemetry(msg.telemetry);
-    }
+    if (msg.telemetry) applyTelemetry(msg.telemetry);
     if (msg.flow_totals) {
       document.getElementById('k-flw').textContent = sumFlowTotals(msg.flow_totals);
     }
@@ -148,10 +328,32 @@ try {
 """
 
 
+def _make_mjpeg_stream(frame_hub: LiveFrameHub, max_frames: int | None) -> StreamingResponse:
+    async def _mjpeg_gen() -> AsyncIterator[bytes]:
+        last_seq = 0
+        sent = 0
+        while max_frames is None or sent < max_frames:
+            seq, jpg = await asyncio.to_thread(frame_hub.wait_for_jpeg, last_seq, 1.0)
+            if seq > last_seq and jpg:
+                last_seq = seq
+                sent += 1
+                header = (
+                    f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpg)}\r\n\r\n"
+                ).encode("ascii")
+                yield header + jpg + b"\r\n"
+
+    return StreamingResponse(
+        _mjpeg_gen(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
 def create_app(
     store: SQLiteEventStore,
     *,
     hub: LiveFrameHub | None = None,
+    multi_hub: MultiCamFrameHub | None = None,
     camera_id: str = "cam0",
     ws_poll_interval_sec: float = 0.25,
     ws_send_timeout_sec: float = 1.0,
@@ -160,7 +362,7 @@ def create_app(
     """Build FastAPI REST + WebSocket application backed by SQLite WAL and LiveFrameHub."""
     log = logger or get_logger("traffic_api")
     frame_hub = hub if hub is not None else LiveFrameHub()
-    app = FastAPI(title="smart-traffic-vn Edge API", version="0.1.0")
+    app = FastAPI(title="smart-traffic-vn Edge API", version="0.2.0")
 
     def _db_error_response(exc: Exception) -> JSONResponse:
         log.warning(
@@ -185,6 +387,13 @@ def create_app(
             return {"status": "ok", "db_mode": mode, "camera_id": camera_id, "rows": counts}
         except sqlite3.Error as exc:
             return _db_error_response(exc)
+
+    @app.get("/api/v1/cameras")
+    def get_cameras() -> dict[str, Any]:
+        if multi_hub is not None:
+            cams = multi_hub.camera_ids()
+            return {"mode": "multi", "cameras": cams, "grid_url": "/api/v1/grid.mjpeg"}
+        return {"mode": "single", "cameras": [camera_id], "grid_url": "/api/v1/stream.mjpeg"}
 
     @app.get("/api/v1/telemetry", response_model=None)
     def get_telemetry(
@@ -239,28 +448,70 @@ def create_app(
         except sqlite3.Error as exc:
             return _db_error_response(exc)
 
+    @app.post("/api/v1/calibration/validate", response_model=None)
+    def validate_calibration(req: CalibrationValidateRequest) -> dict[str, Any] | JSONResponse:
+        fw, fh = int(req.image_wh[0]), int(req.image_wh[1])
+        cfg = CameraCalibrationConfig(
+            camera_id="calib_preview",
+            reference_width=fw,
+            reference_height=fh,
+            correspondences=req.points,
+            speed=SpeedConfig(max_meters_per_pixel=req.max_meters_per_pixel),
+        )
+        try:
+            proj = HomographyProjector(cfg, frame_width=fw, frame_height=fh)
+        except AppError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "valid": False,
+                    "error_code": exc.code.value,
+                    "detail": exc.message,
+                    "context": exc.details,
+                },
+            )
+        sample_mpp = {
+            "top": proj.local_meters_per_pixel(0.5 * fw, 0.30 * fh),
+            "mid": proj.local_meters_per_pixel(0.5 * fw, 0.55 * fh),
+            "bottom": proj.local_meters_per_pixel(0.5 * fw, 0.85 * fh),
+        }
+        return {
+            "valid": True,
+            "cond_norm": round(proj.cond_norm, 4),
+            "reproj_rmse_m": round(proj.reproj_rmse_m, 4),
+            "max_meters_per_pixel": req.max_meters_per_pixel,
+            "sample_mpp": sample_mpp,
+        }
+
     @app.get("/api/v1/stream.mjpeg")
     async def stream_mjpeg(
         max_frames: int | None = Query(default=None, ge=1, le=10000),
     ) -> StreamingResponse:
-        async def _mjpeg_gen() -> AsyncIterator[bytes]:
-            last_seq = 0
-            sent = 0
-            while max_frames is None or sent < max_frames:
-                seq, jpg = await asyncio.to_thread(frame_hub.wait_for_jpeg, last_seq, 1.0)
-                if seq > last_seq and jpg:
-                    last_seq = seq
-                    sent += 1
-                    header = (
-                        f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpg)}\r\n\r\n"
-                    ).encode("ascii")
-                    yield header + jpg + b"\r\n"
+        target = multi_hub.get_grid_hub() if multi_hub is not None else frame_hub
+        return _make_mjpeg_stream(target, max_frames)
 
-        return StreamingResponse(
-            _mjpeg_gen(),
-            media_type="multipart/x-mixed-replace; boundary=frame",
-            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
-        )
+    @app.get("/api/v1/grid.mjpeg")
+    async def stream_grid_mjpeg(
+        max_frames: int | None = Query(default=None, ge=1, le=10000),
+    ) -> StreamingResponse:
+        target = multi_hub.get_grid_hub() if multi_hub is not None else frame_hub
+        return _make_mjpeg_stream(target, max_frames)
+
+    @app.get("/api/v1/cameras/{cam_id}/stream.mjpeg", response_model=None)
+    async def stream_cam_mjpeg(
+        cam_id: str,
+        max_frames: int | None = Query(default=None, ge=1, le=10000),
+    ) -> Response:
+        if multi_hub is not None:
+            cam_hub = multi_hub.get_hub(cam_id)
+            if cam_hub is None:
+                return JSONResponse(
+                    status_code=404, content={"detail": f"Unknown camera {cam_id!r}"}
+                )
+            return _make_mjpeg_stream(cam_hub, max_frames)
+        if cam_id == camera_id:
+            return _make_mjpeg_stream(frame_hub, max_frames)
+        return JSONResponse(status_code=404, content={"detail": f"Unknown camera {cam_id!r}"})
 
     @app.websocket("/ws/live")
     async def ws_live(
@@ -269,9 +520,10 @@ def create_app(
     ) -> None:
         await websocket.accept()
         last_seq = -1
+        target_hub = multi_hub.get_grid_hub() if multi_hub is not None else frame_hub
         try:
             while True:
-                seq, payload = frame_hub.snapshot(include_frame=include_frame)
+                seq, payload = target_hub.snapshot(include_frame=include_frame)
                 if seq > last_seq and payload:
                     last_seq = seq
                     await asyncio.wait_for(
@@ -279,7 +531,6 @@ def create_app(
                         timeout=ws_send_timeout_sec,
                     )
                 else:
-                    # Emit DB snapshot cleanly when no hub frame pushed yet.
                     if last_seq < 0:
                         last_seq = 0
                         try:

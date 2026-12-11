@@ -349,6 +349,7 @@ class OcrTrainConfig(_StrictModel):
 
     dataset_dir: str = "data/prepared/lpr"
     preprocess: Literal["rectify_4corner", "split_2line", "raw_resize"] = "rectify_4corner"
+    arch: Literal["v1", "v2"] = "v1"
     lpd_onnx: str = "models/lpd_pose_4corner.onnx"
     out_w: PositiveInt = 160
     out_h: PositiveInt = 40
@@ -356,6 +357,10 @@ class OcrTrainConfig(_StrictModel):
     batch: PositiveInt = 64
     lr0: PositiveFloat = 0.0025
     weight_decay: NonNegativeFloat = 0.0001
+    synth_pretrain_samples: NonNegativeInt = 0
+    synth_pretrain_epochs: NonNegativeInt = 0
+    strong_augment: bool = False
+    ema_decay: Annotated[float, Field(ge=0.0, lt=1.0, allow_inf_nan=False)] = 0.0
     seed: NonNegativeInt = 42
     device: str = "cuda:0"
     workers: NonNegativeInt = 4
@@ -391,6 +396,11 @@ class TemporalVotingConfig(_StrictModel):
     min_valid_votes: PositiveInt = 3
     min_lock_weight: PositiveFloat = 1.1
     consensus_min: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.65
+    fast_lock_enabled: bool = False
+    fast_lock_min_votes: PositiveInt = 2
+    fast_lock_min_conf: ConfScore = 0.88
+    fast_lock_min_weight: PositiveFloat = 0.60
+    fast_lock_consensus_min: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.95
     max_lpr_attempts: PositiveInt = 7
     stale_grace_frames: NonNegativeInt = 60
     crop_pad_frac: Annotated[float, Field(ge=0.0, le=0.35, allow_inf_nan=False)] = 0.08
@@ -675,6 +685,8 @@ class EdgeProfileConfig(_StrictModel):
     enable_lpr: bool = True
     async_lpr: bool = False
     run_lpr_on_detect_only: bool = True
+    lpr_trigger: LprTriggerConfig | None = None
+    lpr_voting: TemporalVotingConfig | None = None
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
     camera_config_path: str = Field(min_length=1)
     vehicle_model_path: str = Field(min_length=1)
@@ -842,3 +854,59 @@ class PlateAnomalyEvent(_StrictModel):
     ts_b_ms: NonNegativeInt
     reason: str = Field(min_length=1)
     visual_sim: Annotated[float, Field(ge=-1.0, le=1.0, allow_inf_nan=False)]
+
+
+class CameraStreamSpec(_StrictModel):
+    """Single camera input binding in a MultiCamProfileConfig."""
+
+    camera_id: str = Field(min_length=1)
+    source_uri: str = Field(min_length=1)
+    camera_config_path: str = Field(min_length=1)
+
+
+class CameraTransitionSpec(_StrictModel):
+    """Directed cross-camera transit window prior."""
+
+    from_cam: str = Field(min_length=1)
+    to_cam: str = Field(min_length=1)
+    t_min_ms: NonNegativeInt = 1000
+    t_max_ms: PositiveInt = 60000
+    mu_ms: PositiveFloat = 10000.0
+    sigma_ms: PositiveFloat = 5000.0
+    distance_m: NonNegativeFloat = 0.0
+
+
+class MultiCamProfileConfig(_StrictModel):
+    """Multi-camera live MTMC Edge pipeline configuration."""
+
+    profile_name: str = Field(min_length=1)
+    backend: EdgeRuntimeBackend = "trt_fp16"
+    ingest_kind: VideoIngestKind = "nvdec"
+    target_width: PositiveInt | None = None
+    target_height: PositiveInt | None = None
+    detect_stride: PositiveInt = 1
+    enable_lpr: bool = True
+    async_lpr: bool = True
+    enable_reid_mtmc: bool = True
+    reid_sync_interval_frames: PositiveInt = 15
+    reid_backend: EdgeRuntimeBackend | None = None
+    vehicle_model_path: str = Field(min_length=1)
+    lpd_model_path: str = Field(min_length=1)
+    ocr_model_path: str = Field(min_length=1)
+    reid_model_path: str = Field(min_length=1)
+    db_path: str = Field(default="runs/multicam_events.db", min_length=1)
+    telemetry_interval_frames: PositiveInt = 15
+    lpr_trigger: LprTriggerConfig | None = None
+    lpr_voting: TemporalVotingConfig | None = None
+    streams: list[CameraStreamSpec] = Field(min_length=1)
+    transitions: list[CameraTransitionSpec] = Field(default_factory=list)
+    mtmc: MtmcConfig = Field(default_factory=MtmcConfig)
+    reid: ReidConfig = Field(default_factory=ReidConfig)
+
+
+class CalibrationValidateRequest(_StrictModel):
+    """Interactive 4-point ground-plane homography validation payload."""
+
+    image_wh: tuple[PositiveInt, PositiveInt]
+    points: list[HomographyCorrespondence] = Field(min_length=4)
+    max_meters_per_pixel: FinitePositiveFloat = 0.35
