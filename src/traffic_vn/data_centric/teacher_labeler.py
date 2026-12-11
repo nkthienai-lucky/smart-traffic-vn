@@ -80,7 +80,7 @@ def _build_spot_check_sheet(
 
 def load_teacher_yolo(weights_path: str) -> object:
     """Load an offline Ultralytics Teacher model (isolated from Edge runtime)."""
-    from ultralytics import YOLO  # type: ignore[attr-defined]
+    from ultralytics.models import YOLO
 
     return YOLO(weights_path)
 
@@ -199,7 +199,7 @@ def label_mined_images(
     cfg: TeacherLabelConfig | None = None,
 ) -> DatasetAuditReport:
     """Run offline Teacher YOLO model on mined train/val images and emit YOLO dataset."""
-    from ultralytics import YOLO  # type: ignore[attr-defined]
+    from ultralytics.models import YOLO
 
     config = cfg or TeacherLabelConfig()
     manifest_path = dataset_dir / "mining_manifest.json"

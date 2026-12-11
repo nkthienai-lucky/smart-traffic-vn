@@ -71,7 +71,7 @@ def train_lpd_detector(
     src_lpd_dir: Path = Path("data/prepared/lpd"),
 ) -> dict[str, object]:
     """Verify prepared LPD dataset on disk, fine-tune YOLO11n(-pose), and export ONNX."""
-    from ultralytics import YOLO  # type: ignore[attr-defined]
+    from ultralytics.models import YOLO
 
     verify_lpd_dataset(src_lpd_dir)
 

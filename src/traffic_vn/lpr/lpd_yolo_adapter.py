@@ -32,7 +32,7 @@ class YOLO11nPoseLpdDetector:
         min_area_px: float = 64.0,
         logger: StructuredLogger | None = None,
     ) -> None:
-        from ultralytics import YOLO  # type: ignore[attr-defined]
+        from ultralytics.models import YOLO
 
         self._weights = Path(weights)
         if not self._weights.is_file():

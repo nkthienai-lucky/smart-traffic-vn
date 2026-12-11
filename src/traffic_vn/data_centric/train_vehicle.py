@@ -23,7 +23,7 @@ def train_vehicle_detector(
     clips_manifest: Path | None = Path("data/prepared/vn_clips/manifest.json"),
 ) -> dict[str, object]:
     """Verify dataset QA, fine-tune YOLO11n on local GPU, and export canonical 6-class ONNX."""
-    from ultralytics import YOLO  # type: ignore[attr-defined]
+    from ultralytics.models import YOLO
 
     dataset_yaml_path = Path(cfg.dataset_yaml)
     if not dataset_yaml_path.is_file():

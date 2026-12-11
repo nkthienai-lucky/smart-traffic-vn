@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import cast
 
 import torch
 import torch.nn as nn
@@ -31,7 +32,7 @@ class _ConvBlock(nn.Module):
         self.relu = nn.ReLU(inplace=True) if relu else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.relu(self.norm(self.conv(x)))  # type: ignore[no-any-return]
+        return cast(torch.Tensor, self.relu(self.norm(self.conv(x))))
 
 
 class _LightConv3x3(nn.Module):
@@ -47,7 +48,7 @@ class _LightConv3x3(nn.Module):
         self.relu = nn.ReLU(inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.relu(self.bn(self.conv2(self.conv1(x))))  # type: ignore[no-any-return]
+        return cast(torch.Tensor, self.relu(self.bn(self.conv2(self.conv1(x)))))
 
 
 class _ChannelGate(nn.Module):
@@ -110,7 +111,7 @@ class _OSBlock(nn.Module):
         s3 = self.gate(self.conv2c(x1))
         s4 = self.gate(self.conv2d(x1))
         agg = self.conv3(s1 + s2 + s3 + s4)
-        return self.out_relu(residual + agg)  # type: ignore[no-any-return]
+        return cast(torch.Tensor, self.out_relu(residual + agg))
 
 
 class _GeMPool(nn.Module):
