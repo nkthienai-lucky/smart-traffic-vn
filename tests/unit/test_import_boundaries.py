@@ -65,6 +65,7 @@ def _check_runtime_heavy_imports(rel: str, mod_or_alias: str) -> None:
         or mod_or_alias.startswith(("torch.", "tensorrt.", "torchvision."))
         or mod_or_alias
         in {
+            "cv_edge_sdk.inference.trt",
             "traffic_vn.lpr.ocr_model",
             "traffic_vn.runtime.trt_backend",
             "traffic_vn.reid.osnet_model",

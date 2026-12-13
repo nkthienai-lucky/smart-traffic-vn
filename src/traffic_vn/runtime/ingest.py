@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import contextlib
 import os
-import random
 import subprocess
 import threading
-import time
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-import cv2
 import numpy as np
+from cv_edge_sdk.ingest import (
+    FFmpegNvdecSource as SdkFFmpegNvdecSource,
+)
+from cv_edge_sdk.ingest import (
+    OpenCvVideoSource as SdkOpenCvVideoSource,
+)
+from cv_edge_sdk.ingest import (
+    probe_video_stream as sdk_probe_video_stream,
+)
+from cv_edge_sdk.observability import AppError as SdkAppError
 
-from traffic_vn.errors import AppError, ErrorCode
+from traffic_vn.errors import P2_ERROR_REGISTRY, AppError, ErrorCode, wrap_sdk_error
 from traffic_vn.logging_utils import StructuredLogger, get_logger, scrub_secrets
 from traffic_vn.schemas import VideoIngestKind
 
@@ -56,31 +63,28 @@ def _is_live_stream(source_uri: str) -> bool:
     return lower.startswith(("rtsp://", "rtsps://", "rtmp://", "http://", "https://"))
 
 
+def _resolve_target_size(
+    source_uri: str,
+    target_width: int | None,
+    target_height: int | None,
+) -> tuple[int, int] | None:
+    if target_width is None and target_height is None:
+        return None
+    if target_width is not None and target_height is not None:
+        return (int(target_width), int(target_height))
+    orig_w, orig_h, _ = probe_video_stream(source_uri)
+    return (
+        int(target_width) if target_width is not None else orig_w,
+        int(target_height) if target_height is not None else orig_h,
+    )
+
+
 def probe_video_stream(source_uri: str) -> tuple[int, int, float]:
     """Probe native (width, height, fps) cleanly in a single open-and-close pass."""
-    safe_uri = scrub_secrets(source_uri)
-    cap = cv2.VideoCapture(source_uri)
     try:
-        if not cap.isOpened():
-            raise AppError(
-                ErrorCode.CV_INGEST_001,
-                f"Failed to open video source: {safe_uri}",
-                details={"source": safe_uri},
-            )
-        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        fps = float(cap.get(cv2.CAP_PROP_FPS))
-        if w <= 0 or h <= 0:
-            raise AppError(
-                ErrorCode.CV_INGEST_001,
-                f"Invalid stream dimensions ({w}x{h}) for {safe_uri}",
-                details={"source": safe_uri, "width": w, "height": h},
-            )
-        if not np.isfinite(fps) or fps <= 0.0:
-            fps = 30.0
-        return (w, h, fps)
-    finally:
-        cap.release()
+        return sdk_probe_video_stream(source_uri, registry=P2_ERROR_REGISTRY)
+    except SdkAppError as exc:
+        raise wrap_sdk_error(exc) from exc
 
 
 class OpenCvVideoSource:
@@ -98,36 +102,38 @@ class OpenCvVideoSource:
         logger: StructuredLogger | None = None,
     ) -> None:
         self._uri = str(source_uri)
-        self._safe_uri = scrub_secrets(self._uri)
-        self._cam_id = cam_id
-        self._max_reconnects = max_reconnects
-        self._backoff_base_sec = backoff_base_sec
         self._logger = logger or get_logger("video_ingest")
-        self._is_live = _is_live_stream(self._uri)
-
-        orig_w, orig_h, fps = probe_video_stream(self._uri)
-        self._width = int(target_width) if target_width is not None else orig_w
-        self._height = int(target_height) if target_height is not None else orig_h
-        self._fps = fps
-        self._needs_resize = (self._width, self._height) != (orig_w, orig_h)
-        self._cap: cv2.VideoCapture | None = None
-        self._closed = False
+        target_size = _resolve_target_size(self._uri, target_width, target_height)
+        self._sdk = SdkOpenCvVideoSource(
+            self._uri,
+            cam_id=cam_id,
+            target_size=target_size,
+            active_kind="opencv_cpu",
+            max_reconnects=max_reconnects,
+            base_backoff_sec=backoff_base_sec,
+            logger=getattr(self._logger, "sdk_logger", None),
+            registry=P2_ERROR_REGISTRY,
+        )
+        try:
+            self._sdk.open()
+        except SdkAppError as exc:
+            raise wrap_sdk_error(exc) from exc
 
     @property
     def width(self) -> int:
-        return self._width
+        return self._sdk.width
 
     @property
     def height(self) -> int:
-        return self._height
+        return self._sdk.height
 
     @property
     def fps(self) -> float:
-        return self._fps
+        return self._sdk.fps
 
     @property
     def active_kind(self) -> str:
-        return "opencv_cpu"
+        return self._sdk.active_kind
 
     def __enter__(self) -> OpenCvVideoSource:
         return self
@@ -136,55 +142,18 @@ class OpenCvVideoSource:
         self.close()
 
     def close(self) -> None:
-        self._closed = True
-        if self._cap is not None:
-            self._cap.release()
-            self._cap = None
+        self._sdk.close()
 
     def __iter__(self) -> Iterator[VideoFrame]:
-        frame_idx = 0
-        reconnects = 0
-        self._cap = cv2.VideoCapture(self._uri)
         try:
-            while not self._closed:
-                if self._cap is None or not self._cap.isOpened():
-                    if not self._is_live or reconnects >= self._max_reconnects:
-                        if frame_idx == 0:
-                            raise AppError(
-                                ErrorCode.CV_INGEST_001,
-                                f"Unable to read from source: {self._safe_uri}",
-                                details={"source": self._safe_uri},
-                            )
-                        break
-                    reconnects += 1
-                    delay = min(30.0, self._backoff_base_sec * (2 ** (reconnects - 1)))
-                    jittered = delay * random.uniform(0.8, 1.2)
-                    self._logger.warning(
-                        f"Stream disconnected ({self._safe_uri}); retry {reconnects}",
-                        cam_id=self._cam_id,
-                        frame_id=frame_idx,
-                        error_code=ErrorCode.CV_INGEST_001.value,
-                    )
-                    time.sleep(jittered)
-                    self._cap = cv2.VideoCapture(self._uri)
-                    continue
-
-                ok, frame = self._cap.read()
-                if not ok or frame is None:
-                    if not self._is_live:
-                        break
-                    self._cap.release()
-                    self._cap = None
-                    continue
-
-                reconnects = 0
-                if self._needs_resize:
-                    frame = cv2.resize(
-                        frame, (self._width, self._height), interpolation=cv2.INTER_LINEAR
-                    )
-                ts_ms = round(frame_idx * 1000.0 / max(1.0, self._fps))
-                yield VideoFrame(frame_idx=frame_idx, ts_ms=ts_ms, frame_bgr=frame)
-                frame_idx += 1
+            for frame in self._sdk:
+                yield VideoFrame(
+                    frame_idx=frame.frame_idx,
+                    ts_ms=frame.ts_ms,
+                    frame_bgr=frame.frame_bgr,
+                )
+        except SdkAppError as exc:
+            raise wrap_sdk_error(exc) from exc
         finally:
             self.close()
 
@@ -216,33 +185,65 @@ class FFmpegVideoSource:
         self._backoff_base_sec = backoff_base_sec
         self._logger = logger or get_logger("ffmpeg_nvdec_ingest")
         self._is_live = _is_live_stream(self._uri)
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=32)
+        self._stderr_thread: threading.Thread | None = None
+        self._fallback_src: OpenCvVideoSource | None = None
+        self._closed = False
+        self._sdk: SdkFFmpegNvdecSource | None = None
+
+        if (
+            use_nvdec
+            and not extra_input_args
+            and not self._is_live
+            and max_reconnects == 3
+            and backoff_base_sec == 1.0
+        ):
+            target_size = _resolve_target_size(self._uri, target_width, target_height)
+            self._sdk = SdkFFmpegNvdecSource(
+                self._uri,
+                cam_id=cam_id,
+                target_size=target_size,
+                ffmpeg_bin=ffmpeg_bin,
+                allow_cpu_fallback=True,
+                logger=getattr(self._logger, "sdk_logger", None),
+                registry=P2_ERROR_REGISTRY,
+            )
+            try:
+                self._sdk.open()
+            except SdkAppError as exc:
+                raise wrap_sdk_error(exc) from exc
+            self._width = self._sdk.width
+            self._height = self._sdk.height
+            self._fps = self._sdk.fps
+            self._needs_resize = target_size is not None
+            self._active_kind = "ffmpeg_nvdec"
+            return
 
         orig_w, orig_h, fps = probe_video_stream(self._uri)
         self._width = int(target_width) if target_width is not None else orig_w
         self._height = int(target_height) if target_height is not None else orig_h
         self._fps = fps
         self._needs_resize = (self._width, self._height) != (orig_w, orig_h)
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._stderr_lines: deque[str] = deque(maxlen=32)
-        self._stderr_thread: threading.Thread | None = None
-        self._fallback_src: OpenCvVideoSource | None = None
         self._active_kind = "ffmpeg_nvdec" if use_nvdec else "ffmpeg_cpu"
-        self._closed = False
 
     @property
     def width(self) -> int:
-        return self._width
+        return self._sdk.width if self._sdk is not None else self._width
 
     @property
     def height(self) -> int:
-        return self._height
+        return self._sdk.height if self._sdk is not None else self._height
 
     @property
     def fps(self) -> float:
-        return self._fps
+        return self._sdk.fps if self._sdk is not None else self._fps
 
     @property
     def active_kind(self) -> str:
+        if self._sdk is not None:
+            kind = self._sdk.active_kind
+            return "opencv_cpu_fallback" if kind == "opencv_fallback" else kind
         return self._active_kind
 
     def __enter__(self) -> FFmpegVideoSource:
@@ -309,6 +310,8 @@ class FFmpegVideoSource:
 
     def close(self) -> None:
         self._closed = True
+        if self._sdk is not None:
+            self._sdk.close()
         self._close_proc()
         if self._fallback_src is not None:
             self._fallback_src.close()
@@ -330,6 +333,19 @@ class FFmpegVideoSource:
         return b"".join(chunks) if len(chunks) > 1 else chunks[0]
 
     def __iter__(self) -> Iterator[VideoFrame]:
+        if self._sdk is not None:
+            try:
+                for sdk_frame in self._sdk:
+                    yield VideoFrame(
+                        frame_idx=sdk_frame.frame_idx,
+                        ts_ms=sdk_frame.ts_ms,
+                        frame_bgr=sdk_frame.frame_bgr,
+                    )
+            except SdkAppError as exc:
+                raise wrap_sdk_error(exc) from exc
+            finally:
+                self.close()
+            return
         frame_bytes = self._width * self._height * 3
         frame_idx = 0
         try:

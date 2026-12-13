@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from cv_edge_sdk.reid.pooling import part_aware_cosine_sim as _sdk_part_aware_cosine_sim
 
 from traffic_vn.schemas import ReidConfig
 
@@ -35,32 +36,18 @@ def part_aware_cosine_sim(
     part_vis_p: tuple[float, float] = (1.0, 1.0),
     occ_threshold: float = 0.40,
 ) -> float:
-    """Compute Re-ID cosine similarity down-weighting heavily occluded upper/lower strips.
+    """Compute Re-ID cosine similarity down-weighting occluded upper/lower strips via cv-edge-sdk.
 
     Layout matches OSNetAinDualPart (`[0:256]` global, `[256:384]` upper, `[384:512]` lower).
-    When both parts are visible (`>= occ_threshold`), returns exact full 512-d dot product.
     """
-    q_arr = np.asarray(q, dtype=np.float32)
-    p_arr = np.asarray(p, dtype=np.float32)
-    if q_arr.size < 512 or p_arr.size < 512:
-        n1 = float(np.linalg.norm(q_arr))
-        n2 = float(np.linalg.norm(p_arr))
-        return float(np.dot(q_arr, p_arr) / max(1e-12, n1 * n2))
-
-    v_up = min(float(part_vis_q[0]), float(part_vis_p[0]))
-    v_lo = min(float(part_vis_q[1]), float(part_vis_p[1]))
-    if v_up >= occ_threshold and v_lo >= occ_threshold:
-        return float(np.clip(np.dot(q_arr, p_arr), -1.0, 1.0))
-
-    w_g = 1.0
-    w_u = 1.0 if v_up >= occ_threshold else 0.15
-    w_l = 1.0 if v_lo >= occ_threshold else 0.15
-    q_w = np.concatenate([q_arr[:256] * w_g, q_arr[256:384] * w_u, q_arr[384:512] * w_l])
-    p_w = np.concatenate([p_arr[:256] * w_g, p_arr[256:384] * w_u, p_arr[384:512] * w_l])
-    denom = float(np.linalg.norm(q_w) * np.linalg.norm(p_w))
-    if denom <= 1e-12:
-        return 0.0
-    return float(np.clip(np.dot(q_w, p_w) / denom, -1.0, 1.0))
+    return _sdk_part_aware_cosine_sim(
+        q,
+        p,
+        part_vis_q=part_vis_q,
+        part_vis_p=part_vis_p,
+        occ_threshold=occ_threshold,
+        part_layout="tri_part_256_128_128",
+    )
 
 
 @dataclass(slots=True)

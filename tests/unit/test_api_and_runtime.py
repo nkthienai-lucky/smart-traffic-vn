@@ -479,3 +479,34 @@ def test_async_lpr_worker_snapshot_precheck_and_zero_copy_stale_prune() -> None:
         assert worker.latest_states() == {}
     finally:
         worker.close()
+
+
+def test_ws_live_initial_sqlite_fallback_before_first_publish(tmp_path: Path) -> None:
+    store = SQLiteEventStore(tmp_path / "prepub.db")
+    hub = LiveFrameHub()
+    assert hub.snapshot() == (0, {})
+    snap = TelemetrySnapshot(
+        ts_iso=datetime.now(UTC).isoformat(),
+        profile_name="unit_prepub",
+        backend="openvino_cpu",
+        camera_id="cam_prepub",
+        frame_idx=5,
+        detector_runs=2,
+        motion_skipped_frames=0,
+        effective_fps=25.0,
+        latency_p95_ms=11.0,
+        active_tracks=1,
+        confirmed_plates=0,
+        total_violations=0,
+        peak_vram_mb=0.0,
+        peak_rss_mb=128.0,
+    )
+    store.record_telemetry(snap)
+    app = create_app(store, hub=hub, camera_id="cam_prepub")
+    client = TestClient(app)
+    with client.websocket_connect("/ws/live") as ws:
+        msg = ws.receive_json()
+        assert msg["telemetry"]["camera_id"] == "cam_prepub"
+        assert msg["telemetry"]["frame_idx"] == 5
+        assert "flow_totals" in msg
+    store.close()
