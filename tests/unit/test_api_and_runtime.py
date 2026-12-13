@@ -16,12 +16,13 @@ from onnx import TensorProto, helper
 
 from traffic_vn.analytics.homography import load_camera_config
 from traffic_vn.api.app import create_app
-from traffic_vn.errors import ErrorCode
+from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, scrub_secrets
 from traffic_vn.runtime.backends import (
     OnnxTensorRunner,
     OpenVinoTensorRunner,
     _get_ov_core,
+    create_tensor_runner,
     load_edge_profile,
     normalize_tensor_shape,
 )
@@ -87,6 +88,16 @@ def test_normalize_tensor_shape_and_openvino_ort_parity(tmp_path: Path) -> None:
     # (some GitHub runners), which costs ~3 significant digits and breaks fp32 parity.
     ov_runner = OpenVinoTensorRunner(onnx_path, device_name="CPU", inference_precision="f32")
     assert ov_runner.inference_precision == "f32"
+    ov_via_factory = create_tensor_runner(onnx_path, "openvino_cpu", inference_precision="f32")
+    assert isinstance(ov_via_factory, OpenVinoTensorRunner)
+    assert ov_via_factory.inference_precision == "f32"
+
+    with pytest.raises(AppError, match="Unsupported OpenVINO inference_precision"):
+        create_tensor_runner(
+            tmp_path / "nonexistent.onnx",
+            "openvino_cpu",
+            inference_precision="int8",  # type: ignore[arg-type]
+        )
 
     x = np.random.default_rng(7).normal(0.0, 1.0, size=(1, 3, 32, 32)).astype(np.float32)
     y_ort = ort_runner.infer(x)
