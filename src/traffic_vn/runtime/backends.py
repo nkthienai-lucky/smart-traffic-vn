@@ -23,6 +23,8 @@ from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.schemas import EdgeProfileConfig, EdgeRuntimeBackend
 
 _TRT_BACKENDS = frozenset({"trt_fp16", "trt_int8"})
+OvInferencePrecision = Literal["f32", "bf16", "f16"]
+_VALID_OV_PRECISIONS: tuple[str, ...] = ("f32", "bf16", "f16")
 
 
 def _get_ov_core() -> Any:
@@ -164,7 +166,7 @@ class OpenVinoTensorRunner:
         *,
         device_name: str = "CPU",
         hard_cap: int = 3_000_000,
-        inference_precision: Literal["f32", "bf16", "f16"] | None = None,
+        inference_precision: OvInferencePrecision | None = None,
     ) -> None:
         """Compile `model_path` on `device_name`.
 
@@ -172,6 +174,13 @@ class OpenVinoTensorRunner:
         plugin default applies: bf16 on x86 CPUs with AVX512-BF16/AMX, f16 on ARM, f32
         elsewhere. Pass "f32" where parity with an fp32 reference is required.
         """
+        if inference_precision is not None and inference_precision not in _VALID_OV_PRECISIONS:
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"Unsupported OpenVINO inference_precision: {inference_precision!r} "
+                f"(expected one of {', '.join(_VALID_OV_PRECISIONS)})",
+                details={"inference_precision": inference_precision},
+            )
         path = Path(model_path)
         self._precision_cfg: dict[str, str] = (
             {"INFERENCE_PRECISION_HINT": inference_precision}
@@ -382,6 +391,7 @@ def create_tensor_runner(
     backend: EdgeRuntimeBackend,
     *,
     hard_cap: int = 3_000_000,
+    inference_precision: OvInferencePrecision | None = None,
 ) -> TensorRunner:
     """Instantiate a TensorRunner for the requested edge backend (lazy-loading TRT/torch)."""
     if backend == "onnx_cuda":
@@ -397,7 +407,12 @@ def create_tensor_runner(
             hard_cap=hard_cap,
         )
     if backend == "openvino_cpu":
-        return OpenVinoTensorRunner(model_path, device_name="CPU", hard_cap=hard_cap)
+        return OpenVinoTensorRunner(
+            model_path,
+            device_name="CPU",
+            hard_cap=hard_cap,
+            inference_precision=inference_precision,
+        )
     if backend in _TRT_BACKENDS:
         from traffic_vn.runtime.trt_backend import TrtTensorRunner
 
