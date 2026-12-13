@@ -1,5 +1,6 @@
 # Python & uv
 .venv/
+.sdk-src/
 target/
 crates/*/target/
 __pycache__/

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import resource
-import threading
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -13,6 +12,7 @@ from typing import Any, Literal
 
 import cv2
 import numpy as np
+from cv_edge_sdk.runtime import LiveFrameHub as SdkLiveFrameHub
 
 from traffic_vn.analytics.homography import load_camera_config
 from traffic_vn.analytics.pipeline import TrafficAnalyticsEngine
@@ -268,11 +268,7 @@ class LiveFrameHub:
     """Thread-safe non-blocking latest HUD JPEG and state holder for MJPEG/WS streaming."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cond = threading.Condition(self._lock)
-        self._seq = 0
-        self._latest_payload: dict[str, Any] = {}
-        self._latest_jpeg_bytes: bytes | None = None
+        self._hub = SdkLiveFrameHub()
 
     def publish(
         self,
@@ -282,37 +278,31 @@ class LiveFrameHub:
         jpeg_bytes: bytes | None = None,
         jpeg_b64: str | None = None,
     ) -> None:
-        with self._cond:
-            self._seq += 1
-            self._latest_jpeg_bytes = jpeg_bytes
-            self._latest_payload = {
-                "seq": self._seq,
+        self._hub.publish(
+            {
                 "telemetry": telemetry.model_dump(),
                 "flow_totals": flow_totals,
-                "frame_jpeg_b64": jpeg_b64,
-            }
-            self._cond.notify_all()
+            },
+            jpeg_bytes=jpeg_bytes,
+            jpeg_b64=jpeg_b64,
+        )
 
     def wait_for_jpeg(self, last_seq: int, timeout_sec: float = 1.0) -> tuple[int, bytes | None]:
         """Block until a newer frame sequence arrives or timeout expires."""
-        with self._cond:
-            if self._seq <= last_seq:
-                self._cond.wait(timeout=timeout_sec)
-            return (self._seq, self._latest_jpeg_bytes)
+        return self._hub.wait_for_jpeg(last_seq, timeout_sec=timeout_sec)
 
     def snapshot(self, *, include_frame: bool = True) -> tuple[int, dict[str, Any]]:
         """Return latest sequence and telemetry dict, lazily base64-encoding JPEG if requested."""
-        with self._lock:
-            payload = dict(self._latest_payload)
-            if not include_frame:
-                payload["frame_jpeg_b64"] = None
-            elif payload.get("frame_jpeg_b64") is None and self._latest_jpeg_bytes is not None:
-                import base64
-
-                payload["frame_jpeg_b64"] = base64.b64encode(self._latest_jpeg_bytes).decode(
-                    "ascii"
-                )
-            return (self._seq, payload)
+        seq, sdk_payload = self._hub.snapshot(include_frame=include_frame)
+        if sdk_payload is None:
+            return (seq, {})
+        payload = {
+            "seq": seq,
+            "telemetry": sdk_payload.get("telemetry"),
+            "flow_totals": sdk_payload.get("flow_totals"),
+            "frame_jpeg_b64": sdk_payload.get("jpeg_b64") if include_frame else None,
+        }
+        return (seq, payload)
 
 
 class EdgeTrafficPipeline:

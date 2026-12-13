@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+from cv_edge_sdk.runtime import SQLiteWalConnection
 
 from traffic_vn.schemas import (
     FlowCountEvent,
@@ -125,16 +126,20 @@ class SQLiteEventStore:
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
+        self._db = SQLiteWalConnection(
+            self.db_path,
+            busy_timeout_ms=5000,
+            synchronous="NORMAL",
+            foreign_keys=False,
+            row_factory=sqlite3.Row,
+        )
+        self._lock = self._db.lock
+        self._conn = self._db.connection
+        # Restore DEFERRED transaction mode so multi-statement DML commits atomically on .commit()
+        self._conn.isolation_level = "DEFERRED"
         self._closed = False
         self._persisted_plates: dict[tuple[str, int], tuple[str, int, float]] = {}
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
-            self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(_SCHEMA_SQL)
             self._conn.commit()
 
@@ -508,4 +513,4 @@ class SQLiteEventStore:
                     self._conn.commit()
                 except sqlite3.Error:
                     pass
-                self._conn.close()
+                self._db.close()

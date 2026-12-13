@@ -268,6 +268,20 @@ nvtx = [
 ]
 
 [[package]]
+name = "cv-edge-sdk"
+version = "0.1.0"
+source = { git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git?rev=8dc2563e3f259bb7574b21d0a7cbcdbe38f6c8a9#8dc2563e3f259bb7574b21d0a7cbcdbe38f6c8a9" }
+dependencies = [
+    { name = "numpy" },
+    { name = "onnx" },
+    { name = "opencv-python-headless" },
+    { name = "openvino" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
+    { name = "scipy" },
+]
+
+[[package]]
 name = "cycler"
 version = "0.12.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1386,6 +1400,7 @@ name = "smart-traffic-vn"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cv-edge-sdk" },
     { name = "fastapi" },
     { name = "gdown" },
     { name = "httpx" },
@@ -1429,6 +1444,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cv-edge-sdk", git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git?rev=8dc2563e3f259bb7574b21d0a7cbcdbe38f6c8a9" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "gdown", specifier = ">=5.2.0" },
     { name = "httpx", specifier = ">=0.27.0" },

@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any
+
+from cv_edge_sdk.observability.errors import (
+    DEFAULT_ERROR_REGISTRY,
+    ErrorMeta,
+    ErrorRegistry,
+)
+from cv_edge_sdk.observability.errors import (
+    AppError as SdkAppError,
+)
 
 
 class ErrorCode(StrEnum):
@@ -26,18 +34,6 @@ class ErrorCode(StrEnum):
     CV_MTMC_001 = "CV_MTMC_001"
 
 
-Severity = Literal["P0", "P1", "P2", "P3"]
-
-
-@dataclass(frozen=True, slots=True)
-class ErrorMeta:
-    """Operational metadata associated with an ErrorCode."""
-
-    severity: Severity
-    retryable: bool
-    http_status: int | None = None
-
-
 ERROR_META: dict[ErrorCode, ErrorMeta] = {
     ErrorCode.CV_INGEST_001: ErrorMeta("P1", True, 503),
     ErrorCode.CV_INGEST_002: ErrorMeta("P2", True, None),
@@ -55,8 +51,18 @@ ERROR_META: dict[ErrorCode, ErrorMeta] = {
     ErrorCode.CV_MTMC_001: ErrorMeta("P2", False, None),
 }
 
+P2_ERROR_REGISTRY: ErrorRegistry = DEFAULT_ERROR_REGISTRY.extend(
+    {code.value: meta for code, meta in ERROR_META.items()}
+)
 
-class AppError(Exception):
+_SDK_CODE_FALLBACK: dict[str, ErrorCode] = {
+    "CV_INGEST_003": ErrorCode.CV_INGEST_001,
+    "CV_INGEST_004": ErrorCode.CV_INGEST_001,
+    "CV_MODEL_003": ErrorCode.CV_MODEL_002,
+}
+
+
+class AppError(SdkAppError):
     """Domain exception carrying a canonical ErrorCode and optional context details."""
 
     def __init__(
@@ -65,12 +71,23 @@ class AppError(Exception):
         message: str,
         details: dict[str, Any] | None = None,
     ) -> None:
-        self.code = code
-        self.message = message
-        self.details: dict[str, Any] = dict(details) if details is not None else {}
-        super().__init__(f"[{code.value}] {message}")
+        super().__init__(code, message, details, registry=P2_ERROR_REGISTRY)
 
     @property
-    def meta(self) -> ErrorMeta:
-        """Return operational metadata for this error code."""
-        return ERROR_META[self.code]
+    def code(self) -> ErrorCode:
+        """Return canonical P2 ErrorCode enum."""
+        return ErrorCode(self._code)
+
+
+def wrap_sdk_error(exc: SdkAppError) -> AppError:
+    """Translate an SDK AppError into a P2 AppError bound to P2_ERROR_REGISTRY."""
+    if isinstance(exc, AppError):
+        return exc
+    raw_code = exc.code_str
+    mapped = _SDK_CODE_FALLBACK.get(raw_code)
+    if mapped is None:
+        try:
+            mapped = ErrorCode(raw_code)
+        except ValueError:
+            mapped = ErrorCode.CV_API_001
+    return AppError(mapped, exc.message, details=dict(exc.details))

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -11,10 +10,11 @@ import cv2
 import numpy as np
 import tensorrt as trt
 import torch
+from cv_edge_sdk.inference.runner import normalize_tensor_shape, read_sidecar_meta
+from cv_edge_sdk.inference.trt import _is_cuda_oom, get_trt_logger
 from torchvision.ops import batched_nms
 
 from traffic_vn.errors import AppError, ErrorCode
-from traffic_vn.runtime.backends import normalize_tensor_shape
 
 _CANONICAL_COCO_INDICES: tuple[int, ...] = (3, 2, 5, 7, 1, 0)
 
@@ -55,19 +55,15 @@ class TrtTensorRunner:
             )
 
         self._device = torch.device(device)
-        meta_path = self._engine_path.with_name(f"{self._engine_path.name}.meta.json")
-        self._param_count: int | None = None
-        self._precision = "fp16"
-        if meta_path.is_file():
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                pc = meta.get("param_count")
-                if isinstance(pc, int) and pc >= 0:
-                    self._param_count = pc
-                if isinstance(meta.get("precision"), str):
-                    self._precision = str(meta["precision"])
-            except (OSError, ValueError):
-                pass
+        try:
+            meta = read_sidecar_meta(self._engine_path)
+        except (OSError, ValueError):
+            meta = {}
+        pc = meta.get("param_count")
+        self._param_count: int | None = int(pc) if isinstance(pc, int) and pc >= 0 else None
+        self._precision = (
+            str(meta["precision"]) if isinstance(meta.get("precision"), str) else "fp16"
+        )
         if self._param_count is not None and self._param_count > hard_cap:
             raise AppError(
                 ErrorCode.CV_MODEL_005,
@@ -75,7 +71,7 @@ class TrtTensorRunner:
             )
 
         try:
-            logger = trt.Logger(trt.Logger.WARNING)
+            logger = get_trt_logger()
             runtime = trt.Runtime(logger)
             engine_bytes = self._engine_path.read_bytes()
             engine = runtime.deserialize_cuda_engine(engine_bytes)
@@ -219,7 +215,10 @@ class TrtTensorRunner:
             raise AppError(
                 ErrorCode.CV_MODEL_002,
                 f"TensorRT inference error: {exc}",
-                details={"engine_path": str(self._engine_path)},
+                details={
+                    "engine_path": str(self._engine_path),
+                    "cuda_oom": _is_cuda_oom(exc, torch),
+                },
             ) from exc
 
     def infer_bgr_letterbox(
@@ -326,7 +325,10 @@ class TrtTensorRunner:
             raise AppError(
                 ErrorCode.CV_MODEL_002,
                 f"TensorRT inference error: {exc}",
-                details={"engine_path": str(self._engine_path)},
+                details={
+                    "engine_path": str(self._engine_path),
+                    "cuda_oom": _is_cuda_oom(exc, torch),
+                },
             ) from exc
 
     def _decode_gpu_batch_single_sync(
@@ -574,5 +576,8 @@ class TrtTensorRunner:
             raise AppError(
                 ErrorCode.CV_MODEL_002,
                 f"TensorRT batched inference error: {exc}",
-                details={"engine_path": str(self._engine_path)},
+                details={
+                    "engine_path": str(self._engine_path),
+                    "cuda_oom": _is_cuda_oom(exc, torch),
+                },
             ) from exc

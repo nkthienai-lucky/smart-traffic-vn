@@ -19,10 +19,15 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: nkthienai-lucky/cv-edge-sdk
+          ref: 8dc2563e3f259bb7574b21d0a7cbcdbe38f6c8a9
+          path: .sdk-src
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/tracker-rs
+          workspaces: .sdk-src/crates/cv-edge-sdk-rs
       # ffprobe/ffmpeg are runtime deps of the ingest modules (no longer on ubuntu-latest images).
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - uses: astral-sh/setup-uv@v5
@@ -32,8 +37,8 @@ jobs:
           cache-dependency-glob: uv.lock
       # --locked: fail if uv.lock is stale, so CI always uses the pinned tool versions (mypy, ruff).
       - run: uv sync --locked --python 3.12 --extra cpu
-      # Rust/Python parity tests need the PyO3 extension in .venv (see LESSONS.md, M9).
+      # Rust/Python parity tests need the PyO3 extension from cv-edge-sdk in .venv.
       - run: |
-          uvx --from 'maturin>=1.7,<2.0' maturin build --release -m crates/tracker-rs/Cargo.toml --interpreter .venv/bin/python -o /tmp/rust_wheels
+          uvx --from 'maturin>=1.7,<2.0' maturin build --release -m .sdk-src/crates/cv-edge-sdk-rs/Cargo.toml --interpreter .venv/bin/python -o /tmp/rust_wheels
           uv pip install --reinstall /tmp/rust_wheels/*.whl
       - run: ./ops/verify.sh

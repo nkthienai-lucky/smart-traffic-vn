@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import subprocess
 import sys
@@ -18,6 +17,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
+from cv_edge_sdk.export.precision_gate import evaluate_precision_gate  # noqa: E402
+from cv_edge_sdk.inference.runner import sha256_file as _sha256_file  # noqa: E402
 
 from eval.det_metrics import evaluate_yolo_val_split  # noqa: E402
 from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES  # noqa: E402
@@ -50,14 +51,6 @@ try:
     _CalibratorBase: Any = _trt_mod.IInt8EntropyCalibrator2
 except ImportError:  # pragma: no cover
     _CalibratorBase = object
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _git_sha() -> str:
@@ -350,12 +343,16 @@ def run_precision_gate(
         fp32_m = eval_fn(paths["onnx"], "onnx_cuda")
         fp16_m = eval_fn(paths["fp16"], "trt_fp16") if paths["fp16"].is_file() else None
         int8_m = eval_fn(paths["int8"], "trt_int8")
-        if not (np.isfinite(fp32_m) and np.isfinite(int8_m)):
-            drop = 999.0
-            passed = False
-        else:
-            drop = round(fp32_m - int8_m, 4)
-            passed = drop <= max_drop
+        gate = evaluate_precision_gate(
+            model_name=stage,
+            fp32_score=fp32_m,
+            candidate_score=int8_m,
+            metric_name=metric_name,
+            max_drop=max_drop,
+        )
+        raw_drop = gate.metrics[0].drop
+        drop = 999.0 if not np.isfinite(raw_drop) else round(float(raw_drop), 4)
+        passed = bool(np.isfinite(raw_drop) and drop <= max_drop)
         selected: Literal["trt_int8", "trt_fp16"] = "trt_int8" if passed else "trt_fp16"
         if not passed:
             log.warning(

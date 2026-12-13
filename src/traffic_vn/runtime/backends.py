@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
-import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -12,6 +9,13 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import cv2
 import numpy as np
 import yaml
+from cv_edge_sdk.inference.openvino import _get_ov_core as _sdk_get_ov_core
+from cv_edge_sdk.inference.runner import (
+    normalize_tensor_shape as normalize_tensor_shape,
+)
+from cv_edge_sdk.inference.runner import (
+    read_sidecar_meta,
+)
 from pydantic import ValidationError
 
 from traffic_vn.detectors.budget import check_nano_budget, count_onnx_params
@@ -19,27 +23,13 @@ from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.schemas import EdgeProfileConfig, EdgeRuntimeBackend
 
 _TRT_BACKENDS = frozenset({"trt_fp16", "trt_int8"})
-_OV_CORE: Any | None = None
-_OV_CORE_LOCK = threading.Lock()
 
 
 def _get_ov_core() -> Any:
     """Return a process-wide cached OpenVINO Core with safe disk compile cache."""
-    global _OV_CORE
-    with _OV_CORE_LOCK:
-        if _OV_CORE is not None:
-            return _OV_CORE
-        import openvino as ov
+    import openvino as ov
 
-        core = ov.Core()
-        try:
-            cache_dir = Path("models/openvino/.ov_cache").resolve()
-            os.makedirs(cache_dir, exist_ok=True)
-            core.set_property({"CACHE_DIR": str(cache_dir)})
-        except Exception:
-            pass
-        _OV_CORE = core
-        return _OV_CORE
+    return _sdk_get_ov_core(ov, Path("models/openvino/.ov_cache").resolve())
 
 
 @runtime_checkable
@@ -67,27 +57,12 @@ class TensorRunner(Protocol):
     def infer(self, batch: np.ndarray) -> np.ndarray: ...
 
 
-def normalize_tensor_shape(dims: Sequence[Any]) -> tuple[int | None, ...]:
-    """Normalize backend dimension metadata, mapping dynamic/negative/string dims to None."""
-    out: list[int | None] = []
-    for dim in dims:
-        if isinstance(dim, int) and dim > 0:
-            out.append(int(dim))
-        else:
-            out.append(None)
-    return tuple(out)
-
-
 def _read_meta_param_count(model_path: Path) -> int | None:
-    meta_path = model_path.with_name(f"{model_path.name}.meta.json")
-    if not meta_path.is_file():
-        return None
     try:
-        data = json.loads(meta_path.read_text(encoding="utf-8"))
-        val = data.get("param_count")
-        return int(val) if isinstance(val, int) and val >= 0 else None
-    except (OSError, ValueError, TypeError):
+        val = read_sidecar_meta(model_path).get("param_count")
+    except (OSError, ValueError):
         return None
+    return int(val) if isinstance(val, int) and val >= 0 else None
 
 
 def load_edge_profile(yaml_path: str | Path) -> EdgeProfileConfig:
