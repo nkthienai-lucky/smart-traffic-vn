@@ -405,4 +405,31 @@ def test_multicam_orchestrator_and_api_routes(tmp_path: Path) -> None:
         assert orch_nomtmc._track_start_ms == {}
     finally:
         orch_nomtmc.close()
+
+    # Verify async_hud=True renders mosaic JPEG off the main thread and shuts down cleanly
+    async_hub = MultiCamFrameHub(["cam_a", "cam_b"])
+    orch_async = MultiCamEdgeOrchestrator(
+        profile,
+        frame_wh_by_cam={"cam_a": (1280, 720), "cam_b": (1280, 720)},
+        fps_by_cam={"cam_a": 30.0, "cam_b": 30.0},
+        store=store,
+        multi_hub=async_hub,
+        encode_hud_jpeg=True,
+        async_hud=True,
+        detector=det,
+        lpd_runner=_FakeLpdRunner(),
+        ocr_runner=_FakeOcrRunner("30H12345"),
+        reid_embedder=reid,
+    )
+    for fi in range(4):
+        orch_async.process_batch(
+            {
+                "cam_a": (frame_a, fi, fi * 33),
+                "cam_b": (frame_b, fi, 1000 + fi * 33),
+            }
+        )
+    orch_async.close()
+    assert orch_async._hud_thread is None
+    aseq, ajpg = async_hub.get_grid_hub().wait_for_jpeg(0, timeout_sec=0.5)
+    assert aseq >= 1 and ajpg is not None and len(ajpg) > 100
     store.close()

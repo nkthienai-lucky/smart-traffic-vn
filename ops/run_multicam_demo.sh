@@ -6,7 +6,14 @@ PROFILE_CFG="${1:-configs/edge_multicam_gpu.yaml}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 
-exec uv run python -c "
+if [[ -x ".venv/bin/python" ]]; then
+  export PATH="$PWD/.venv/bin:$PATH"
+elif command -v uv >/dev/null 2>&1; then
+  PY_DIR="$(uv run --no-sync python -c 'import os, sys; print(os.path.dirname(sys.executable))')"
+  export PATH="$PY_DIR:$PATH"
+fi
+
+exec python -c "
 import sys, threading, uvicorn
 from traffic_vn.api.app import create_app
 from traffic_vn.runtime.multicam import MultiCamFrameHub, load_multicam_profile, run_multicam_edge_pipeline
@@ -24,9 +31,21 @@ t = threading.Thread(
     daemon=True,
 )
 t.start()
-print(f'Multi-Cam Dashboard listening at http://{host}:{port}/')
+print(f'Multi-Cam Dashboard listening at http://{host}:{port}/', flush=True)
 try:
-    print(run_multicam_edge_pipeline(cfg, store=store, multi_hub=multi_hub, encode_hud_jpeg=True))
+    print(
+        run_multicam_edge_pipeline(
+            cfg,
+            store=store,
+            multi_hub=multi_hub,
+            encode_hud_jpeg=True,
+            hud_publish_stride=2,
+            async_hud=True,
+            skip_hud_when_idle=True,
+            loop_sources=True,
+        ),
+        flush=True,
+    )
 finally:
     store.close()
 " "$PROFILE_CFG" "$HOST" "$PORT"

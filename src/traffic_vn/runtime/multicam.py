@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import math
+import queue
 import resource
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -53,6 +55,31 @@ from traffic_vn.schemas import (
 from traffic_vn.tracking.perspective_tracker import PerspectiveCBIoUTracker
 
 _VEHICLE_REID_CLASSES: frozenset[int] = frozenset({0, 1, 2, 3})
+
+
+@dataclass(slots=True)
+class _HudCamJob:
+    """Snapshot of one camera's HUD payload for asynchronous JPEG encoding."""
+
+    cid: str
+    frame_bgr: np.ndarray
+    tracks: list[TrackState]
+    plate_states: dict[int, TrackPlateState]
+    analytics: AnalyticsFrameResult
+    did_detect: bool
+    global_ids: dict[int, str]
+    snap: TelemetrySnapshot
+    need_cam_jpg: bool
+
+
+@dataclass(slots=True)
+class _HudBatchJob:
+    """Latest batch HUD snapshot queued into a 1-slot drop-oldest mailbox."""
+
+    items: list[_HudCamJob]
+    merged_flows: dict[str, Any]
+    fps_per_cam: float
+    need_grid: bool
 
 
 class _LockedTensorRunner:
@@ -195,7 +222,7 @@ class MultiCamFrameHub:
             y1, x1 = r * ch, c * cw
             fr = frames_snap.get(cid)
             if fr is not None and fr.size > 0:
-                tile = cv2.resize(fr, (cw, ch), interpolation=cv2.INTER_AREA)
+                tile = cv2.resize(fr, (cw, ch), interpolation=cv2.INTER_LINEAR)
                 mosaic[y1 : y1 + ch, x1 : x1 + cw] = tile
             else:
                 cv2.putText(
@@ -262,6 +289,8 @@ class MultiCamEdgeOrchestrator:
         encode_hud_jpeg: bool = False,
         hud_publish_stride: int = 1,
         skip_hud_when_idle: bool = False,
+        async_hud: bool = False,
+        reid_extract_stride: int = 1,
         detector: OnnxNanoDetector | None = None,
         lpd_runner: TensorRunner | None = None,
         ocr_runner: TensorRunner | None = None,
@@ -275,6 +304,13 @@ class MultiCamEdgeOrchestrator:
         self._encode_hud_jpeg = bool(encode_hud_jpeg)
         self._hud_publish_stride = max(1, int(hud_publish_stride))
         self._skip_hud_when_idle = bool(skip_hud_when_idle)
+        self._reid_extract_stride = max(1, int(reid_extract_stride))
+        self._async_hud = bool(async_hud) and self._multi_hub is not None and self._encode_hud_jpeg
+        self._hud_lock = threading.Lock()
+        self._hud_event = threading.Event()
+        self._hud_stop = threading.Event()
+        self._pending_hud_job: _HudBatchJob | None = None
+        self._hud_thread: threading.Thread | None = None
 
         self._cam_cfgs: dict[str, CameraCalibrationConfig] = {}
         self._frame_wh: dict[str, tuple[int, int]] = {}
@@ -293,6 +329,8 @@ class MultiCamEdgeOrchestrator:
         self._track_world_samples: dict[tuple[str, int], list[tuple[int, tuple[float, float]]]] = {}
         self._track_last_sync_frame: dict[tuple[str, int], int] = {}
         self._track_synced_plate: dict[tuple[str, int], str | None] = {}
+        self._pending_mtmc_obs: dict[str, TrackletObservation] = {}
+        self._pending_store_links: list[GlobalTrackLink] = []
         self._track_global_ids: dict[str, dict[int, str]] = {}
         self._confirmed_plates: dict[str, set[int]] = {}
         self._latest_plate_states: dict[str, dict[int, TrackPlateState]] = {}
@@ -420,6 +458,71 @@ class MultiCamEdgeOrchestrator:
         self._batches_processed = 0
         self._total_frames_processed = 0
         self._detector_runs = 0
+        if self._async_hud:
+            self._hud_thread = threading.Thread(
+                target=self._hud_worker_loop,
+                name="multicam-hud",
+                daemon=True,
+            )
+            self._hud_thread.start()
+
+    def _hud_needs(self, cid: str) -> tuple[bool, bool]:
+        """Return (need_grid, need_cam_jpg) for a camera given current viewer flags."""
+        if self._multi_hub is None or not self._encode_hud_jpeg:
+            return False, False
+        if not self._skip_hud_when_idle:
+            return True, True
+        cam_hub = self._multi_hub.get_hub(cid)
+        need_grid = self._multi_hub.grid_has_viewers
+        need_cam_jpg = self._multi_hub.has_direct_viewers or (
+            cam_hub is not None and cam_hub.has_viewers
+        )
+        return need_grid, need_cam_jpg
+
+    def _hud_worker_loop(self) -> None:
+        """Render HUD overlays, composite grid mosaic, and encode JPEGs off the GPU thread."""
+        while True:
+            self._hud_event.wait(timeout=0.5)
+            self._hud_event.clear()
+            with self._hud_lock:
+                job = self._pending_hud_job
+                self._pending_hud_job = None
+            if job is None:
+                if self._hud_stop.is_set():
+                    return
+                continue
+            if self._multi_hub is None:
+                continue
+            last_idx = len(job.items) - 1
+            for i, item in enumerate(job.items):
+                canvas: np.ndarray | None = None
+                jpg_bytes: bytes | None = None
+                if job.need_grid or item.need_cam_jpg:
+                    with contextlib.suppress(Exception):
+                        canvas, jpg_bytes = encode_hud_jpeg(
+                            item.frame_bgr,
+                            camera_cfg=self._cam_cfgs[item.cid],
+                            tracks=item.tracks,
+                            plate_states=item.plate_states,
+                            analytics=item.analytics,
+                            fps=job.fps_per_cam,
+                            did_detect=item.did_detect,
+                            show_plates=True,
+                            global_ids=item.global_ids,
+                            encode_jpeg=item.need_cam_jpg,
+                        )
+                self._multi_hub.publish(
+                    item.cid,
+                    telemetry=item.snap,
+                    flow_totals=job.merged_flows,
+                    jpeg_bytes=jpg_bytes,
+                    canvas_bgr=canvas,
+                    publish_grid=(i == last_idx) and job.need_grid,
+                )
+            if self._hud_stop.is_set():
+                with self._hud_lock:
+                    if self._pending_hud_job is None:
+                        return
 
     def _build_observation(
         self,
@@ -454,15 +557,25 @@ class MultiCamEdgeOrchestrator:
             plate_state=plate_state,
         )
 
-    def _sync_mtmc_observations(self, observations: Sequence[TrackletObservation]) -> None:
-        if self.associator is None or not observations:
+    def _sync_mtmc_observations(
+        self,
+        observations: Sequence[TrackletObservation],
+        *,
+        flush_store: bool = False,
+    ) -> None:
+        if self.associator is None:
             return
-        links: list[GlobalTrackLink] = self.associator.associate_batch(observations)
-        for lk in links:
-            self._track_global_ids.setdefault(lk.camera_id, {})[int(lk.track_id)] = lk.global_id
-            self._global_tracks_seen.add(lk.global_id)
-        if self.store is not None:
-            self.store.upsert_global_track_links(links)
+        if observations:
+            links: list[GlobalTrackLink] = self.associator.associate_batch(observations)
+            for lk in links:
+                self._track_global_ids.setdefault(lk.camera_id, {})[int(lk.track_id)] = lk.global_id
+                self._global_tracks_seen.add(lk.global_id)
+            if links:
+                self._pending_store_links.extend(links)
+        if self.store is not None and (flush_store or len(self._pending_store_links) >= 64):
+            if self._pending_store_links:
+                self.store.upsert_global_track_links(self._pending_store_links)
+                self._pending_store_links.clear()
             if len(self.associator.anomalies) > self._persisted_anomalies:
                 new_anoms = self.associator.anomalies[self._persisted_anomalies :]
                 self.store.record_plate_anomalies(new_anoms)
@@ -503,6 +616,7 @@ class MultiCamEdgeOrchestrator:
         per_cam_analytics: dict[str, AnalyticsFrameResult] = {}
         reid_crop_jobs: list[tuple[str, int, np.ndarray, float, tuple[float, float]]] = []
         mtmc_obs_batch: list[TrackletObservation] = []
+        has_exited_obs = False
 
         for cid in cam_ids:
             frame_bgr, frame_idx, ts_ms = frames_by_cam[cid]
@@ -521,7 +635,8 @@ class MultiCamEdgeOrchestrator:
             per_cam_tracks[cid] = tracks
 
             if cid in self._async_workers:
-                self._async_workers[cid].submit(frame_bgr, tracks, frame_idx=frame_idx)
+                if did_detect_by_cam.get(cid, False):
+                    self._async_workers[cid].submit(frame_bgr, tracks, frame_idx=frame_idx)
                 plate_states = self._async_workers[cid].latest_states()
             elif cid in self._cascades:
                 plate_states = self._cascades[cid].process_frame(
@@ -572,7 +687,11 @@ class MultiCamEdgeOrchestrator:
                     if len(buf) > 12:
                         del buf[:-12]
 
-            if self.reid_embedder is not None:
+            if (
+                self.reid_embedder is not None
+                and did_detect_by_cam.get(cid, False)
+                and (int(frame_idx) % self._reid_extract_stride == 0)
+            ):
                 cands = self._quality_gates[cid].select(
                     frame_bgr, tracks, frame_idx=frame_idx, ts_ms=ts_ms
                 )
@@ -599,6 +718,7 @@ class MultiCamEdgeOrchestrator:
                     obs = self._build_observation(cid, tid, plate_states=plate_states)
                     if obs is not None:
                         mtmc_obs_batch.append(obs)
+                        has_exited_obs = True
                 k = (cid, tid)
                 self._track_start_ms.pop(k, None)
                 self._track_last_ms.pop(k, None)
@@ -622,7 +742,7 @@ class MultiCamEdgeOrchestrator:
                 )
 
         if self.associator is not None:
-            sync_interval = int(self._profile.reid_sync_interval_frames)
+            sync_interval = max(1, int(self._profile.reid_sync_interval_frames))
             for cid in cam_ids:
                 plate_states = per_cam_plates[cid]
                 for tr in per_cam_tracks[cid]:
@@ -651,7 +771,17 @@ class MultiCamEdgeOrchestrator:
                             mtmc_obs_batch.append(obs)
                             self._track_last_sync_frame[key] = frame_idx
                             self._track_synced_plate[key] = conf_plate
-            self._sync_mtmc_observations(mtmc_obs_batch)
+            for obs in mtmc_obs_batch:
+                self._pending_mtmc_obs[obs.uid] = obs
+            is_cadence_flush = (self._batches_processed + 1) % sync_interval == 0
+            if self._pending_mtmc_obs and (
+                has_exited_obs or is_cadence_flush or len(self._pending_mtmc_obs) >= 32
+            ):
+                pending_obs = list(self._pending_mtmc_obs.values())
+                self._pending_mtmc_obs.clear()
+                self._sync_mtmc_observations(pending_obs, flush_store=is_cadence_flush)
+            elif is_cadence_flush and self._pending_store_links:
+                self._sync_mtmc_observations((), flush_store=True)
 
         dur_ms = (time.perf_counter() - t0) * 1000.0
         self._batch_latencies_ms.append(dur_ms)
@@ -672,6 +802,10 @@ class MultiCamEdgeOrchestrator:
         out: dict[str, tuple[AnalyticsFrameResult, TelemetrySnapshot]] = {}
         merged_flows = _merge_flow_totals(self._latest_flows)
         last_cid = cam_ids[-1]
+        fps_per_cam = agg_fps / max(1, len(cam_ids))
+        hud_items: list[_HudCamJob] = []
+        any_grid_needed = False
+        any_cam_needed = False
         for cid in cam_ids:
             frame_bgr, frame_idx, _ = frames_by_cam[cid]
             analytics = per_cam_analytics[cid]
@@ -703,19 +837,26 @@ class MultiCamEdgeOrchestrator:
                 self.store.record_telemetry(snap)
 
             if self._multi_hub is not None and (frame_idx % self._hud_publish_stride == 0):
-                canvas: np.ndarray | None = None
-                jpg_bytes: bytes | None = None
-                need_grid = False
-                if self._encode_hud_jpeg:
-                    if not self._skip_hud_when_idle:
-                        need_grid = True
-                        need_cam_jpg = True
-                    else:
-                        cam_hub = self._multi_hub.get_hub(cid)
-                        need_grid = self._multi_hub.grid_has_viewers
-                        need_cam_jpg = self._multi_hub.has_direct_viewers or (
-                            cam_hub is not None and cam_hub.has_viewers
+                need_grid, need_cam_jpg = self._hud_needs(cid)
+                if self._async_hud and self._hud_thread is not None:
+                    any_grid_needed = any_grid_needed or need_grid
+                    any_cam_needed = any_cam_needed or need_cam_jpg
+                    hud_items.append(
+                        _HudCamJob(
+                            cid=cid,
+                            frame_bgr=frame_bgr,
+                            tracks=tracks,
+                            plate_states=dict(plate_states),
+                            analytics=analytics,
+                            did_detect=did_detect_by_cam.get(cid, False),
+                            global_ids=dict(self._track_global_ids.get(cid, {})),
+                            snap=snap,
+                            need_cam_jpg=need_cam_jpg,
                         )
+                    )
+                else:
+                    canvas: np.ndarray | None = None
+                    jpg_bytes: bytes | None = None
                     if need_grid or need_cam_jpg:
                         canvas, jpg_bytes = encode_hud_jpeg(
                             frame_bgr,
@@ -723,25 +864,53 @@ class MultiCamEdgeOrchestrator:
                             tracks=tracks,
                             plate_states=plate_states,
                             analytics=analytics,
-                            fps=agg_fps / max(1, len(cam_ids)),
+                            fps=fps_per_cam,
                             did_detect=did_detect_by_cam.get(cid, False),
                             show_plates=True,
                             global_ids=self._track_global_ids.get(cid),
                             encode_jpeg=need_cam_jpg,
                         )
-                self._multi_hub.publish(
-                    cid,
-                    telemetry=snap,
-                    flow_totals=merged_flows,
-                    jpeg_bytes=jpg_bytes,
-                    canvas_bgr=canvas,
-                    publish_grid=(cid == last_cid) and need_grid,
-                )
+                    self._multi_hub.publish(
+                        cid,
+                        telemetry=snap,
+                        flow_totals=merged_flows,
+                        jpeg_bytes=jpg_bytes,
+                        canvas_bgr=canvas,
+                        publish_grid=(cid == last_cid) and need_grid,
+                    )
             out[cid] = (analytics, snap)
+
+        if self._multi_hub is not None and hud_items:
+            if any_grid_needed or any_cam_needed:
+                job = _HudBatchJob(
+                    items=hud_items,
+                    merged_flows=merged_flows,
+                    fps_per_cam=fps_per_cam,
+                    need_grid=any_grid_needed,
+                )
+                with self._hud_lock:
+                    self._pending_hud_job = job
+                self._hud_event.set()
+            else:
+                for item in hud_items:
+                    self._multi_hub.publish(
+                        item.cid,
+                        telemetry=item.snap,
+                        flow_totals=merged_flows,
+                        jpeg_bytes=None,
+                        canvas_bgr=None,
+                        publish_grid=False,
+                    )
         return out
 
     def close(self) -> dict[str, Any]:
-        """Flush async LPR workers + pending MTMC tracklets and return aggregate run summary."""
+        """Flush async HUD + async LPR workers + pending MTMC tracklets and return run summary."""
+        if self._hud_thread is not None:
+            self._hud_stop.set()
+            self._hud_event.set()
+            self._hud_thread.join(timeout=2.0)
+            self._hud_thread = None
+
         for cid, worker in self._async_workers.items():
             worker.wait_idle(timeout_sec=1.5)
             final_states = worker.latest_states()
@@ -761,14 +930,15 @@ class MultiCamEdgeOrchestrator:
             worker.close()
 
         if self.associator is not None:
-            final_obs: list[TrackletObservation] = []
+            final_by_uid: dict[str, TrackletObservation] = dict(self._pending_mtmc_obs)
+            self._pending_mtmc_obs.clear()
             for cid, tid in list(self._track_start_ms):
                 obs = self._build_observation(
                     cid, tid, plate_states=self._latest_plate_states.get(cid, {})
                 )
                 if obs is not None:
-                    final_obs.append(obs)
-            self._sync_mtmc_observations(final_obs)
+                    final_by_uid[obs.uid] = obs
+            self._sync_mtmc_observations(list(final_by_uid.values()), flush_store=True)
         self._last_known_plate_states.clear()
 
         warm = (
@@ -815,7 +985,10 @@ def run_multicam_edge_pipeline(
     encode_hud_jpeg: bool = True,
     hud_publish_stride: int = 1,
     skip_hud_when_idle: bool = False,
+    async_hud: bool = True,
     loop_sources: bool = False,
+    prefetch_ingest: bool = False,
+    reid_extract_stride: int | None = None,
     logger: StructuredLogger | None = None,
 ) -> dict[str, Any]:
     """Execute MultiCamEdgeOrchestrator across all configured streams simultaneously."""
@@ -827,6 +1000,9 @@ def run_multicam_edge_pipeline(
     sources: dict[str, Any] = {}
     orch: MultiCamEdgeOrchestrator | None = None
     orch_closed = False
+    prefetch_stop = threading.Event()
+    prefetch_threads: list[threading.Thread] = []
+    prefetch_queues: dict[str, queue.Queue[Any]] = {}
 
     t_wall0 = time.perf_counter()
     try:
@@ -844,6 +1020,15 @@ def run_multicam_edge_pipeline(
 
         wh_by_cam = {cid: (src.width, src.height) for cid, src in sources.items()}
         fps_by_cam = {cid: src.fps for cid, src in sources.items()}
+        resolved_reid_stride = (
+            max(1, int(reid_extract_stride))
+            if reid_extract_stride is not None
+            else (
+                max(profile.detect_stride, min(6, max(1, profile.reid_sync_interval_frames // 2)))
+                if profile.detect_stride > 1
+                else 1
+            )
+        )
         orch = MultiCamEdgeOrchestrator(
             profile,
             frame_wh_by_cam=wh_by_cam,
@@ -853,50 +1038,135 @@ def run_multicam_edge_pipeline(
             encode_hud_jpeg=encode_hud_jpeg,
             hud_publish_stride=hud_publish_stride,
             skip_hud_when_idle=skip_hud_when_idle,
+            async_hud=async_hud,
+            reid_extract_stride=resolved_reid_stride,
             logger=log,
         )
 
-        iters: dict[str, Iterator[Any]] = {cid: iter(src) for cid, src in sources.items()}
         frame_count = 0
-        while iters and (max_frames is None or frame_count < max_frames):
-            batch: dict[str, tuple[np.ndarray, int, int]] = {}
-            for cid in list(iters):
-                try:
-                    vf = next(iters[cid])
-                except StopIteration:
-                    if not loop_sources:
-                        iters.pop(cid, None)
-                        with contextlib.suppress(Exception):
-                            sources[cid].close()
+        if prefetch_ingest:
+
+            def _put_item(q: queue.Queue[Any], item: Any) -> bool:
+                while not prefetch_stop.is_set():
+                    try:
+                        q.put(item, timeout=0.05)
+                        return True
+                    except queue.Full:
                         continue
-                    with contextlib.suppress(Exception):
-                        sources[cid].close()
-                    spec = next(s for s in profile.streams if s.camera_id == cid)
-                    sources[cid] = create_video_source(
-                        spec.source_uri,
-                        ingest_kind=profile.ingest_kind,
-                        target_width=profile.target_width,
-                        target_height=profile.target_height,
-                        cam_id=cid,
-                        logger=log,
-                    )
-                    iters[cid] = iter(sources[cid])
+                return False
+
+            def _reader_loop(cid: str, spec_uri: str, q: queue.Queue[Any]) -> None:
+                src_local = sources[cid]
+                it_local = iter(src_local)
+                try:
+                    while not prefetch_stop.is_set():
+                        try:
+                            vf = next(it_local)
+                        except StopIteration:
+                            with contextlib.suppress(Exception):
+                                src_local.close()
+                            if not loop_sources or prefetch_stop.is_set():
+                                _put_item(q, None)
+                                return
+                            src_local = create_video_source(
+                                spec_uri,
+                                ingest_kind=profile.ingest_kind,
+                                target_width=profile.target_width,
+                                target_height=profile.target_height,
+                                cam_id=cid,
+                                logger=log,
+                            )
+                            sources[cid] = src_local
+                            it_local = iter(src_local)
+                            try:
+                                vf = next(it_local)
+                            except StopIteration:
+                                with contextlib.suppress(Exception):
+                                    src_local.close()
+                                _put_item(q, None)
+                                return
+                        if not _put_item(q, vf):
+                            return
+                except Exception:
+                    _put_item(q, None)
+
+            spec_uri_by_cam = {s.camera_id: s.source_uri for s in profile.streams}
+            active_cams = list(sources.keys())
+            for cid in active_cams:
+                q: queue.Queue[Any] = queue.Queue(maxsize=2)
+                prefetch_queues[cid] = q
+                th = threading.Thread(
+                    target=_reader_loop,
+                    args=(cid, spec_uri_by_cam[cid], q),
+                    name=f"ingest-{cid}",
+                    daemon=True,
+                )
+                th.start()
+                prefetch_threads.append(th)
+
+            while active_cams and (max_frames is None or frame_count < max_frames):
+                batch: dict[str, tuple[np.ndarray, int, int]] = {}
+                still_active: list[str] = []
+                for cid in active_cams:
+                    vf = prefetch_queues[cid].get()
+                    if vf is None:
+                        continue
+                    still_active.append(cid)
+                    ts_ms = round(frame_count * 1000.0 / max(1.0, fps_by_cam[cid]))
+                    batch[cid] = (vf.frame_bgr, frame_count, ts_ms)
+                active_cams = still_active
+                if not batch:
+                    break
+                orch.process_batch(batch)
+                frame_count += 1
+        else:
+            iters: dict[str, Iterator[Any]] = {cid: iter(src) for cid, src in sources.items()}
+            while iters and (max_frames is None or frame_count < max_frames):
+                batch = {}
+                for cid in list(iters):
                     try:
                         vf = next(iters[cid])
                     except StopIteration:
-                        iters.pop(cid, None)
+                        if not loop_sources:
+                            iters.pop(cid, None)
+                            with contextlib.suppress(Exception):
+                                sources[cid].close()
+                            continue
                         with contextlib.suppress(Exception):
                             sources[cid].close()
-                        continue
-                ts_ms = round(frame_count * 1000.0 / max(1.0, fps_by_cam[cid]))
-                batch[cid] = (vf.frame_bgr, frame_count, ts_ms)
-            if not batch:
-                break
-            orch.process_batch(batch)
-            frame_count += 1
+                        spec = next(s for s in profile.streams if s.camera_id == cid)
+                        sources[cid] = create_video_source(
+                            spec.source_uri,
+                            ingest_kind=profile.ingest_kind,
+                            target_width=profile.target_width,
+                            target_height=profile.target_height,
+                            cam_id=cid,
+                            logger=log,
+                        )
+                        iters[cid] = iter(sources[cid])
+                        try:
+                            vf = next(iters[cid])
+                        except StopIteration:
+                            iters.pop(cid, None)
+                            with contextlib.suppress(Exception):
+                                sources[cid].close()
+                            continue
+                    ts_ms = round(frame_count * 1000.0 / max(1.0, fps_by_cam[cid]))
+                    batch[cid] = (vf.frame_bgr, frame_count, ts_ms)
+                if not batch:
+                    break
+                orch.process_batch(batch)
+                frame_count += 1
         summary = orch.close()
         orch_closed = True
     finally:
+        prefetch_stop.set()
+        for q in prefetch_queues.values():
+            while not q.empty():
+                with contextlib.suppress(queue.Empty):
+                    q.get_nowait()
+        for th in prefetch_threads:
+            th.join(timeout=1.0)
         if orch is not None and not orch_closed:
             with contextlib.suppress(Exception):
                 orch.close()

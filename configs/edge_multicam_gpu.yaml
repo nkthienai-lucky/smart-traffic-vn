@@ -3,7 +3,7 @@ backend: trt_fp16
 ingest_kind: nvdec
 target_width: 1280
 target_height: 720
-detect_stride: 1
+detect_stride: 2
 enable_lpr: true
 async_lpr: true
 enable_reid_mtmc: true
