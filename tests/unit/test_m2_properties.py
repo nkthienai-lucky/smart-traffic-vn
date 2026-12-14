@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import numpy as np
+from cv_edge_sdk.tracking import (
+    KalmanConfig,
+    compute_biou_matrix,
+    initiate_kalman,
+    predict_kalman,
+    update_kalman,
+)
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from traffic_vn.schemas import Detection, PerspectiveTrackerConfig
-from traffic_vn.tracking.cbiou import compute_biou_matrix
-from traffic_vn.tracking.kalman_nsa import ScaleProportionalKalman
 from traffic_vn.tracking.perspective_tracker import (
     PerspectiveCBIoUTracker,
     compute_perspective_scale,
@@ -50,6 +55,7 @@ def test_property_vector_biou_finite_and_in_unit_interval(
         boxes_b,
         beta_a=np.array([beta_a0, 0.0]),
         beta_b=np.array([beta_b0, 0.5]),
+        expand_mode="half",
     )
     assert np.isfinite(mat).all()
     assert bool(np.all((mat >= 0.0) & (mat <= 1.0)))
@@ -65,18 +71,23 @@ def test_property_vector_biou_finite_and_in_unit_interval(
     dx=st.floats(min_value=-20.0, max_value=20.0, allow_nan=False, allow_infinity=False),
 )
 def test_property_kalman_psd_and_predict_only_bounded(confs: list[float], dx: float) -> None:
-    kf = ScaleProportionalKalman()
-    mean, cov = kf.initiate(np.array([300.0, 200.0, 40.0, 60.0]))
+    cfg = KalmanConfig(
+        nsa_mode="inv_conf_var",
+        damp_pos_velocity=False,
+        min_box_size=1.0,
+        init_pos_uses_qp=True,
+    )
+    state = initiate_kalman((280.0, 170.0, 320.0, 230.0), cfg)
     for idx, c in enumerate(confs):
-        mean, cov = kf.predict(mean, cov, is_lost=(idx % 3 == 0))
+        state = predict_kalman(state, cfg, is_lost=(idx % 3 == 0))
         if idx % 3 != 0:
-            z = np.array([300.0 + idx * dx, 200.0, 40.0, 60.0])
-            mean, cov = kf.update(mean, cov, z, conf=c)
-        assert np.isfinite(mean).all()
-        assert np.isfinite(cov).all()
-        assert mean[2] >= 1.0 and mean[3] >= 1.0
-        np.testing.assert_allclose(cov, cov.T, atol=1e-9)
-        eigvals = np.linalg.eigvalsh(cov)
+            xc = 300.0 + idx * dx
+            state = update_kalman(state, (xc - 20.0, 170.0, xc + 20.0, 230.0), conf=c, cfg=cfg)
+        assert np.isfinite(state.mean).all()
+        assert np.isfinite(state.cov).all()
+        assert state.mean[2] >= 1.0 and state.mean[3] >= 1.0
+        np.testing.assert_allclose(state.cov, state.cov.T, atol=1e-9)
+        eigvals = np.linalg.eigvalsh(state.cov)
         assert float(np.min(eigvals)) >= -1e-7
 
     trk = PerspectiveCBIoUTracker(PerspectiveTrackerConfig(min_consecutive_frames=1))

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 import cv2
 import numpy as np
@@ -87,9 +88,11 @@ class TrtTensorRunner:
                 details={"engine_path": str(self._engine_path)},
             ) from exc
 
-        self._runtime = runtime
-        self._engine = engine
-        self._context = context
+        self._runtime: Any = runtime
+        self._engine: Any = engine
+        self._context: Any = context
+        self._lock = threading.Lock()
+        self._closed = False
         stream_cls: Any = torch.cuda.Stream
         self._stream: Any = stream_cls(device=self._device)
 
@@ -147,6 +150,68 @@ class TrtTensorRunner:
     def param_count(self) -> int | None:
         return self._param_count
 
+    def _ensure_open(self) -> None:
+        if self._closed or self._context is None:
+            raise AppError(
+                ErrorCode.CV_MODEL_002,
+                "TrtTensorRunner is closed",
+                details={"engine_path": str(self._engine_path)},
+            )
+
+    def _set_dynamic_input_shape(self, in_shape: tuple[int, ...]) -> None:
+        if any(d is None for d in self._input_shape):
+            ok = self._context.set_input_shape(self._input_name, in_shape)
+            if not ok:
+                raise AppError(
+                    ErrorCode.CV_MODEL_002,
+                    f"TensorRT set_input_shape returned False for {self._input_name}={in_shape}",
+                    details={
+                        "engine_path": str(self._engine_path),
+                        "input_name": self._input_name,
+                        "input_shape": list(in_shape),
+                    },
+                )
+
+    def _release_gpu_buffers(self) -> None:
+        self._buffers.clear()
+        self._gpu_u8 = None
+        self._gpu_batch_u8 = None
+        self._letterbox_canvas = None
+        self._letterbox_key = None
+        self._coco_idx_tensor = None
+
+    def _raise_inference_error(self, exc: Exception, label: str) -> NoReturn:
+        is_oom = _is_cuda_oom(exc, torch)
+        if is_oom:
+            self._release_gpu_buffers()
+            if hasattr(torch.cuda, "empty_cache"):
+                torch.cuda.empty_cache()
+        raise AppError(
+            ErrorCode.CV_MODEL_002,
+            f"{label}: {exc}",
+            details={
+                "engine_path": str(self._engine_path),
+                "cuda_oom": is_oom,
+            },
+        ) from exc
+
+    def close(self) -> None:
+        """Release TensorRT context, engine, runtime, and cached buffers idempotently."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._release_gpu_buffers()
+            self._host_in = None
+            self._host_u8 = None
+            self._host_batch_u8 = None
+            self._host_out = None
+            self._context = None
+            self._engine = None
+            self._runtime = None
+            if hasattr(torch.cuda, "empty_cache"):
+                torch.cuda.empty_cache()
+
     def infer(self, batch: np.ndarray) -> np.ndarray:
         arr = (
             batch
@@ -162,64 +227,63 @@ class TrtTensorRunner:
                     f"Input shape {arr.shape} mismatches TRT engine shape {self._input_shape}",
                 )
 
-        try:
-            with torch.cuda.stream(self._stream):
-                in_shape = tuple(arr.shape)
-                if any(d is None for d in self._input_shape):
-                    self._context.set_input_shape(self._input_name, in_shape)
-                out_shape = tuple(int(d) for d in self._context.get_tensor_shape(self._output_name))
+        with self._lock:
+            self._ensure_open()
+            try:
+                with torch.cuda.stream(self._stream):
+                    in_shape = tuple(arr.shape)
+                    self._set_dynamic_input_shape(in_shape)
+                    out_shape = tuple(
+                        int(d) for d in self._context.get_tensor_shape(self._output_name)
+                    )
 
-                in_buf = self._buffers.get(self._input_name)
-                if (
-                    in_buf is None
-                    or tuple(in_buf.shape) != in_shape
-                    or in_buf.dtype != self._input_dtype
-                ):
-                    in_buf = torch.empty(in_shape, dtype=self._input_dtype, device=self._device)
-                    self._buffers[self._input_name] = in_buf
+                    in_buf = self._buffers.get(self._input_name)
+                    if (
+                        in_buf is None
+                        or tuple(in_buf.shape) != in_shape
+                        or in_buf.dtype != self._input_dtype
+                    ):
+                        in_buf = torch.empty(in_shape, dtype=self._input_dtype, device=self._device)
+                        self._buffers[self._input_name] = in_buf
 
-                out_buf = self._buffers.get(self._output_name)
-                if (
-                    out_buf is None
-                    or tuple(out_buf.shape) != out_shape
-                    or out_buf.dtype != self._output_dtype
-                ):
-                    out_buf = torch.empty(out_shape, dtype=self._output_dtype, device=self._device)
-                    self._buffers[self._output_name] = out_buf
+                    out_buf = self._buffers.get(self._output_name)
+                    if (
+                        out_buf is None
+                        or tuple(out_buf.shape) != out_shape
+                        or out_buf.dtype != self._output_dtype
+                    ):
+                        out_buf = torch.empty(
+                            out_shape, dtype=self._output_dtype, device=self._device
+                        )
+                        self._buffers[self._output_name] = out_buf
 
-                if self._host_in is None or tuple(self._host_in.shape) != in_shape:
-                    self._host_in = torch.empty(in_shape, dtype=torch.float32, pin_memory=True)
-                self._host_in.copy_(torch.from_numpy(arr))
-                src_host = (
-                    self._host_in
-                    if self._input_dtype == torch.float32
-                    else self._host_in.to(dtype=self._input_dtype)
-                )
-                in_buf.copy_(src_host, non_blocking=True)
+                    if (
+                        self._host_in is None
+                        or tuple(self._host_in.shape) != in_shape
+                        or self._host_in.dtype != self._input_dtype
+                    ):
+                        self._host_in = torch.empty(
+                            in_shape, dtype=self._input_dtype, pin_memory=True
+                        )
+                    self._host_in.copy_(torch.from_numpy(arr))
+                    in_buf.copy_(self._host_in, non_blocking=True)
 
-                self._context.set_tensor_address(self._input_name, int(in_buf.data_ptr()))
-                self._context.set_tensor_address(self._output_name, int(out_buf.data_ptr()))
-                ok = self._context.execute_async_v3(int(self._stream.cuda_stream))
-                if not ok:
-                    raise RuntimeError("TensorRT execute_async_v3 returned False")
-                self._stream.synchronize()
-                out_cpu = (
-                    out_buf.detach()
-                    if self._output_dtype == torch.float32
-                    else out_buf.detach().to(dtype=torch.float32)
-                )
-                return np.asarray(out_cpu.cpu().numpy(), dtype=np.float32)
-        except AppError:
-            raise
-        except Exception as exc:
-            raise AppError(
-                ErrorCode.CV_MODEL_002,
-                f"TensorRT inference error: {exc}",
-                details={
-                    "engine_path": str(self._engine_path),
-                    "cuda_oom": _is_cuda_oom(exc, torch),
-                },
-            ) from exc
+                    self._context.set_tensor_address(self._input_name, int(in_buf.data_ptr()))
+                    self._context.set_tensor_address(self._output_name, int(out_buf.data_ptr()))
+                    ok = self._context.execute_async_v3(int(self._stream.cuda_stream))
+                    if not ok:
+                        raise RuntimeError("TensorRT execute_async_v3 returned False")
+                    self._stream.synchronize()
+                    out_cpu = (
+                        out_buf.detach()
+                        if self._output_dtype == torch.float32
+                        else out_buf.detach().to(dtype=torch.float32)
+                    )
+                    return np.asarray(out_cpu.cpu().numpy(), dtype=np.float32)
+            except AppError:
+                raise
+            except Exception as exc:
+                self._raise_inference_error(exc, "TensorRT inference error")
 
     def infer_bgr_letterbox(
         self,
@@ -253,83 +317,83 @@ class TrtTensorRunner:
                     f"Input shape {in_shape} mismatches TRT engine shape {self._input_shape}",
                 )
 
-        try:
-            with torch.cuda.stream(self._stream):
-                if any(d is None for d in self._input_shape):
-                    self._context.set_input_shape(self._input_name, in_shape)
-                out_shape = tuple(int(d) for d in self._context.get_tensor_shape(self._output_name))
-
-                key = (target_h, target_w, new_unpad_w, new_unpad_h, left, top)
-                if (
-                    self._letterbox_canvas is None
-                    or tuple(self._letterbox_canvas.shape) != in_shape
-                    or self._letterbox_key != key
-                ):
-                    self._letterbox_canvas = torch.full(
-                        in_shape,
-                        float(pad_value) / 255.0,
-                        dtype=self._input_dtype,
-                        device=self._device,
+        with self._lock:
+            self._ensure_open()
+            try:
+                with torch.cuda.stream(self._stream):
+                    self._set_dynamic_input_shape(in_shape)
+                    out_shape = tuple(
+                        int(d) for d in self._context.get_tensor_shape(self._output_name)
                     )
-                    self._letterbox_key = key
 
-                u8_shape = (new_unpad_h, new_unpad_w, 3)
-                if self._host_u8 is None or tuple(self._host_u8.shape) != u8_shape:
-                    self._host_u8 = torch.empty(u8_shape, dtype=torch.uint8, pin_memory=True)
-                    self._gpu_u8 = torch.empty(u8_shape, dtype=torch.uint8, device=self._device)
-                assert self._gpu_u8 is not None
-                self._host_u8.copy_(torch.from_numpy(resized))
-                self._gpu_u8.copy_(self._host_u8, non_blocking=True)
+                    key = (target_h, target_w, new_unpad_w, new_unpad_h, left, top)
+                    if (
+                        self._letterbox_canvas is None
+                        or tuple(self._letterbox_canvas.shape) != in_shape
+                        or self._letterbox_key != key
+                    ):
+                        self._letterbox_canvas = torch.full(
+                            in_shape,
+                            float(pad_value) / 255.0,
+                            dtype=self._input_dtype,
+                            device=self._device,
+                        )
+                        self._letterbox_key = key
 
-                roi = self._gpu_u8.flip(-1).permute(2, 0, 1).to(dtype=self._input_dtype)
-                roi.mul_(1.0 / 255.0)
-                self._letterbox_canvas[0, :, top : top + new_unpad_h, left : left + new_unpad_w] = (
-                    roi
-                )
+                    u8_shape = (new_unpad_h, new_unpad_w, 3)
+                    if self._host_u8 is None or tuple(self._host_u8.shape) != u8_shape:
+                        self._host_u8 = torch.empty(u8_shape, dtype=torch.uint8, pin_memory=True)
+                        self._gpu_u8 = torch.empty(u8_shape, dtype=torch.uint8, device=self._device)
+                    assert self._gpu_u8 is not None
+                    self._host_u8.copy_(torch.from_numpy(resized))
+                    self._gpu_u8.copy_(self._host_u8, non_blocking=True)
 
-                out_buf = self._buffers.get(self._output_name)
-                if (
-                    out_buf is None
-                    or tuple(out_buf.shape) != out_shape
-                    or out_buf.dtype != self._output_dtype
-                ):
-                    out_buf = torch.empty(out_shape, dtype=self._output_dtype, device=self._device)
-                    self._buffers[self._output_name] = out_buf
+                    roi = self._gpu_u8.flip(-1).permute(2, 0, 1).to(dtype=self._input_dtype)
+                    roi.mul_(1.0 / 255.0)
+                    self._letterbox_canvas[
+                        0, :, top : top + new_unpad_h, left : left + new_unpad_w
+                    ] = roi
 
-                self._context.set_tensor_address(
-                    self._input_name, int(self._letterbox_canvas.data_ptr())
-                )
-                self._context.set_tensor_address(self._output_name, int(out_buf.data_ptr()))
-                ok = self._context.execute_async_v3(int(self._stream.cuda_stream))
-                if not ok:
-                    raise RuntimeError("TensorRT execute_async_v3 returned False")
+                    out_buf = self._buffers.get(self._output_name)
+                    if (
+                        out_buf is None
+                        or tuple(out_buf.shape) != out_shape
+                        or out_buf.dtype != self._output_dtype
+                    ):
+                        out_buf = torch.empty(
+                            out_shape, dtype=self._output_dtype, device=self._device
+                        )
+                        self._buffers[self._output_name] = out_buf
 
-                if self._host_out is None or tuple(self._host_out.shape) != out_shape:
-                    self._host_out = torch.empty(out_shape, dtype=torch.float32, pin_memory=True)
-                out_src = (
-                    out_buf
-                    if self._output_dtype == torch.float32
-                    else out_buf.to(dtype=torch.float32)
-                )
-                self._host_out.copy_(out_src, non_blocking=True)
-                self._stream.synchronize()
-                return (
-                    np.array(self._host_out.numpy(), dtype=np.float32, copy=True),
-                    scale,
-                    float(left),
-                    float(top),
-                )
-        except AppError:
-            raise
-        except Exception as exc:
-            raise AppError(
-                ErrorCode.CV_MODEL_002,
-                f"TensorRT inference error: {exc}",
-                details={
-                    "engine_path": str(self._engine_path),
-                    "cuda_oom": _is_cuda_oom(exc, torch),
-                },
-            ) from exc
+                    self._context.set_tensor_address(
+                        self._input_name, int(self._letterbox_canvas.data_ptr())
+                    )
+                    self._context.set_tensor_address(self._output_name, int(out_buf.data_ptr()))
+                    ok = self._context.execute_async_v3(int(self._stream.cuda_stream))
+                    if not ok:
+                        raise RuntimeError("TensorRT execute_async_v3 returned False")
+
+                    if self._host_out is None or tuple(self._host_out.shape) != out_shape:
+                        self._host_out = torch.empty(
+                            out_shape, dtype=torch.float32, pin_memory=True
+                        )
+                    out_src = (
+                        out_buf
+                        if self._output_dtype == torch.float32
+                        else out_buf.to(dtype=torch.float32)
+                    )
+                    self._host_out.copy_(out_src, non_blocking=True)
+                    self._stream.synchronize()
+                    return (
+                        np.array(self._host_out.numpy(), dtype=np.float32, copy=True),
+                        scale,
+                        float(left),
+                        float(top),
+                    )
+            except AppError:
+                raise
+            except Exception as exc:
+                self._raise_inference_error(exc, "TensorRT inference error")
 
     def _decode_gpu_batch_single_sync(
         self,
@@ -471,113 +535,115 @@ class TrtTensorRunner:
             resized_list.append(np.ascontiguousarray(res, dtype=np.uint8))
             metas.append((scale, new_unpad_w, new_unpad_h, left, top))
 
-        try:
-            with torch.cuda.stream(self._stream):
-                if any(d is None for d in self._input_shape):
-                    self._context.set_input_shape(self._input_name, in_shape)
-                out_shape = tuple(int(d) for d in self._context.get_tensor_shape(self._output_name))
-                all_same = all(
-                    (m[1], m[2], m[3], m[4]) == (metas[0][1], metas[0][2], metas[0][3], metas[0][4])
-                    for m in metas
-                )
-                key = (
-                    n_frames,
-                    target_h,
-                    target_w,
-                    metas[0][1],
-                    metas[0][2],
-                    metas[0][3],
-                    metas[0][4],
-                    int(pad_value),
-                )
-                if (
-                    self._letterbox_canvas is None
-                    or tuple(self._letterbox_canvas.shape) != in_shape
-                    or not all_same
-                    or self._letterbox_key != key
-                ):
-                    self._letterbox_canvas = torch.full(
-                        in_shape,
-                        float(pad_value) / 255.0,
-                        dtype=self._input_dtype,
-                        device=self._device,
+        with self._lock:
+            self._ensure_open()
+            try:
+                with torch.cuda.stream(self._stream):
+                    self._set_dynamic_input_shape(in_shape)
+                    out_shape = tuple(
+                        int(d) for d in self._context.get_tensor_shape(self._output_name)
                     )
-                    self._letterbox_key = key if all_same else None
-
-                if all_same:
-                    _, nw, nh, left, top = metas[0]
-                    b_shape = (n_frames, nh, nw, 3)
-                    if self._host_batch_u8 is None or tuple(self._host_batch_u8.shape) != b_shape:
-                        self._host_batch_u8 = torch.empty(
-                            b_shape, dtype=torch.uint8, pin_memory=True
-                        )
-                        self._gpu_batch_u8 = torch.empty(
-                            b_shape, dtype=torch.uint8, device=self._device
-                        )
-                    assert self._gpu_batch_u8 is not None
-                    host_np = self._host_batch_u8.numpy()
-                    for b_i, res_arr in enumerate(resized_list):
-                        host_np[b_i] = res_arr
-                    self._gpu_batch_u8.copy_(self._host_batch_u8, non_blocking=True)
-                    roi_b = (
-                        self._gpu_batch_u8.flip(-1)
-                        .permute(0, 3, 1, 2)
-                        .to(dtype=self._input_dtype)
-                        .mul_(1.0 / 255.0)
+                    all_same = all(
+                        (m[1], m[2], m[3], m[4])
+                        == (metas[0][1], metas[0][2], metas[0][3], metas[0][4])
+                        for m in metas
                     )
-                    self._letterbox_canvas[:, :, top : top + nh, left : left + nw] = roi_b
-                else:
-                    for b_i, (res_arr, (_, nw, nh, left, top)) in enumerate(
-                        zip(resized_list, metas, strict=True)
+                    key = (
+                        n_frames,
+                        target_h,
+                        target_w,
+                        metas[0][1],
+                        metas[0][2],
+                        metas[0][3],
+                        metas[0][4],
+                        int(pad_value),
+                    )
+                    if (
+                        self._letterbox_canvas is None
+                        or tuple(self._letterbox_canvas.shape) != in_shape
+                        or not all_same
+                        or self._letterbox_key != key
                     ):
-                        u8_shape = (nh, nw, 3)
-                        if self._host_u8 is None or tuple(self._host_u8.shape) != u8_shape:
-                            self._host_u8 = torch.empty(
-                                u8_shape, dtype=torch.uint8, pin_memory=True
+                        self._letterbox_canvas = torch.full(
+                            in_shape,
+                            float(pad_value) / 255.0,
+                            dtype=self._input_dtype,
+                            device=self._device,
+                        )
+                        self._letterbox_key = key if all_same else None
+
+                    if all_same:
+                        _, nw, nh, left, top = metas[0]
+                        b_shape = (n_frames, nh, nw, 3)
+                        if (
+                            self._host_batch_u8 is None
+                            or tuple(self._host_batch_u8.shape) != b_shape
+                        ):
+                            self._host_batch_u8 = torch.empty(
+                                b_shape, dtype=torch.uint8, pin_memory=True
                             )
-                            self._gpu_u8 = torch.empty(
-                                u8_shape, dtype=torch.uint8, device=self._device
+                            self._gpu_batch_u8 = torch.empty(
+                                b_shape, dtype=torch.uint8, device=self._device
                             )
-                        assert self._gpu_u8 is not None
-                        self._host_u8.copy_(torch.from_numpy(res_arr))
-                        self._gpu_u8.copy_(self._host_u8, non_blocking=False)
-                        roi = self._gpu_u8.flip(-1).permute(2, 0, 1).to(dtype=self._input_dtype)
-                        roi.mul_(1.0 / 255.0)
-                        self._letterbox_canvas[b_i, :, top : top + nh, left : left + nw] = roi
+                        assert self._gpu_batch_u8 is not None
+                        host_np = self._host_batch_u8.numpy()
+                        for b_i, res_arr in enumerate(resized_list):
+                            host_np[b_i] = res_arr
+                        self._gpu_batch_u8.copy_(self._host_batch_u8, non_blocking=True)
+                        roi_b = (
+                            self._gpu_batch_u8.flip(-1)
+                            .permute(0, 3, 1, 2)
+                            .to(dtype=self._input_dtype)
+                            .mul_(1.0 / 255.0)
+                        )
+                        self._letterbox_canvas[:, :, top : top + nh, left : left + nw] = roi_b
+                    else:
+                        for b_i, (res_arr, (_, nw, nh, left, top)) in enumerate(
+                            zip(resized_list, metas, strict=True)
+                        ):
+                            u8_shape = (nh, nw, 3)
+                            if self._host_u8 is None or tuple(self._host_u8.shape) != u8_shape:
+                                self._host_u8 = torch.empty(
+                                    u8_shape, dtype=torch.uint8, pin_memory=True
+                                )
+                                self._gpu_u8 = torch.empty(
+                                    u8_shape, dtype=torch.uint8, device=self._device
+                                )
+                            assert self._gpu_u8 is not None
+                            self._host_u8.copy_(torch.from_numpy(res_arr))
+                            self._gpu_u8.copy_(self._host_u8, non_blocking=False)
+                            roi = self._gpu_u8.flip(-1).permute(2, 0, 1).to(dtype=self._input_dtype)
+                            roi.mul_(1.0 / 255.0)
+                            self._letterbox_canvas[b_i, :, top : top + nh, left : left + nw] = roi
 
-                out_buf = self._buffers.get(self._output_name)
-                if (
-                    out_buf is None
-                    or tuple(out_buf.shape) != out_shape
-                    or out_buf.dtype != self._output_dtype
-                ):
-                    out_buf = torch.empty(out_shape, dtype=self._output_dtype, device=self._device)
-                    self._buffers[self._output_name] = out_buf
+                    out_buf = self._buffers.get(self._output_name)
+                    if (
+                        out_buf is None
+                        or tuple(out_buf.shape) != out_shape
+                        or out_buf.dtype != self._output_dtype
+                    ):
+                        out_buf = torch.empty(
+                            out_shape, dtype=self._output_dtype, device=self._device
+                        )
+                        self._buffers[self._output_name] = out_buf
 
-                self._context.set_tensor_address(
-                    self._input_name, int(self._letterbox_canvas.data_ptr())
-                )
-                self._context.set_tensor_address(self._output_name, int(out_buf.data_ptr()))
-                ok = self._context.execute_async_v3(int(self._stream.cuda_stream))
-                if not ok:
-                    raise RuntimeError("TensorRT execute_async_v3 returned False")
+                    self._context.set_tensor_address(
+                        self._input_name, int(self._letterbox_canvas.data_ptr())
+                    )
+                    self._context.set_tensor_address(self._output_name, int(out_buf.data_ptr()))
+                    ok = self._context.execute_async_v3(int(self._stream.cuda_stream))
+                    if not ok:
+                        raise RuntimeError("TensorRT execute_async_v3 returned False")
 
-                return self._decode_gpu_batch_single_sync(
-                    out_buf,
-                    metas=metas,
-                    conf_floor=conf_floor,
-                    iou_thres=iou_thres,
-                    max_det=max_det,
-                    class_mode=class_mode,
-                )
-        except AppError:
-            raise
-        except Exception as exc:
-            raise AppError(
-                ErrorCode.CV_MODEL_002,
-                f"TensorRT batched inference error: {exc}",
-                details={
-                    "engine_path": str(self._engine_path),
-                    "cuda_oom": _is_cuda_oom(exc, torch),
-                },
-            ) from exc
+                    return self._decode_gpu_batch_single_sync(
+                        out_buf,
+                        metas=metas,
+                        conf_floor=conf_floor,
+                        iou_thres=iou_thres,
+                        max_det=max_det,
+                        class_mode=class_mode,
+                    )
+            except AppError:
+                raise
+            except Exception as exc:
+                self._raise_inference_error(exc, "TensorRT batched inference error")

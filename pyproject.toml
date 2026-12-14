@@ -60,7 +60,7 @@ conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
 override-dependencies = ["opencv-python; sys_platform == 'never'"]
 
 [tool.uv.sources]
-cv-edge-sdk = { git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git", rev = "8dc2563e3f259bb7574b21d0a7cbcdbe38f6c8a9" }
+cv-edge-sdk = { git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git", rev = "ba592bca457641d4506b2970bba999a5e4f8d105" }
 torch = [{ index = "pytorch-cu128" }]
 torchvision = [{ index = "pytorch-cu128" }]
 trackeval = { git = "https://github.com/JonathonLuiten/TrackEval.git", rev = "12c8791b303e0a0b50f753af204249e622d0281a" }
@@ -117,6 +117,8 @@ disallow_subclassing_any = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
+addopts = "--strict-markers --strict-config"
+filterwarnings = ["error::RuntimeWarning"]
 markers = [
     "integration: live integration tests requiring downloaded clips/datasets",
 ]

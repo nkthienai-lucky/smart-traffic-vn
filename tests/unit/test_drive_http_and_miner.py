@@ -90,7 +90,9 @@ def test_upsert_clip_manifest_preserves_existing_clips(tmp_path: Path) -> None:
 
 def _write_test_mp4(path: Path, *, num_frames: int = 25, seed: int = 0) -> None:
     rng = np.random.default_rng(seed)
-    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (160, 120))
+    writer = cv2.VideoWriter(
+        str(path), cv2.VideoWriter.fourcc("m", "p", "4", "v"), 15.0, (160, 120)
+    )
     assert writer.isOpened()
     for i in range(num_frames):
         frame = rng.integers(0, 255, size=(120, 160, 3), dtype=np.uint8)

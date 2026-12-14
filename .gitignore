@@ -2,7 +2,6 @@
 .venv/
 .sdk-src/
 target/
-crates/*/target/
 __pycache__/
 *.py[cod]
 *$py.class

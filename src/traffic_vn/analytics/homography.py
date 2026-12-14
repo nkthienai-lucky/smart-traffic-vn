@@ -273,14 +273,15 @@ class HomographyProjector:
             return None
         return (x_m, y_m)
 
-    def local_meters_per_pixel(self, u: float, v: float) -> float | None:
-        """Compute worst-case local scale (m / active-frame-px) via Jacobian spectral norm."""
+    def _project_and_jacobian(self, u: float, v: float) -> tuple[Point2D, float] | None:
         w_prime = self._h20 * u + self._h21 * v + self._h22
         if not math.isfinite(w_prime) or w_prime <= _MIN_DEPTH_EPS:
             return None
         inv_w = 1.0 / w_prime
         x_m = (self._h00 * u + self._h01 * v + self._h02) * inv_w
         y_m = (self._h10 * u + self._h11 * v + self._h12) * inv_w
+        if not (math.isfinite(x_m) and math.isfinite(y_m)):
+            return None
         a = (self._h00 - x_m * self._h20) * inv_w
         b = (self._h01 - x_m * self._h21) * inv_w
         c = (self._h10 - y_m * self._h20) * inv_w
@@ -291,7 +292,14 @@ class HomographyProjector:
         r = a * b + c * d
         disc = math.hypot(p - q, 2.0 * r)
         sigma_max = math.sqrt(max(0.0, 0.5 * (p + q + disc)))
-        return sigma_max if math.isfinite(sigma_max) else None
+        if not math.isfinite(sigma_max):
+            return None
+        return ((x_m, y_m), sigma_max)
+
+    def local_meters_per_pixel(self, u: float, v: float) -> float | None:
+        """Compute worst-case local scale (m / active-frame-px) via Jacobian spectral norm."""
+        res = self._project_and_jacobian(u, v)
+        return res[1] if res is not None else None
 
     def is_in_speed_roi(self, u: float, v: float) -> bool:
         """Return True if pixel lies in speed_roi_norm (or True if no ROI configured)."""
@@ -306,28 +314,12 @@ class HomographyProjector:
         *,
         max_meters_per_pixel: float | None = None,
     ) -> tuple[Point2D | None, float | None, bool, SpeedRejectReason | None]:
-        """Project footpoint, verify ROI + Jacobian scale, and return rejection reason."""
+        """Project footpoint, verify ROI + ref-scaled Jacobian scale, and return reject reason."""
         in_roi = self.is_in_speed_roi(u, v)
-        w_prime = self._h20 * u + self._h21 * v + self._h22
-        if not math.isfinite(w_prime) or w_prime <= _MIN_DEPTH_EPS:
+        res = self._project_and_jacobian(u, v)
+        if res is None:
             return (None, None, in_roi, "behind_horizon")
-        inv_w = 1.0 / w_prime
-        x_m = (self._h00 * u + self._h01 * v + self._h02) * inv_w
-        y_m = (self._h10 * u + self._h11 * v + self._h12) * inv_w
-        if not (math.isfinite(x_m) and math.isfinite(y_m)):
-            return (None, None, in_roi, "behind_horizon")
-        a = (self._h00 - x_m * self._h20) * inv_w
-        b = (self._h01 - x_m * self._h21) * inv_w
-        c = (self._h10 - y_m * self._h20) * inv_w
-        d = (self._h11 - y_m * self._h21) * inv_w
-        p = a * a + c * c
-        q = b * b + d * d
-        r = a * b + c * d
-        disc = math.hypot(p - q, 2.0 * r)
-        sigma_max = math.sqrt(max(0.0, 0.5 * (p + q + disc)))
-        if not math.isfinite(sigma_max):
-            return (None, None, in_roi, "behind_horizon")
-        world_xy = (x_m, y_m)
+        world_xy, sigma_max = res
         if not in_roi:
             return (world_xy, sigma_max, False, "outside_roi")
         cap = (
@@ -335,6 +327,8 @@ class HomographyProjector:
             if max_meters_per_pixel is not None
             else float(self.config.speed.max_meters_per_pixel)
         )
-        if sigma_max > cap:
+        # Convert active-frame sigma_max (m/active-px) into reference-resolution m/ref-px.
+        sigma_ref = sigma_max * min(self._scale_to_ref_x, self._scale_to_ref_y)
+        if sigma_ref > cap:
             return (world_xy, sigma_max, True, "far_field_jacobian")
         return (world_xy, sigma_max, True, None)

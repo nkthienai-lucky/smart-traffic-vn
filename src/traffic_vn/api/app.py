@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
+import os
 import sqlite3
-from collections.abc import AsyncIterator
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi import FastAPI, Path, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from traffic_vn.analytics.homography import HomographyProjector
 from traffic_vn.errors import AppError, ErrorCode
@@ -328,24 +333,149 @@ try {
 """
 
 
-def _make_mjpeg_stream(frame_hub: LiveFrameHub, max_frames: int | None) -> StreamingResponse:
+_CAM_ID_PATTERN = r"^[A-Za-z0-9_.-]{1,64}$"
+
+
+def _extract_api_key(
+    authorization: str | None,
+    x_api_key: str | None,
+    *,
+    query_api_key: str | None = None,
+) -> str | None:
+    if x_api_key is not None and x_api_key != "":
+        return x_api_key
+    if authorization is not None:
+        scheme, _, token = authorization.strip().partition(" ")
+        if scheme.lower() == "bearer" and token:
+            return token.strip()
+    if query_api_key is not None and query_api_key != "":
+        return query_api_key
+    return None
+
+
+def _is_valid_api_key(candidate: str | None, expected: str) -> bool:
+    if candidate is None:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _resolve_allowed_origins(allowed_origins: Sequence[str] | None) -> list[str]:
+    if allowed_origins is None:
+        raw_env = os.environ.get("TRAFFIC_VN_ALLOWED_ORIGINS", "")
+        return [origin.strip() for origin in raw_env.split(",") if origin.strip()]
+    return [origin.strip() for origin in allowed_origins if origin.strip()]
+
+
+def _count_table(store: SQLiteEventStore, table: str) -> int:
+    count_fn = getattr(store, "count_table", None)
+    if callable(count_fn):
+        return int(count_fn(table))
+    return int(store.row_counts().get(table, 0))
+
+
+class _SecurityAndAuthMiddleware:
+    """ASGI middleware enforcing optional /api/v1/* API key auth and HTTP security headers."""
+
+    def __init__(self, app: Any, *, api_key: str) -> None:
+        self.app = app
+        self._api_key = api_key
+
+    async def __call__(
+        self,
+        scope: MutableMapping[str, Any],
+        receive: Callable[[], Awaitable[MutableMapping[str, Any]]],
+        send: Callable[[MutableMapping[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        method = str(scope.get("method", "GET")).upper()
+        if self._api_key and method != "OPTIONS" and path.startswith("/api/v1/"):
+            raw_headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in scope.get("headers", ())
+            }
+            candidate = _extract_api_key(
+                raw_headers.get("authorization"),
+                raw_headers.get("x-api-key"),
+            )
+            if not _is_valid_api_key(candidate, self._api_key):
+                resp = JSONResponse(
+                    status_code=401,
+                    content={
+                        "error_code": ErrorCode.CV_API_001.value,
+                        "detail": "Unauthorized",
+                    },
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+                resp.headers["X-Content-Type-Options"] = "nosniff"
+                resp.headers["X-Frame-Options"] = "DENY"
+                resp.headers["Referrer-Policy"] = "no-referrer"
+                await resp(scope, receive, send)
+                return
+
+        async def _send_with_security_headers(message: MutableMapping[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", ()))
+                existing_keys = {k.lower() for k, _ in headers}
+                for key, val in (
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"no-referrer"),
+                ):
+                    if key not in existing_keys:
+                        headers.append((key, val))
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, _send_with_security_headers)
+
+
+def _make_mjpeg_stream(
+    frame_hub: LiveFrameHub,
+    max_frames: int | None,
+    *,
+    request: Request,
+    poll_interval_sec: float = 0.03,
+    on_close: Callable[[], None] | None = None,
+) -> StreamingResponse:
     async def _mjpeg_gen() -> AsyncIterator[bytes]:
-        last_seq = 0
-        sent = 0
-        while max_frames is None or sent < max_frames:
-            seq, jpg = await asyncio.to_thread(frame_hub.wait_for_jpeg, last_seq, 1.0)
-            if seq > last_seq and jpg:
-                last_seq = seq
-                sent += 1
-                header = (
-                    f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpg)}\r\n\r\n"
-                ).encode("ascii")
-                yield header + jpg + b"\r\n"
+        try:
+            last_seq = 0
+            sent = 0
+            while max_frames is None or sent < max_frames:
+                if await request.is_disconnected():
+                    break
+                get_if_newer = getattr(frame_hub, "get_jpeg_if_newer", None)
+                raw_res: tuple[int, bytes | None] = (
+                    get_if_newer(last_seq)
+                    if callable(get_if_newer)
+                    else frame_hub.wait_for_jpeg(last_seq, 0.0)
+                )
+                seq, jpg = raw_res
+                if seq > last_seq and jpg:
+                    last_seq = seq
+                    sent += 1
+                    header = (
+                        f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpg)}\r\n\r\n"
+                    ).encode("ascii")
+                    yield header + jpg + b"\r\n"
+                    if max_frames is not None and sent >= max_frames:
+                        break
+                    await asyncio.sleep(0)
+                else:
+                    await asyncio.sleep(poll_interval_sec)
+        finally:
+            if on_close is not None:
+                on_close()
 
     return StreamingResponse(
         _mjpeg_gen(),
         media_type="multipart/x-mixed-replace; boundary=frame",
         headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        background=BackgroundTask(on_close) if on_close is not None else None,
     )
 
 
@@ -358,21 +488,86 @@ def create_app(
     ws_poll_interval_sec: float = 0.25,
     ws_send_timeout_sec: float = 1.0,
     logger: StructuredLogger | None = None,
+    api_key: str | None = None,
+    allowed_origins: Sequence[str] | None = None,
+    max_mjpeg_clients: int = 16,
+    max_ws_clients: int = 32,
 ) -> FastAPI:
     """Build FastAPI REST + WebSocket application backed by SQLite WAL and LiveFrameHub."""
     log = logger or get_logger("traffic_api")
     frame_hub = hub if hub is not None else LiveFrameHub()
+    resolved_api_key = (
+        os.environ.get("TRAFFIC_VN_API_KEY", "") if api_key is None else api_key
+    ).strip()
+    resolved_origins = _resolve_allowed_origins(allowed_origins)
+
+    mjpeg_lock = threading.Lock()
+    active_mjpeg_clients = 0
+    ws_lock = threading.Lock()
+    active_ws_clients = 0
+
     app = FastAPI(title="smart-traffic-vn Edge API", version="0.2.0")
 
+    app.add_middleware(_SecurityAndAuthMiddleware, api_key=resolved_api_key)
+
+    if resolved_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=resolved_origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Authorization", "X-API-Key", "Content-Type"],
+        )
+
+    def _open_mjpeg_response(
+        request: Request,
+        target_hub: LiveFrameHub,
+        max_frames: int | None,
+    ) -> Response:
+        nonlocal active_mjpeg_clients
+        with mjpeg_lock:
+            if active_mjpeg_clients >= max_mjpeg_clients:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error_code": ErrorCode.CV_API_001.value,
+                        "detail": "Too many active MJPEG streams",
+                    },
+                )
+            active_mjpeg_clients += 1
+
+        released = False
+
+        def _release_once() -> None:
+            nonlocal released, active_mjpeg_clients
+            with mjpeg_lock:
+                if not released:
+                    released = True
+                    active_mjpeg_clients = max(0, active_mjpeg_clients - 1)
+
+        try:
+            return _make_mjpeg_stream(
+                target_hub,
+                max_frames,
+                request=request,
+                on_close=_release_once,
+            )
+        except Exception:
+            _release_once()
+            raise
+
     def _db_error_response(exc: Exception) -> JSONResponse:
-        log.warning(
+        log.error(
             f"SQLite WAL query error: {exc}",
             cam_id=camera_id,
             error_code=ErrorCode.CV_API_001.value,
         )
         return JSONResponse(
             status_code=503,
-            content={"error_code": ErrorCode.CV_API_001.value, "detail": str(exc)},
+            content={
+                "error_code": ErrorCode.CV_API_001.value,
+                "detail": "Database operation failed",
+            },
         )
 
     @app.get("/", response_class=HTMLResponse)
@@ -385,7 +580,7 @@ def create_app(
             mode = store.query_journal_mode()
             counts = store.row_counts()
             return {"status": "ok", "db_mode": mode, "camera_id": camera_id, "rows": counts}
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, AppError) as exc:
             return _db_error_response(exc)
 
     @app.get("/api/v1/cameras")
@@ -401,22 +596,22 @@ def create_app(
     ) -> dict[str, Any] | JSONResponse:
         try:
             return {"items": store.query_telemetry(limit=limit)}
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, AppError) as exc:
             return _db_error_response(exc)
 
     @app.get("/api/v1/flow", response_model=None)
     def get_flow(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any] | JSONResponse:
         try:
             return store.query_flow(limit=limit)
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, AppError) as exc:
             return _db_error_response(exc)
 
     @app.get("/api/v1/plates", response_model=None)
     def get_plates(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any] | JSONResponse:
         try:
-            total = int(store.row_counts().get("confirmed_plates", 0))
+            total = _count_table(store, "confirmed_plates")
             return {"total": total, "items": store.query_plates(limit=limit)}
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, AppError) as exc:
             return _db_error_response(exc)
 
     @app.get("/api/v1/violations", response_model=None)
@@ -425,7 +620,7 @@ def create_app(
     ) -> dict[str, Any] | JSONResponse:
         try:
             return {"items": store.query_violations(limit=limit)}
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, AppError) as exc:
             return _db_error_response(exc)
 
     @app.get("/api/v1/global-tracks", response_model=None)
@@ -433,9 +628,9 @@ def create_app(
         limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, Any] | JSONResponse:
         try:
-            total = int(store.row_counts().get("global_tracks", 0))
+            total = _count_table(store, "global_tracks")
             return {"total": total, "items": store.query_global_tracks(limit=limit)}
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, AppError) as exc:
             return _db_error_response(exc)
 
     @app.get("/api/v1/plate-anomalies", response_model=None)
@@ -443,9 +638,9 @@ def create_app(
         limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, Any] | JSONResponse:
         try:
-            total = int(store.row_counts().get("plate_anomalies", 0))
+            total = _count_table(store, "plate_anomalies")
             return {"total": total, "items": store.query_plate_anomalies(limit=limit)}
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, AppError) as exc:
             return _db_error_response(exc)
 
     @app.post("/api/v1/calibration/validate", response_model=None)
@@ -483,79 +678,114 @@ def create_app(
             "sample_mpp": sample_mpp,
         }
 
-    @app.get("/api/v1/stream.mjpeg")
+    @app.get("/api/v1/stream.mjpeg", response_model=None)
     async def stream_mjpeg(
+        request: Request,
         max_frames: int | None = Query(default=None, ge=1, le=10000),
-    ) -> StreamingResponse:
+    ) -> Response:
         target = multi_hub.get_grid_hub() if multi_hub is not None else frame_hub
-        return _make_mjpeg_stream(target, max_frames)
+        return _open_mjpeg_response(request, target, max_frames)
 
-    @app.get("/api/v1/grid.mjpeg")
+    @app.get("/api/v1/grid.mjpeg", response_model=None)
     async def stream_grid_mjpeg(
+        request: Request,
         max_frames: int | None = Query(default=None, ge=1, le=10000),
-    ) -> StreamingResponse:
+    ) -> Response:
         target = multi_hub.get_grid_hub() if multi_hub is not None else frame_hub
-        return _make_mjpeg_stream(target, max_frames)
+        return _open_mjpeg_response(request, target, max_frames)
 
     @app.get("/api/v1/cameras/{cam_id}/stream.mjpeg", response_model=None)
     async def stream_cam_mjpeg(
-        cam_id: str,
+        request: Request,
+        cam_id: str = Path(..., pattern=_CAM_ID_PATTERN),
         max_frames: int | None = Query(default=None, ge=1, le=10000),
     ) -> Response:
         if multi_hub is not None:
             cam_hub = multi_hub.get_hub(cam_id)
             if cam_hub is None:
-                return JSONResponse(
-                    status_code=404, content={"detail": f"Unknown camera {cam_id!r}"}
-                )
-            return _make_mjpeg_stream(cam_hub, max_frames)
+                return JSONResponse(status_code=404, content={"detail": "Unknown camera"})
+            return _open_mjpeg_response(request, cam_hub, max_frames)
         if cam_id == camera_id:
-            return _make_mjpeg_stream(frame_hub, max_frames)
-        return JSONResponse(status_code=404, content={"detail": f"Unknown camera {cam_id!r}"})
+            return _open_mjpeg_response(request, frame_hub, max_frames)
+        return JSONResponse(status_code=404, content={"detail": "Unknown camera"})
 
     @app.websocket("/ws/live")
     async def ws_live(
         websocket: WebSocket,
         include_frame: bool = Query(default=True),
     ) -> None:
-        await websocket.accept()
-        last_seq = -1
-        target_hub = multi_hub.get_grid_hub() if multi_hub is not None else frame_hub
+        nonlocal active_ws_clients
+        origin = websocket.headers.get("origin")
+        if (
+            resolved_origins
+            and origin is not None
+            and "*" not in resolved_origins
+            and origin not in resolved_origins
+        ):
+            await websocket.close(code=4403)
+            return
+
+        if resolved_api_key:
+            candidate = _extract_api_key(
+                websocket.headers.get("authorization"),
+                websocket.headers.get("x-api-key"),
+                query_api_key=websocket.query_params.get("api_key"),
+            )
+            if not _is_valid_api_key(candidate, resolved_api_key):
+                await websocket.close(code=4401)
+                return
+
+        ws_acquired = False
+        with ws_lock:
+            if active_ws_clients < max_ws_clients:
+                active_ws_clients += 1
+                ws_acquired = True
+        if not ws_acquired:
+            await websocket.close(code=1013)
+            return
+
         try:
-            while True:
-                seq, payload = target_hub.snapshot(include_frame=include_frame)
-                if seq > last_seq and payload:
-                    last_seq = seq
-                    await asyncio.wait_for(
-                        websocket.send_json(payload),
-                        timeout=ws_send_timeout_sec,
-                    )
-                else:
-                    if last_seq < 0:
-                        last_seq = 0
-                        try:
-                            tel_items = store.query_telemetry(limit=1)
-                            init_msg = {
-                                "seq": 0,
-                                "telemetry": tel_items[0] if tel_items else None,
-                                "flow_totals": store.query_flow(limit=10).get("totals", {}),
-                                "frame_jpeg_b64": None,
-                            }
-                        except sqlite3.Error:
-                            init_msg = {"seq": 0, "telemetry": None, "flow_totals": {}}
+            await websocket.accept()
+            last_seq = -1
+            target_hub = multi_hub.get_grid_hub() if multi_hub is not None else frame_hub
+            try:
+                while True:
+                    seq, payload = target_hub.snapshot(include_frame=include_frame)
+                    if seq > last_seq and payload:
+                        last_seq = seq
                         await asyncio.wait_for(
-                            websocket.send_json(init_msg),
+                            websocket.send_json(payload),
                             timeout=ws_send_timeout_sec,
                         )
-                await asyncio.sleep(ws_poll_interval_sec)
-        except (TimeoutError, WebSocketDisconnect, RuntimeError) as exc:
-            if isinstance(exc, TimeoutError):
-                log.warning(
-                    "Slow WebSocket client dropped cleanly",
-                    cam_id=camera_id,
-                    error_code=ErrorCode.CV_API_001.value,
-                )
-            with contextlib.suppress(Exception):
-                await websocket.close(code=1000)
+                    else:
+                        if last_seq < 0:
+                            last_seq = 0
+                            try:
+                                tel_items = store.query_telemetry(limit=1)
+                                init_msg = {
+                                    "seq": 0,
+                                    "telemetry": tel_items[0] if tel_items else None,
+                                    "flow_totals": store.query_flow(limit=10).get("totals", {}),
+                                    "frame_jpeg_b64": None,
+                                }
+                            except (sqlite3.Error, AppError):
+                                init_msg = {"seq": 0, "telemetry": None, "flow_totals": {}}
+                            await asyncio.wait_for(
+                                websocket.send_json(init_msg),
+                                timeout=ws_send_timeout_sec,
+                            )
+                    await asyncio.sleep(ws_poll_interval_sec)
+            except (TimeoutError, WebSocketDisconnect, RuntimeError) as exc:
+                if isinstance(exc, TimeoutError):
+                    log.warning(
+                        "Slow WebSocket client dropped cleanly",
+                        cam_id=camera_id,
+                        error_code=ErrorCode.CV_API_001.value,
+                    )
+                with contextlib.suppress(Exception):
+                    await websocket.close(code=1000)
+        finally:
+            with ws_lock:
+                active_ws_clients = max(0, active_ws_clients - 1)
 
     return app

@@ -10,5 +10,5 @@ fi
 
 ruff format --check .
 ruff check .
-mypy src/traffic_vn
+MYPYPATH=src:. mypy --explicit-package-bases --follow-imports=silent src/traffic_vn ops tests
 pytest tests/unit -q
