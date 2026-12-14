@@ -21,6 +21,7 @@ import pytest
 import yaml
 from PIL import Image, ImageDraw
 
+from traffic_vn.analytics.homography import HomographyProjector, load_camera_config
 from traffic_vn.data_centric.drive_ingest import download_drive_file, slice_clip
 from traffic_vn.data_centric.fetch_datasets import _process_drive_clips
 from traffic_vn.data_centric.kaggle_ingest import download_kaggle_dataset, safe_extract_zip
@@ -516,3 +517,81 @@ def test_kaggle_ingest_zip_bomb_limits_and_part_cleanup(
     assert slept == [0.5, 1.0]
     assert not (dl_dir / "licenseplates.zip.part").exists()
     assert not (dl_dir / "licenseplates.zip").exists()
+
+
+def test_verify_vehicle_dataset_checks_mining_manifest_without_clips_manifest(
+    tmp_path: Path,
+) -> None:
+    ds_root = tmp_path / "veh_ds"
+    for sp, seed_val in (("train", 1), ("val", 2)):
+        img_dir = ds_root / "images" / sp
+        lbl_dir = ds_root / "labels" / sp
+        img_dir.mkdir(parents=True)
+        lbl_dir.mkdir(parents=True)
+        _write_textured_img(img_dir / f"{sp}_0.png", seed=seed_val)
+        (lbl_dir / f"{sp}_0.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+
+    (ds_root / "mining_manifest.json").write_text(
+        json.dumps(
+            [
+                {
+                    "image_relpath": "images/train/train_0.png",
+                    "split": "train",
+                    "clip_id": "c1",
+                    "source_file_id": "src_1",
+                    "session_id": "shared_sess",
+                    "frame_idx": 0,
+                    "timestamp_sec": 0.0,
+                    "score": 0.5,
+                    "sampling_reason": "hard",
+                    "sha256": "a" * 64,
+                    "phash": "0" * 16,
+                },
+                {
+                    "image_relpath": "images/val/val_0.png",
+                    "split": "val",
+                    "clip_id": "c2",
+                    "source_file_id": "src_2",
+                    "session_id": "shared_sess",
+                    "frame_idx": 1,
+                    "timestamp_sec": 0.5,
+                    "score": 0.4,
+                    "sampling_reason": "uniform",
+                    "sha256": "b" * 64,
+                    "phash": "f" * 16,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    yaml_path = ds_root / "dataset.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump({"path": str(ds_root), "train": "images/train", "val": "images/val"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(AppError, match="Session overlap"):
+        verify_vehicle_dataset(yaml_path, clips_manifest=None)
+
+
+def test_safe_extract_zip_wraps_bad_zip_file(tmp_path: Path) -> None:
+    bad_zip = tmp_path / "corrupt.zip"
+    bad_zip.write_bytes(b"not-a-valid-zip-archive")
+    with pytest.raises(AppError) as err:
+        safe_extract_zip(bad_zip, tmp_path / "out_bad")
+    assert err.value.code == ErrorCode.CV_INGEST_001
+
+
+def test_camera_configs_have_overdetermined_homographies() -> None:
+    cam_dir = Path(__file__).resolve().parents[2] / "configs" / "cameras"
+    configs = sorted(cam_dir.glob("*.yaml"))
+    assert len(configs) >= 4
+    for cfg_path in configs:
+        cfg = load_camera_config(cfg_path)
+        assert len(cfg.correspondences) >= 6, f"{cfg_path.name} needs >= 6 points"
+        proj = HomographyProjector(
+            cfg,
+            frame_width=cfg.reference_width,
+            frame_height=cfg.reference_height,
+        )
+        assert proj.reproj_rmse_m < 0.05
+        assert proj.cond_norm < cfg.max_cond_number

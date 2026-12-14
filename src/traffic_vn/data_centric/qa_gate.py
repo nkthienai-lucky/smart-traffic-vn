@@ -395,9 +395,9 @@ def verify_vehicle_dataset(
                 )
 
     clips_path = Path(clips_manifest) if clips_manifest is not None else None
+    session_splits_manifest: dict[str, set[str]] = {}
     if clips_path is not None and clips_path.is_file():
         clip_items = [ClipManifestItem.model_validate(c) for c in _load_json_list(clips_path)]
-        session_splits_manifest: dict[str, set[str]] = {}
         for c in clip_items:
             session_splits_manifest.setdefault(c.session_id, set()).add(c.split)
             if len(session_splits_manifest[c.session_id]) > 1:
@@ -424,25 +424,25 @@ def verify_vehicle_dataset(
                             f"{split_name} image {img_path.name}",
                         )
 
-        mining_manifest = dataset_root / "mining_manifest.json"
-        if mining_manifest.is_file():
-            mined = [MinedFrameItem.model_validate(it) for it in _load_json_list(mining_manifest)]
-            mined_sessions: dict[str, set[str]] = {}
-            for it in mined:
-                mined_sessions.setdefault(it.split, set()).add(it.session_id)
-                expected_split = session_splits_manifest.get(it.session_id)
-                if expected_split and it.split not in expected_split:
-                    raise AppError(
-                        ErrorCode.CV_DATA_001,
-                        f"Session {it.session_id!r} split={it.split} conflicts with clips manifest",
-                    )
-            for s_a, s_b in (("train", "val"), ("train", "test"), ("val", "test")):
-                overlap = mined_sessions.get(s_a, set()) & mined_sessions.get(s_b, set())
-                if overlap:
-                    raise AppError(
-                        ErrorCode.CV_DATA_001,
-                        f"Session overlap between {s_a} and {s_b}: {sorted(overlap)}",
-                    )
+    mining_manifest = dataset_root / "mining_manifest.json"
+    if mining_manifest.is_file():
+        mined = [MinedFrameItem.model_validate(it) for it in _load_json_list(mining_manifest)]
+        mined_sessions: dict[str, set[str]] = {}
+        for it in mined:
+            mined_sessions.setdefault(it.split, set()).add(it.session_id)
+            expected_split = session_splits_manifest.get(it.session_id)
+            if expected_split and it.split not in expected_split:
+                raise AppError(
+                    ErrorCode.CV_DATA_001,
+                    f"Session {it.session_id!r} split={it.split} conflicts with clips manifest",
+                )
+        for s_a, s_b in (("train", "val"), ("train", "test"), ("val", "test")):
+            overlap = mined_sessions.get(s_a, set()) & mined_sessions.get(s_b, set())
+            if overlap:
+                raise AppError(
+                    ErrorCode.CV_DATA_001,
+                    f"Session overlap between {s_a} and {s_b}: {sorted(overlap)}",
+                )
 
     return {
         "dataset_yaml": str(yaml_path),
