@@ -1,0 +1,96 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "f6f52d5",
+  "created_at_iso": "2026-12-14T11:03:07.351657Z",
+  "dataset": "CityFlow validation/S02 (real-world 4-camera intersection, zero-shot)",
+  "cameras": [
+    "c006",
+    "c007",
+    "c008",
+    "c009"
+  ],
+  "frame_step": 2,
+  "seq_lengths": {
+    "c006": 2110,
+    "c007": 1965,
+    "c008": 1924,
+    "c009": 2110
+  },
+  "gt_boxes_sampled": 10468,
+  "vehicle_detector_engine": "models/trt/yolo11n_vn_v4.fp16.engine",
+  "det_and_track_wall_ms": 63956.4,
+  "models": {
+    "osnet_v1_m9_trt_fp16": {
+      "label": "osnet_v1_m9_trt_fp16",
+      "reid_model_path": "models/trt/osnet_ain_x0_5_vn.fp16.engine",
+      "reid_backend": "trt_fp16",
+      "num_tracklets": 568,
+      "reid_forward_passes": 2166,
+      "reid_skip_ratio": 0.9363,
+      "embed_wall_ms": 4219.19,
+      "online_assoc_total_ms": 1609.08,
+      "online_assoc_p95_ms": 5.617,
+      "offline_assoc_total_ms": 4209.28,
+      "online": {
+        "idf1": 0.1549,
+        "idp": 0.1013,
+        "idr": 0.3287,
+        "mota": -1.8087,
+        "hota": 0.1246,
+        "deta": 0.1659,
+        "assa": 0.0956,
+        "total_idsw": 238,
+        "within_cam_idsw": 23,
+        "cross_cam_idsw": 215
+      },
+      "offline": {
+        "idf1": 0.2301,
+        "idp": 0.1505,
+        "idr": 0.4884,
+        "mota": -1.8118,
+        "hota": 0.1812,
+        "deta": 0.1661,
+        "assa": 0.2006,
+        "total_idsw": 271,
+        "within_cam_idsw": 26,
+        "cross_cam_idsw": 245
+      }
+    },
+    "osnet_v2_m14b_trt_fp16": {
+      "label": "osnet_v2_m14b_trt_fp16",
+      "reid_model_path": "models/trt/osnet_ain_x0_5_vn_v2.fp16.engine",
+      "reid_backend": "trt_fp16",
+      "num_tracklets": 568,
+      "reid_forward_passes": 2166,
+      "reid_skip_ratio": 0.9363,
+      "embed_wall_ms": 4947.63,
+      "online_assoc_total_ms": 4411.65,
+      "online_assoc_p95_ms": 14.4256,
+      "offline_assoc_total_ms": 5328.86,
+      "online": {
+        "idf1": 0.2383,
+        "idp": 0.1559,
+        "idr": 0.5059,
+        "mota": -1.8135,
+        "hota": 0.2025,
+        "deta": 0.1661,
+        "assa": 0.2502,
+        "total_idsw": 289,
+        "within_cam_idsw": 27,
+        "cross_cam_idsw": 262
+      },
+      "offline": {
+        "idf1": 0.2272,
+        "idp": 0.1486,
+        "idr": 0.4822,
+        "mota": -1.8118,
+        "hota": 0.1811,
+        "deta": 0.1661,
+        "assa": 0.2016,
+        "total_idsw": 271,
+        "within_cam_idsw": 26,
+        "cross_cam_idsw": 245
+      }
+    }
+  }
+}

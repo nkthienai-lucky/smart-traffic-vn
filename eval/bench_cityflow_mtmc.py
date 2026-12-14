@@ -1,0 +1,459 @@
+"""Real-world 4-camera CityFlow validation scene S02 MTMC benchmark."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from eval.bench_m9_reid_mtmc import _EvalBox, _evaluate_mtmc  # noqa: E402
+from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES  # noqa: E402
+from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector  # noqa: E402
+from traffic_vn.mtmc.associator import (  # noqa: E402
+    OfflineMtmcAssociator,
+    OnlineMtmcAssociator,
+    TrackletObservation,
+)
+from traffic_vn.mtmc.topology import SpatioTemporalGraph, TransitionEdge  # noqa: E402
+from traffic_vn.reid.attributes import extract_lab_color_descriptor  # noqa: E402
+from traffic_vn.reid.embedder import NanoReIDEmbedder  # noqa: E402
+from traffic_vn.reid.pooling import DualPrototypePooler  # noqa: E402
+from traffic_vn.reid.quality_gate import LazyQualityGate  # noqa: E402
+from traffic_vn.runtime.backends import create_tensor_runner  # noqa: E402
+from traffic_vn.runtime.ingest import create_video_source  # noqa: E402
+from traffic_vn.schemas import (  # noqa: E402
+    EdgeRuntimeBackend,
+    MtmcConfig,
+    PerspectiveTrackerConfig,
+    ReidConfig,
+)
+from traffic_vn.tracking.perspective_tracker import PerspectiveCBIoUTracker  # noqa: E402
+
+_S02_CAMS: tuple[str, ...] = ("c006", "c007", "c008", "c009")
+_VEHICLE_CLASS_IDS: frozenset[int] = frozenset({0, 1, 2, 3, 4})
+
+
+def parse_cam_timestamps(path: Path) -> dict[str, float]:
+    """Parse CityFlow cam_timestamp file (`<cam> <offset_sec>`) into a dict."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing CityFlow timestamp file: {path}")
+    offsets: dict[str, float] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            raise ValueError(f"Invalid cam_timestamp line: {raw_line!r}")
+        offsets[parts[0]] = float(parts[1])
+    return offsets
+
+
+def load_cityflow_gt(gt_path: Path, *, frame_step: int = 1) -> list[_EvalBox]:
+    """Load MOT-CSV ground truth boxes filtered to sampled frame step (`(fid-1) % step == 0`)."""
+    if not gt_path.is_file():
+        raise FileNotFoundError(f"Missing CityFlow GT file: {gt_path}")
+    step = max(1, int(frame_step))
+    boxes: list[_EvalBox] = []
+    for raw_line in gt_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(",")
+        if len(parts) < 6:
+            continue
+        fid = int(float(parts[0]))
+        if fid < 1 or (fid - 1) % step != 0:
+            continue
+        tid = int(float(parts[1]))
+        x = float(parts[2])
+        y = float(parts[3])
+        w = float(parts[4])
+        h = float(parts[5])
+        if w <= 0.0 or h <= 0.0:
+            continue
+        boxes.append(_EvalBox(frame_id=fid, track_id=tid, xywh=(x, y, w, h)))
+    return boxes
+
+
+def is_inside_roi(
+    xyxy: tuple[float, float, float, float],
+    roi_mask: np.ndarray | None,
+    *,
+    threshold: int = 128,
+) -> bool:
+    """Return True if bottom-center anchor pixel lies inside foreground ROI mask."""
+    if roi_mask is None:
+        return True
+    h, w = roi_mask.shape[:2]
+    if h <= 0 or w <= 0:
+        return True
+    x1, _y1, x2, y2 = xyxy
+    cx = min(w - 1, max(0, int(round(0.5 * (x1 + x2)))))
+    cy = min(h - 1, max(0, int(round(y2))))
+    val = int(roi_mask[cy, cx]) if roi_mask.ndim == 2 else int(roi_mask[cy, cx, 0])
+    return val >= threshold
+
+
+def _git_sha() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=True,
+        )
+        return proc.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _build_intersection_topology(cams: Sequence[str]) -> SpatioTemporalGraph:
+    cam_set = set(cams)
+    transitions: dict[tuple[str, str], TransitionEdge] = {}
+    for ca in cams:
+        for cb in cams:
+            if ca == cb:
+                continue
+            transitions[(ca, cb)] = TransitionEdge(
+                from_cam=ca,
+                to_cam=cb,
+                t_min_ms=0,
+                t_max_ms=120_000,
+                mu_ms=15_000.0,
+                sigma_ms=20_000.0,
+                distance_m=50.0,
+            )
+    return SpatioTemporalGraph(
+        cameras=cam_set,
+        overlap_pairs=set(),
+        transitions=transitions,
+        cfg=MtmcConfig(),
+    )
+
+
+def _eval_reid_candidate(
+    *,
+    label: str,
+    reid_path: Path,
+    reid_backend: EdgeRuntimeBackend,
+    cams: Sequence[str],
+    gt_per_cam: Mapping[str, Sequence[_EvalBox]],
+    seq_lens: Mapping[str, int],
+    raw_per_cam: Mapping[str, Sequence[tuple[int, int, str, tuple[float, float, float, float]]]],
+    trk_times: Mapping[str, Mapping[int, tuple[int, int]]],
+    trk_cls: Mapping[str, Mapping[int, str]],
+    trk_keyframes: Mapping[
+        str, Mapping[int, Sequence[tuple[np.ndarray, float, tuple[float, float]]]]
+    ],
+    topo: SpatioTemporalGraph,
+    total_obs: int,
+    selected_kf: int,
+) -> dict[str, Any]:
+    embedder = NanoReIDEmbedder(reid_path, backend=reid_backend, max_batch_size=32)
+    embedder.warmup(1)
+
+    observations: list[TrackletObservation] = []
+    t_emb0 = time.perf_counter()
+    for cam in cams:
+        kf_items: list[tuple[int, np.ndarray, float, tuple[float, float]]] = []
+        for tid, seq in trk_keyframes[cam].items():
+            for crop, qual, pvis in seq:
+                kf_items.append((tid, crop, qual, pvis))
+
+        pooler = DualPrototypePooler(ReidConfig())
+        for start in range(0, len(kf_items), 32):
+            batch = kf_items[start : start + 32]
+            crops = [item[1] for item in batch]
+            embs = embedder.predict_batch(crops)
+            for (tid, crop, qual, pvis), emb in zip(batch, embs, strict=True):
+                attr = extract_lab_color_descriptor(crop)
+                pooler.add_observation(
+                    tid,
+                    emb,
+                    quality=qual,
+                    part_vis=pvis,
+                    attr_hist=attr,
+                )
+
+        for tid, (t0, t1) in trk_times[cam].items():
+            try:
+                proto = pooler.get_prototype(tid)
+            except KeyError:
+                continue
+            observations.append(
+                TrackletObservation(
+                    uid=f"{cam}:{tid}",
+                    camera_id=cam,
+                    track_id=tid,
+                    class_name=trk_cls[cam][tid],
+                    t_start_ms=t0,
+                    t_end_ms=t1,
+                    emb=proto.emb,
+                    alt_emb=proto.alt_emb,
+                    part_vis=proto.part_vis,
+                    attr_hist=proto.attr_hist,
+                    quality=proto.mean_quality,
+                )
+            )
+    embed_wall_ms = (time.perf_counter() - t_emb0) * 1000.0
+
+    observations.sort(key=lambda o: (o.t_end_ms, o.camera_id, o.track_id))
+    mtmc_cfg = MtmcConfig()
+
+    online_assoc = OnlineMtmcAssociator(topo, mtmc_cfg)
+    online_uid_to_gid: dict[str, int] = {}
+    assoc_lat_ms: list[float] = []
+    t_on0 = time.perf_counter()
+    for obs in observations:
+        t_step0 = time.perf_counter()
+        lk = online_assoc.associate(obs)
+        assoc_lat_ms.append((time.perf_counter() - t_step0) * 1000.0)
+        online_uid_to_gid[obs.uid] = int(lk.global_id.split("-")[1])
+    online_wall_ms = (time.perf_counter() - t_on0) * 1000.0
+
+    offline_assoc = OfflineMtmcAssociator(topo, mtmc_cfg)
+    t_off0 = time.perf_counter()
+    off_links = offline_assoc.cluster(observations, dist_threshold=0.52)
+    offline_wall_ms = (time.perf_counter() - t_off0) * 1000.0
+    offline_uid_to_gid = {
+        f"{lk.camera_id}:{lk.track_id}": int(lk.global_id.split("-")[1]) for lk in off_links
+    }
+
+    def _map_pred(uid_map: dict[str, int]) -> dict[str, list[_EvalBox]]:
+        next_unlinked = 1_000_000
+        per_cam: dict[str, list[_EvalBox]] = {c: [] for c in cams}
+        local_fallback: dict[str, int] = {}
+        for c in cams:
+            for fid_1, tid, _cls, xywh in raw_per_cam[c]:
+                uid = f"{c}:{tid}"
+                gid = uid_map.get(uid)
+                if gid is None:
+                    gid = local_fallback.setdefault(uid, next_unlinked)
+                    if gid == next_unlinked:
+                        next_unlinked += 1
+                per_cam[c].append(_EvalBox(frame_id=fid_1, track_id=gid, xywh=xywh))
+        return per_cam
+
+    res_on = _evaluate_mtmc(gt_per_cam, _map_pred(online_uid_to_gid), seq_lens)
+    res_off = _evaluate_mtmc(gt_per_cam, _map_pred(offline_uid_to_gid), seq_lens)
+
+    return {
+        "label": label,
+        "reid_model_path": str(reid_path),
+        "reid_backend": reid_backend,
+        "num_tracklets": len(observations),
+        "reid_forward_passes": selected_kf,
+        "reid_skip_ratio": round(1.0 - float(selected_kf) / float(max(1, total_obs)), 4),
+        "embed_wall_ms": round(embed_wall_ms, 2),
+        "online_assoc_total_ms": round(online_wall_ms, 2),
+        "online_assoc_p95_ms": (
+            round(float(np.percentile(assoc_lat_ms, 95)), 4) if assoc_lat_ms else 0.0
+        ),
+        "offline_assoc_total_ms": round(offline_wall_ms, 2),
+        "online": res_on,
+        "offline": res_off,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Evaluate All-Nano detector + tracker + Re-ID on CityFlow validation S02."
+    )
+    parser.add_argument(
+        "--cityflow-dir",
+        type=Path,
+        default=Path("data/raw/cityflow"),
+    )
+    parser.add_argument(
+        "--vehicle-engine",
+        type=Path,
+        default=Path("models/trt/yolo11n_vn_v4.fp16.engine"),
+    )
+    parser.add_argument(
+        "--v1-reid-engine",
+        type=Path,
+        default=Path("models/trt/osnet_ain_x0_5_vn.fp16.engine"),
+    )
+    parser.add_argument(
+        "--v2-reid-engine",
+        type=Path,
+        default=Path("models/trt/osnet_ain_x0_5_vn_v2.fp16.engine"),
+    )
+    parser.add_argument("--frame-step", type=int, default=2)
+    parser.add_argument("--max-frames", type=int, default=2500)
+    parser.add_argument(
+        "--out-json",
+        type=Path,
+        default=Path("eval/results/m16_cityflow_s02_mtmc_benchmark.json"),
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    s02_dir = args.cityflow_dir / "validation" / "S02"
+    offsets_sec = parse_cam_timestamps(args.cityflow_dir / "cam_timestamp" / "S02.txt")
+
+    det_runner = create_tensor_runner(args.vehicle_engine, "trt_fp16")
+    detector = OnnxNanoDetector(
+        runner=det_runner,
+        model_name=args.vehicle_engine.stem,
+        imgsz=(480, 832),
+        conf_floor=0.15,
+        iou_thres=0.55,
+        conf_floor_by_class={0: 0.16, 1: 0.18, 2: 0.18, 3: 0.18, 4: 0.12, 5: 0.15},
+        class_mode="canonical",
+        traffic_postprocess=True,
+        suppress_riders=True,
+    )
+    detector.warmup(2)
+
+    gt_per_cam: dict[str, list[_EvalBox]] = {}
+    seq_lens: dict[str, int] = {}
+    raw_per_cam: dict[str, list[tuple[int, int, str, tuple[float, float, float, float]]]] = {}
+    trk_times: dict[str, dict[int, tuple[int, int]]] = {}
+    trk_cls: dict[str, dict[int, str]] = {}
+    trk_keyframes: dict[str, dict[int, list[tuple[np.ndarray, float, tuple[float, float]]]]] = {}
+    total_obs = 0
+    selected_kf = 0
+
+    t_det0 = time.perf_counter()
+    for cam in _S02_CAMS:
+        cam_dir = s02_dir / cam
+        roi_mask = cv2.imread(str(cam_dir / "roi.jpg"), cv2.IMREAD_GRAYSCALE)
+        gt_all = load_cityflow_gt(cam_dir / "gt" / "gt.txt", frame_step=args.frame_step)
+        src = create_video_source(cam_dir / "vdo.avi", ingest_kind="opencv")
+        fps = max(1.0, float(src.fps))
+        offset_ms = float(offsets_sec.get(cam, 0.0)) * 1000.0
+
+        tracker = PerspectiveCBIoUTracker(
+            PerspectiveTrackerConfig(
+                effective_fps=fps / float(max(1, args.frame_step)),
+                use_rust_core=True,
+            )
+        )
+        qgate = LazyQualityGate(ReidConfig())
+        cam_boxes: list[tuple[int, int, str, tuple[float, float, float, float]]] = []
+        cam_times: dict[int, tuple[int, int]] = {}
+        cam_cls: dict[int, str] = {}
+        cam_kf: dict[int, list[tuple[np.ndarray, float, tuple[float, float]]]] = defaultdict(list)
+        max_seen_fid = 0
+
+        with src:
+            for fi, vf in enumerate(src):
+                fid_1 = fi + 1
+                if fid_1 > args.max_frames:
+                    break
+                max_seen_fid = fid_1
+                if fi % max(1, args.frame_step) != 0:
+                    continue
+                fr = vf.frame_bgr
+                ts_ms = int(round(offset_ms + fi * 1000.0 / fps))
+                dets = [
+                    d
+                    for d in detector.predict(fr)
+                    if d.class_id in _VEHICLE_CLASS_IDS and is_inside_roi(d.xyxy, roi_mask)
+                ]
+                trks = tracker.update(
+                    dets,
+                    frame_idx=fi,
+                    ts_ms=ts_ms,
+                    frame_wh=(src.width, src.height),
+                )
+                for tr in trks:
+                    if tr.time_since_update > 0 or not is_inside_roi(tr.xyxy, roi_mask):
+                        continue
+                    tid = int(tr.track_id)
+                    x1, y1, x2, y2 = tr.xyxy
+                    cam_boxes.append(
+                        (
+                            fid_1,
+                            tid,
+                            CANONICAL_CLASSES[int(tr.class_id)],
+                            (x1, y1, x2 - x1, y2 - y1),
+                        )
+                    )
+                    if tid not in cam_times:
+                        cam_times[tid] = (ts_ms, ts_ms)
+                    else:
+                        cam_times[tid] = (cam_times[tid][0], ts_ms)
+                    cam_cls[tid] = CANONICAL_CLASSES[int(tr.class_id)]
+
+                cands = qgate.select(fr, trks, frame_idx=fi, ts_ms=ts_ms)
+                for c in cands:
+                    x1_i = max(0, int(c.xyxy[0]))
+                    y1_i = max(0, int(c.xyxy[1]))
+                    x2_i = min(fr.shape[1], int(c.xyxy[2]))
+                    y2_i = min(fr.shape[0], int(c.xyxy[3]))
+                    if x2_i <= x1_i or y2_i <= y1_i:
+                        continue
+                    crop = fr[y1_i:y2_i, x1_i:x2_i].copy()
+                    cam_kf[c.track_id].append((crop, float(c.quality), c.part_vis))
+
+        total_obs += qgate.total_track_observations
+        selected_kf += qgate.selected_keyframes
+        seq_lens[cam] = max_seen_fid
+        gt_per_cam[cam] = [b for b in gt_all if b.frame_id <= max_seen_fid]
+        raw_per_cam[cam] = cam_boxes
+        trk_times[cam] = cam_times
+        trk_cls[cam] = cam_cls
+        trk_keyframes[cam] = cam_kf
+
+    det_trk_wall_ms = (time.perf_counter() - t_det0) * 1000.0
+    topo = _build_intersection_topology(_S02_CAMS)
+
+    models_out: dict[str, Any] = {}
+    for label, path in (
+        ("osnet_v1_m9_trt_fp16", args.v1_reid_engine),
+        ("osnet_v2_m14b_trt_fp16", args.v2_reid_engine),
+    ):
+        models_out[label] = _eval_reid_candidate(
+            label=label,
+            reid_path=path,
+            reid_backend="trt_fp16",
+            cams=_S02_CAMS,
+            gt_per_cam=gt_per_cam,
+            seq_lens=seq_lens,
+            raw_per_cam=raw_per_cam,
+            trk_times=trk_times,
+            trk_cls=trk_cls,
+            trk_keyframes=trk_keyframes,
+            topo=topo,
+            total_obs=total_obs,
+            selected_kf=selected_kf,
+        )
+
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "git_sha": _git_sha(),
+        "created_at_iso": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "dataset": "CityFlow validation/S02 (real-world 4-camera intersection, zero-shot)",
+        "cameras": list(_S02_CAMS),
+        "frame_step": args.frame_step,
+        "seq_lengths": seq_lens,
+        "gt_boxes_sampled": sum(len(v) for v in gt_per_cam.values()),
+        "vehicle_detector_engine": str(args.vehicle_engine),
+        "det_and_track_wall_ms": round(det_trk_wall_ms, 2),
+        "models": models_out,
+    }
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
