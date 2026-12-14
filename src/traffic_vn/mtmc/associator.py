@@ -570,8 +570,17 @@ class OnlineMtmcAssociator:
             )
             if merged_pairs:
                 rerank_map = dict(merged_pairs)
+
+                def _resolve_rerank_gid(gid: str) -> str:
+                    keeper = gid
+                    seen: set[str] = set()
+                    while keeper in rerank_map and keeper not in seen:
+                        seen.add(keeper)
+                        keeper = rerank_map[keeper]
+                    return keeper
+
                 links = [
-                    lk.model_copy(update={"global_id": rerank_map.get(lk.global_id, lk.global_id)})
+                    lk.model_copy(update={"global_id": _resolve_rerank_gid(lk.global_id)})
                     for lk in links
                 ]
         return links
@@ -754,6 +763,7 @@ class OnlineMtmcAssociator:
         candidates.sort()
 
         redirect: dict[str, str] = {}
+        gid_to_indices: dict[str, set[int]] = {gids[idx]: {idx} for idx in range(n)}
 
         def _resolve(gid: str) -> str:
             cur = gid
@@ -764,6 +774,11 @@ class OnlineMtmcAssociator:
             return cur
 
         def _can_merge_gids(keeper_gid: str, loser_gid: str) -> bool:
+            k_indices = gid_to_indices.get(keeper_gid, ())
+            l_indices = gid_to_indices.get(loser_gid, ())
+            if any(bool(cannot_link[ia, ib]) for ia in k_indices for ib in l_indices):
+                return False
+
             k_mems = [
                 self._obs_by_uid[u]
                 for u in self._gid_members.get(keeper_gid, ())
@@ -774,6 +789,7 @@ class OnlineMtmcAssociator:
                 for u in self._gid_members.get(loser_gid, ())
                 if u in self._obs_by_uid
             ]
+            any_st_allowed = not (k_mems and l_mems)
             for mk in k_mems:
                 pk = (
                     normalize_plate_text(mk.plate_state.plate_text)
@@ -786,6 +802,10 @@ class OnlineMtmcAssociator:
                     and pk is not None
                 )
                 for ml in l_mems:
+                    if mk.camera_id == ml.camera_id and min(mk.t_end_ms, ml.t_end_ms) >= max(
+                        mk.t_start_ms, ml.t_start_ms
+                    ):
+                        return False
                     if class_compatibility_penalty(mk.class_name, ml.class_name) is None:
                         return False
                     pl = (
@@ -803,7 +823,13 @@ class OnlineMtmcAssociator:
                         d_ocr = vn_ocr_confusion_distance(str(pk), str(pl))
                         if not (0.0 < d_ocr <= 1.0 and sim_kl >= 0.55):
                             return False
-            return True
+                    st = self._check_st(mk, ml)
+                    if not st.allowed:
+                        if st.reason in hard_st_blocks:
+                            return False
+                    else:
+                        any_st_allowed = True
+            return any_st_allowed
 
         merged_pairs: list[tuple[str, str]] = []
         for _, i, j in candidates:
@@ -813,6 +839,7 @@ class OnlineMtmcAssociator:
                 continue
             if self._merge_global_ids(loser, keeper, reason="RERANK_WINDOW"):
                 redirect[loser] = keeper
+                gid_to_indices.setdefault(keeper, set()).update(gid_to_indices.pop(loser, set()))
                 merged_pairs.append((loser, keeper))
         return merged_pairs
 

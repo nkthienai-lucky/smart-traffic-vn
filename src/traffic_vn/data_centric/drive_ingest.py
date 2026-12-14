@@ -68,20 +68,44 @@ def resolve_gdrive_bin() -> str:
     return "gdrive"
 
 
-def _download_via_gdown(file_id: str, tmp_path: Path) -> None:
+def _looks_like_html_or_xml(path: Path) -> bool:
+    """Return True when a downloaded file begins with an HTML/XML error interstitial."""
+    try:
+        head = path.read_bytes()[:512].lstrip().lower()
+    except OSError:
+        return False
+    return head.startswith((b"<!doctype", b"<html", b"<?xml", b"<head", b"<body"))
+
+
+def _download_via_gdown(
+    file_id: str,
+    tmp_path: Path,
+    *,
+    max_attempts: int = 3,
+    backoff_sec: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
     import gdown
 
-    try:
-        out = gdown.download(id=file_id, output=str(tmp_path), quiet=False)
-    except Exception as exc:
+    attempts = max(1, max_attempts)
+    for attempt in range(attempts):
         if tmp_path.exists():
             tmp_path.unlink()
-        raise AppError(
-            ErrorCode.CV_INGEST_001,
-            f"gdown download failed for file_id={file_id}: {scrub_secrets(exc)}",
-        ) from exc
+        try:
+            out = gdown.download(id=file_id, output=str(tmp_path), quiet=False)
+        except Exception as exc:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            if attempt + 1 < attempts:
+                sleep_fn(backoff_sec * (2**attempt))
+                continue
+            raise AppError(
+                ErrorCode.CV_INGEST_001,
+                f"gdown download failed for file_id={file_id}: {scrub_secrets(exc)}",
+            ) from exc
 
-    if out is None or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+        if out is not None and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+            return
         if tmp_path.exists():
             tmp_path.unlink()
         raise AppError(
@@ -95,17 +119,40 @@ def _download_via_gdrive(
     tmp_path: Path,
     *,
     gdrive_bin: str | None = None,
+    max_attempts: int = 3,
+    timeout_sec: float = 600.0,
+    backoff_sec: float = 2.0,
+    rate_limit_sleep_sec: float = 65.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> None:
     cmd_bin = gdrive_bin or resolve_gdrive_bin()
     cmd = [cmd_bin, "readonly", "download", file_id, "--out", str(tmp_path)]
+    attempts = max(1, max_attempts)
 
-    for attempt in range(2):
+    for attempt in range(attempts):
         if tmp_path.exists():
             tmp_path.unlink()
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            if attempt + 1 < attempts:
+                sleep_fn(backoff_sec * (2**attempt))
+                continue
+            raise AppError(
+                ErrorCode.CV_INGEST_001,
+                f"gdrive download timed out after {timeout_sec}s for file_id={file_id}",
+            ) from exc
         except OSError as exc:
+            if tmp_path.exists():
+                tmp_path.unlink()
             raise AppError(
                 ErrorCode.CV_INGEST_001,
                 f"Failed launching gdrive CLI for file_id={file_id}: {scrub_secrets(exc)}",
@@ -115,10 +162,21 @@ def _download_via_gdrive(
             return
 
         output = (proc.stderr or "") + "\n" + (proc.stdout or "")
-        is_rate_limit = "RATE_LIMIT_EXCEEDED" in output or "rateLimitExceeded" in output
-        if is_rate_limit and attempt == 0:
-            sleep_fn(65.0)
-            continue
+        low = output.lower()
+        is_rate_limit = (
+            "RATE_LIMIT_EXCEEDED" in output or "rateLimitExceeded" in output or "429" in output
+        )
+        is_transient = any(
+            tok in low
+            for tok in ("500", "502", "503", "504", "timeout", "timed out", "connection", "reset")
+        )
+        if attempt + 1 < attempts:
+            if is_rate_limit:
+                sleep_fn(rate_limit_sleep_sec)
+                continue
+            if is_transient:
+                sleep_fn(backoff_sec * (2**attempt))
+                continue
 
         if tmp_path.exists():
             tmp_path.unlink()
@@ -137,10 +195,18 @@ def download_drive_file(
     gdrive_bin: str | None = None,
     download_mode: Literal["auto", "http", "gdrive"] = "auto",
     sleep_fn: Callable[[float], None] = time.sleep,
+    timeout_sec: float = 600.0,
+    probe_timeout_sec: float = 120.0,
 ) -> Path:
-    """Download a Google Drive file via public HTTP (gdown) or gdrive CLI."""
+    """Download a Google Drive file via public HTTP (gdown) or gdrive CLI and validate video."""
     if dest_path.is_file() and dest_path.stat().st_size > 0 and not force:
-        return dest_path
+        if not _looks_like_html_or_xml(dest_path):
+            try:
+                probe_video(dest_path, timeout_sec=probe_timeout_sec)
+                return dest_path
+            except AppError:
+                pass
+        dest_path.unlink()
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
@@ -148,20 +214,39 @@ def download_drive_file(
         tmp_path.unlink()
 
     if download_mode == "http":
-        _download_via_gdown(file_id, tmp_path)
+        _download_via_gdown(file_id, tmp_path, sleep_fn=sleep_fn)
     elif download_mode == "gdrive":
-        _download_via_gdrive(file_id, tmp_path, gdrive_bin=gdrive_bin, sleep_fn=sleep_fn)
+        _download_via_gdrive(
+            file_id, tmp_path, gdrive_bin=gdrive_bin, timeout_sec=timeout_sec, sleep_fn=sleep_fn
+        )
     else:
         try:
-            _download_via_gdown(file_id, tmp_path)
+            _download_via_gdown(file_id, tmp_path, sleep_fn=sleep_fn)
         except AppError:
-            _download_via_gdrive(file_id, tmp_path, gdrive_bin=gdrive_bin, sleep_fn=sleep_fn)
+            _download_via_gdrive(
+                file_id,
+                tmp_path,
+                gdrive_bin=gdrive_bin,
+                timeout_sec=timeout_sec,
+                sleep_fn=sleep_fn,
+            )
+
+    try:
+        if _looks_like_html_or_xml(tmp_path):
+            raise AppError(
+                ErrorCode.CV_INGEST_001,
+                f"Downloaded Drive payload is an HTML/XML error page for file_id={file_id}",
+            )
+        probe_video(tmp_path, timeout_sec=probe_timeout_sec)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     tmp_path.replace(dest_path)
     return dest_path
 
 
-def probe_video(path: Path) -> VideoProbeInfo:
+def probe_video(path: Path, *, timeout_sec: float = 120.0) -> VideoProbeInfo:
     """Inspect video stream width, height, FPS, duration, VFR, and rotation via ffprobe."""
     if not path.is_file():
         raise AppError(ErrorCode.CV_INGEST_001, f"Video file not found: {path}")
@@ -180,14 +265,33 @@ def probe_video(path: Path) -> VideoProbeInfo:
         "json",
         str(path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_sec)
+    except subprocess.TimeoutExpired as exc:
+        raise AppError(
+            ErrorCode.CV_INGEST_001,
+            f"ffprobe timed out after {timeout_sec}s for {path}",
+        ) from exc
+    except OSError as exc:
+        raise AppError(
+            ErrorCode.CV_INGEST_001,
+            f"Failed launching ffprobe for {path}: {scrub_secrets(exc)}",
+        ) from exc
+
     if proc.returncode != 0:
         raise AppError(
             ErrorCode.CV_INGEST_001,
             f"ffprobe failed for {path}: {scrub_secrets(proc.stderr)}",
         )
 
-    payload: dict[str, Any] = json.loads(proc.stdout or "{}")
+    try:
+        payload: dict[str, Any] = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise AppError(
+            ErrorCode.CV_INGEST_001,
+            f"Invalid ffprobe JSON output for {path}: {scrub_secrets(exc)}",
+        ) from exc
+
     streams = payload.get("streams") or []
     if not streams:
         raise AppError(ErrorCode.CV_INGEST_001, f"No video stream found in {path}")
@@ -195,6 +299,11 @@ def probe_video(path: Path) -> VideoProbeInfo:
 
     width = int(stream.get("width", 0))
     height = int(stream.get("height", 0))
+    if width <= 0 or height <= 0:
+        raise AppError(
+            ErrorCode.CV_INGEST_001,
+            f"Invalid video dimensions {width}x{height} in {path}",
+        )
     avg_fps = _parse_fraction(str(stream.get("avg_frame_rate", "0")))
     r_fps = _parse_fraction(str(stream.get("r_frame_rate", "0")))
     duration_raw = stream.get("duration") or payload.get("format", {}).get("duration") or 0.0
@@ -220,7 +329,9 @@ def probe_video(path: Path) -> VideoProbeInfo:
     )
 
 
-def _nearest_keyframe_drift_sec(path: Path, start_sec: float) -> float:
+def _nearest_keyframe_drift_sec(
+    path: Path, start_sec: float, *, timeout_sec: float = 120.0
+) -> float:
     """Return distance in seconds between start_sec and nearest preceding keyframe."""
     if start_sec <= 0.0:
         return 0.0
@@ -241,10 +352,16 @@ def _nearest_keyframe_drift_sec(path: Path, start_sec: float) -> float:
         "json",
         str(path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_sec)
+    except (subprocess.TimeoutExpired, OSError):
+        return 999.0
     if proc.returncode != 0:
         return 999.0
-    frames = json.loads(proc.stdout or "{}").get("frames") or []
+    try:
+        frames = json.loads(proc.stdout or "{}").get("frames") or []
+    except json.JSONDecodeError:
+        return 999.0
     pts_list = []
     for frame in frames:
         raw_t = frame.get("best_effort_timestamp_time") or frame.get("pkt_pts_time")
@@ -270,9 +387,11 @@ def slice_clip(
     start_sec: float = 0.0,
     duration_sec: float = 60.0,
     force: bool = False,
+    timeout_sec: float = 600.0,
+    probe_timeout_sec: float = 120.0,
 ) -> ClipManifestItem:
-    """Slice a constant-FPS, video-only clip via ffmpeg and probe actual metadata."""
-    probe = probe_video(src_path)
+    """Slice a constant-FPS, video-only clip via ffmpeg atomically and probe metadata."""
+    probe = probe_video(src_path, timeout_sec=probe_timeout_sec)
     if start_sec >= probe.duration_sec > 0.0:
         raise AppError(
             ErrorCode.CV_INGEST_001,
@@ -281,8 +400,12 @@ def slice_clip(
 
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     if not dst_path.is_file() or dst_path.stat().st_size == 0 or force:
-        keyframe_drift = _nearest_keyframe_drift_sec(src_path, start_sec)
+        keyframe_drift = _nearest_keyframe_drift_sec(
+            src_path, start_sec, timeout_sec=probe_timeout_sec
+        )
         needs_reencode = probe.is_vfr or probe.rotation_deg != 0 or keyframe_drift > 2.0
+        part_path = dst_path.with_suffix(".part.mp4")
+        part_path.unlink(missing_ok=True)
 
         cmd = [
             "ffmpeg",
@@ -318,15 +441,40 @@ def slice_clip(
         else:
             cmd.extend(["-c:v", "copy"])
 
-        cmd.extend(["-movflags", "+faststart", str(dst_path)])
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
+        cmd.extend(["-movflags", "+faststart", str(part_path)])
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, check=False, timeout=timeout_sec
+            )
+        except subprocess.TimeoutExpired as exc:
+            part_path.unlink(missing_ok=True)
+            raise AppError(
+                ErrorCode.CV_INGEST_001,
+                f"ffmpeg clip slice timed out after {timeout_sec}s for {src_path}",
+            ) from exc
+        except OSError as exc:
+            part_path.unlink(missing_ok=True)
+            raise AppError(
+                ErrorCode.CV_INGEST_001,
+                f"Failed launching ffmpeg for {src_path}: {scrub_secrets(exc)}",
+            ) from exc
+
+        if proc.returncode != 0 or not part_path.is_file() or part_path.stat().st_size == 0:
+            part_path.unlink(missing_ok=True)
             raise AppError(
                 ErrorCode.CV_INGEST_001,
                 f"ffmpeg clip slice failed for {src_path}: {scrub_secrets(proc.stderr)}",
             )
 
-    out_probe = probe_video(dst_path)
+        try:
+            out_probe = probe_video(part_path, timeout_sec=probe_timeout_sec)
+        except Exception:
+            part_path.unlink(missing_ok=True)
+            raise
+        part_path.replace(dst_path)
+    else:
+        out_probe = probe_video(dst_path, timeout_sec=probe_timeout_sec)
+
     actual_dur = out_probe.duration_sec if out_probe.duration_sec > 0.0 else duration_sec
     return ClipManifestItem(
         clip_id=clip_id,

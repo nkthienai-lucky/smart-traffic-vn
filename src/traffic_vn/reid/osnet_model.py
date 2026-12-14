@@ -117,11 +117,27 @@ class _OSBlock(nn.Module):
 class _GeMPool(nn.Module):
     """Generalized Mean Pooling exported cleanly via pow/mean (ONNX & TRT friendly)."""
 
-    def __init__(self, p: float = 3.0) -> None:
+    def __init__(
+        self,
+        p: float = 3.0,
+        *,
+        learnable: bool = True,
+        min_p: float = 1.0,
+        max_p: float = 10.0,
+    ) -> None:
         super().__init__()
-        self.p = float(p)
+        self._min_p = float(min_p)
+        self._max_p = float(max_p)
+        self.p: nn.Parameter | float
+        if learnable:
+            self.p = nn.Parameter(torch.full((1,), float(p), dtype=torch.float32))
+        else:
+            self.p = float(p)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if isinstance(self.p, nn.Parameter):
+            p_val = self.p.clamp(min=self._min_p, max=self._max_p)
+            return x.clamp(min=1e-6).pow(p_val).mean(dim=(2, 3)).pow(1.0 / p_val)
         return x.clamp(min=1e-6).pow(self.p).mean(dim=(2, 3)).pow(1.0 / self.p)
 
 
@@ -134,7 +150,14 @@ class OSNetAinDualPart(nn.Module):
       - [384:512] Lower strip 44..100% (fairing / bumper / wheels, weight sqrt(0.25))
     """
 
-    def __init__(self, num_classes: int = 1, feat_dim: int = 256) -> None:
+    def __init__(
+        self,
+        num_classes: int = 1,
+        feat_dim: int = 256,
+        *,
+        learnable_gem: bool = True,
+        gem_p: float = 3.0,
+    ) -> None:
         super().__init__()
         self.conv1 = _ConvBlock(3, 48, k=7, stride=2, padding=3, use_in=True)
         self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
@@ -160,7 +183,7 @@ class OSNetAinDualPart(nn.Module):
             _ConvBlock(384, feat_dim, k=1, stride=1, padding=0),
         )
 
-        self.gem = _GeMPool(p=3.0)
+        self.gem = _GeMPool(p=gem_p, learnable=learnable_gem)
         self.proj_glob = nn.Linear(feat_dim, 256, bias=False)
         self.bn_glob = nn.BatchNorm1d(256)
         self.proj_upper = nn.Linear(feat_dim, 128, bias=False)
@@ -212,6 +235,14 @@ class OSNetAinDualPart(nn.Module):
         logits = self.classifier(emb)
         attr_logits = self.attr_head(f_glob)
         return emb, f_glob, f_upper, f_lower, logits, attr_logits
+
+
+def extract_tta_hflip_embeddings(model: nn.Module, batch_tensor: torch.Tensor) -> torch.Tensor:
+    """Extract L2-normalized embeddings averaging original and horizontally flipped views."""
+    with torch.no_grad():
+        emb_orig = F.normalize(model(batch_tensor), p=2, dim=1)
+        emb_flip = F.normalize(model(torch.flip(batch_tensor, dims=[3])), p=2, dim=1)
+        return F.normalize(0.5 * (emb_orig + emb_flip), p=2, dim=1)
 
 
 def count_model_parameters(model: nn.Module) -> int:

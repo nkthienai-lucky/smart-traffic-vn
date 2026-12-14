@@ -5,33 +5,51 @@ from __future__ import annotations
 import contextlib
 import json
 import random
+import re
 import subprocess
 import time
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
 import onnx
-import onnxslim
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
-from ops.export_nano import build_trt_engine, export_openvino_ir
 from traffic_vn.detectors.budget import check_nano_budget, count_onnx_params
 from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
+from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.reid.embedder import (
     NanoReIDEmbedder,
     detect_embedding_collapse,
     prepare_reid_batch_nchw,
 )
-from traffic_vn.reid.osnet_model import OSNetAinDualPart, count_model_parameters
 from traffic_vn.runtime.backends import create_tensor_runner
 from traffic_vn.runtime.ingest import create_video_source
 from traffic_vn.schemas import PerspectiveTrackerConfig
 from traffic_vn.tracking.perspective_tracker import PerspectiveCBIoUTracker
+
+if TYPE_CHECKING:
+    import onnxslim
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    from traffic_vn.reid.osnet_model import OSNetAinDualPart
+else:
+    try:
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+    except ImportError:  # pragma: no cover - CPU-only env without torch extra
+        torch = None
+        nn = None
+        F = None
+    try:
+        import onnxslim
+    except ImportError:  # pragma: no cover - CPU-only env without gpu extra
+        onnxslim = None
 
 _TRAIN_CLIPS: tuple[Path, ...] = (
     Path("data/prepared/vn_clips/vid1908_100801_train_01.mp4"),
@@ -39,9 +57,132 @@ _TRAIN_CLIPS: tuple[Path, ...] = (
     Path("data/prepared/vn_clips/vid2107_101121_train_01.mp4"),
     Path("data/prepared/vn_clips/vid2107_101121_train_02.mp4"),
 )
+_VAL_CLIPS: tuple[Path, ...] = (
+    Path("data/prepared/vn_clips/vid1908_img0578_val_01.mp4"),
+    Path("data/prepared/vn_clips/vid2107_105650_val_01.mp4"),
+)
+_TRAIN_SESSION_IDS: frozenset[str] = frozenset({"vid1908_100801", "vid2107_101121"})
+_VAL_SESSION_IDS: frozenset[str] = frozenset({"vid1908_img0578", "vid2107_105650"})
+_TEST_SESSION_IDS: frozenset[str] = frozenset({"vid1908_img0577", "vid2107_113031"})
+_SESSION_SUFFIX_RE = re.compile(r"_(?:train|val|test)_\d+$")
+
 _TRAIN_DET_DATASET = Path("data/prepared/vn_vehicle_v2")
 _TEACHER_ONNX = Path("../edge-mtmc-tracker/models/resnet34_veri776.onnx")
 _CACHE_DIR = Path("runs/reid_train_cache")
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+
+
+def _require_torch() -> Any:
+    if torch is None:
+        raise AppError(
+            ErrorCode.CV_MODEL_001,
+            "PyTorch is required for Re-ID training/evaluation (install gpu extra)",
+        )
+    return torch
+
+
+def extract_session_id(clip_or_track_key: str | Path) -> str:
+    """Extract canonical session/camera identifier from a clip path, stem, or tracklet key."""
+    if isinstance(clip_or_track_key, Path):
+        stem = clip_or_track_key.stem
+    else:
+        head = clip_or_track_key.split("|", 1)[0].split(":", 1)[0]
+        stem = Path(head).stem
+    return _SESSION_SUFFIX_RE.sub("", stem)
+
+
+def extract_clip_and_identity(track_key: str) -> tuple[str, str]:
+    """Parse `(clip_or_cam, identity_id)` from `cam|identity` or `clip:tid:cls` tracklet keys."""
+    if "|" in track_key:
+        cam, ident = track_key.split("|", 1)
+        return cam, ident
+    clip = track_key.split(":", 1)[0]
+    return clip, track_key
+
+
+def split_tracklets_cross_session(
+    train_track_map: dict[str, list[np.ndarray]],
+    val_track_map: dict[str, list[np.ndarray]] | None = None,
+    *,
+    val_sessions: Collection[str] = _VAL_SESSION_IDS,
+    test_sessions: Collection[str] = _TEST_SESSION_IDS,
+) -> tuple[dict[str, list[np.ndarray]], dict[str, list[np.ndarray]]]:
+    """Enforce strict session/camera disjointness across train, val, and held-out test splits."""
+    val_sess_set = frozenset(val_sessions)
+    test_sess_set = frozenset(test_sessions)
+
+    if val_track_map is not None:
+        train_out = {
+            k: v
+            for k, v in train_track_map.items()
+            if extract_session_id(k) not in val_sess_set
+            and extract_session_id(k) not in test_sess_set
+        }
+        val_out = {
+            k: v for k, v in val_track_map.items() if extract_session_id(k) not in test_sess_set
+        }
+    else:
+        train_out = {}
+        val_out = {}
+        for k, v in train_track_map.items():
+            sess = extract_session_id(k)
+            if sess in test_sess_set:
+                continue
+            if sess in val_sess_set:
+                val_out[k] = v
+            else:
+                train_out[k] = v
+
+    train_sessions = {extract_session_id(k) for k in train_out}
+    val_sessions_used = {extract_session_id(k) for k in val_out}
+    if not train_sessions.isdisjoint(val_sessions_used):
+        overlap = sorted(train_sessions & val_sessions_used)
+        raise AppError(
+            ErrorCode.CV_DATA_001,
+            f"Cross-session Re-ID split violation: train/val overlap {overlap}",
+        )
+    if not train_sessions.isdisjoint(test_sess_set) or not val_sessions_used.isdisjoint(
+        test_sess_set
+    ):
+        raise AppError(ErrorCode.CV_DATA_001, "Test session leaked into Re-ID train/val split")
+    if not train_out or not val_out:
+        raise AppError(
+            ErrorCode.CV_DATA_001,
+            f"Empty cross-session Re-ID split (train={len(train_out)}, val={len(val_out)})",
+        )
+    return train_out, val_out
+
+
+def is_excluded_rkd_image(
+    img_path: Path,
+    excluded_sessions: Collection[str] = _VAL_SESSION_IDS | _TEST_SESSION_IDS,
+) -> bool:
+    """Return True if an image path belongs to any held-out val/test session or split."""
+    if img_path.parent.name.lower() in {"val", "test"}:
+        return True
+    stem_low = img_path.stem.lower()
+    if "_val_" in stem_low or "_test_" in stem_low:
+        return True
+    return any(sess.lower() in stem_low for sess in excluded_sessions if sess)
+
+
+def _prepare_teacher_batch_nchw(
+    crops_bgr: Sequence[np.ndarray] | np.ndarray,
+    *,
+    size_wh: tuple[int, int] = (256, 256),
+) -> np.ndarray:
+    """Convert BGR crops to RGB ImageNet-normalized NCHW float32 tensor for ResNet34 teacher."""
+    n = len(crops_bgr)
+    w_t, h_t = int(size_wh[0]), int(size_wh[1])
+    if n == 0:
+        return np.empty((0, 3, h_t, w_t), dtype=np.float32)
+    batch_rgb = np.empty((n, 3, h_t, w_t), dtype=np.float32)
+    for j, im in enumerate(crops_bgr):
+        res_bgr = cv2.resize(im, (w_t, h_t), interpolation=cv2.INTER_LINEAR)
+        res_rgb = res_bgr[:, :, ::-1]
+        batch_rgb[j] = res_rgb.transpose(2, 0, 1).astype(np.float32) / 255.0
+    return np.ascontiguousarray((batch_rgb - _IMAGENET_MEAN) / _IMAGENET_STD, dtype=np.float32)
 
 
 def _git_sha() -> str:
@@ -51,14 +192,15 @@ def _git_sha() -> str:
         return "unknown"
 
 
-def _extract_vn_train_tracklets(
+def _extract_vn_tracklets(
     vehicle_engine: Path,
     *,
+    clips: Sequence[Path],
     cache_path: Path,
     frame_step: int = 2,
     max_crops_per_track: int = 10,
 ) -> dict[str, list[np.ndarray]]:
-    """Collect pose-diverse tracklet crops strictly from the 4 VN train clips."""
+    """Collect pose-diverse tracklet crops strictly from the specified VN clips."""
     if cache_path.is_file():
         loaded = np.load(cache_path, allow_pickle=False)
         keys = loaded["keys"].tolist()
@@ -84,7 +226,7 @@ def _extract_vn_train_tracklets(
     det.warmup(2)
 
     raw_tracks: dict[str, list[tuple[int, np.ndarray]]] = {}
-    for clip in _TRAIN_CLIPS:
+    for clip in clips:
         if not clip.is_file():
             continue
         src = create_video_source(clip, ingest_kind="opencv", target_width=1280, target_height=720)
@@ -138,20 +280,58 @@ def _extract_vn_train_tracklets(
     return selected
 
 
+def _extract_vn_train_tracklets(
+    vehicle_engine: Path,
+    *,
+    cache_path: Path,
+    frame_step: int = 2,
+    max_crops_per_track: int = 10,
+) -> dict[str, list[np.ndarray]]:
+    """Collect pose-diverse tracklet crops strictly from the 4 VN train clips."""
+    return _extract_vn_tracklets(
+        vehicle_engine,
+        clips=_TRAIN_CLIPS,
+        cache_path=cache_path,
+        frame_step=frame_step,
+        max_crops_per_track=max_crops_per_track,
+    )
+
+
 def _extract_rkd_teacher_cache(
     *,
     cache_path: Path,
+    dataset_dir: Path = _TRAIN_DET_DATASET,
+    teacher_onnx: Path = _TEACHER_ONNX,
+    use_kd: bool = True,
+    excluded_sessions: Collection[str] = _VAL_SESSION_IDS | _TEST_SESSION_IDS,
     max_samples: int = 6000,
     seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Sample diverse train crops from vn_vehicle_v2/images/train and precompute ResNet34 KD."""
+    """Sample train-only crops (excluding val/test sessions) and precompute RGB ResNet34 KD."""
+    if not use_kd:
+        return np.empty((0, 256, 192, 3), dtype=np.uint8), np.empty((0, 512), dtype=np.float32)
+
+    if not teacher_onnx.is_file():
+        raise AppError(
+            ErrorCode.CV_MODEL_001,
+            f"Teacher Re-ID ONNX model not found for use_kd=True: {teacher_onnx}",
+        )
+
     if cache_path.is_file():
         loaded = np.load(cache_path, allow_pickle=False)
-        return loaded["crops"], loaded["teacher_embs"]
+        rgb_ok = "rgb_norm" in loaded and int(loaded["rgb_norm"]) == 1
+        if rgb_ok and "crops" in loaded and "teacher_embs" in loaded:
+            embs = loaded["teacher_embs"]
+            if len(embs) > 0 and bool(np.any(embs != 0.0)):
+                return loaded["crops"], embs
 
-    img_dir = _TRAIN_DET_DATASET / "images" / "train"
-    lbl_dir = _TRAIN_DET_DATASET / "labels" / "train"
-    img_paths = sorted(img_dir.glob("*.jpg")) + sorted(img_dir.glob("*.png"))
+    img_dir = dataset_dir / "images" / "train"
+    lbl_dir = dataset_dir / "labels" / "train"
+    img_paths = [
+        p
+        for p in sorted(img_dir.glob("*.jpg")) + sorted(img_dir.glob("*.png"))
+        if not is_excluded_rkd_image(p, excluded_sessions)
+    ]
     rng = random.Random(seed)
     rng.shuffle(img_paths)
 
@@ -191,37 +371,40 @@ def _extract_rkd_teacher_cache(
             if taken >= 3 or len(crops) >= max_samples:
                 break
 
-    crops_arr = np.stack(crops, axis=0).astype(np.uint8)
-    teacher_embs = np.zeros((len(crops_arr), 512), dtype=np.float32)
-
-    if _TEACHER_ONNX.is_file():
-        import onnxruntime as ort
-
-        preload = getattr(ort, "preload_dlls", None)
-        if callable(preload):
-            with contextlib.suppress(Exception):
-                preload()
-        sess = ort.InferenceSession(
-            str(_TEACHER_ONNX),
-            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+    if not crops:
+        raise AppError(
+            ErrorCode.CV_DATA_001,
+            f"No eligible train crops extracted for RKD teacher cache from {img_dir}",
         )
-        in_name = sess.get_inputs()[0].name
-        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
-        std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
-        for i in range(0, len(crops_arr), 64):
-            chunk = crops_arr[i : i + 64]
-            # Meta to_rgb=false (BGR ImageNet) at 256x256
-            batch_bgr = np.empty((len(chunk), 3, 256, 256), dtype=np.float32)
-            for j, im in enumerate(chunk):
-                res = cv2.resize(im, (256, 256), interpolation=cv2.INTER_LINEAR)
-                batch_bgr[j] = res.transpose(2, 0, 1).astype(np.float32) / 255.0
-            normed = np.ascontiguousarray((batch_bgr - mean) / std, dtype=np.float32)
-            out = sess.run(None, {in_name: normed})[0]
-            norms = np.maximum(1e-12, np.linalg.norm(out, axis=1, keepdims=True))
-            teacher_embs[i : i + len(chunk)] = (out / norms).astype(np.float32)
+
+    crops_arr = np.stack(crops, axis=0).astype(np.uint8)
+    teacher_embs = np.empty((len(crops_arr), 512), dtype=np.float32)
+
+    import onnxruntime as ort
+
+    preload = getattr(ort, "preload_dlls", None)
+    if callable(preload):
+        with contextlib.suppress(Exception):
+            preload()
+    sess = ort.InferenceSession(
+        str(teacher_onnx),
+        providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+    in_name = sess.get_inputs()[0].name
+    for i in range(0, len(crops_arr), 64):
+        chunk = crops_arr[i : i + 64]
+        normed = _prepare_teacher_batch_nchw(chunk, size_wh=(256, 256))
+        out = sess.run(None, {in_name: normed})[0]
+        norms = np.maximum(1e-12, np.linalg.norm(out, axis=1, keepdims=True))
+        teacher_embs[i : i + len(chunk)] = (out / norms).astype(np.float32)
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(cache_path, crops=crops_arr, teacher_embs=teacher_embs)
+    np.savez_compressed(
+        cache_path,
+        crops=crops_arr,
+        teacher_embs=teacher_embs,
+        rgb_norm=np.array(1, dtype=np.int32),
+    )
     return crops_arr, teacher_embs
 
 
@@ -247,22 +430,30 @@ def _batch_hard_soft_triplet(emb: torch.Tensor, labels: torch.Tensor) -> torch.T
     return loss
 
 
-def _augment_gpu_batch(x_bchw: torch.Tensor, *, erase_p: float = 0.45) -> torch.Tensor:
+def _augment_gpu_batch(
+    x_bchw: torch.Tensor,
+    *,
+    erase_p: float = 0.45,
+    py_rng: random.Random | None = None,
+    torch_gen: torch.Generator | None = None,
+) -> torch.Tensor:
     """Fast sync-free GPU augmentations matching day/night/rain/occlusion VN edge distortions."""
+    th = _require_torch()
     b, _, h, w = x_bchw.shape
-    flip_mask = torch.rand(b, 1, 1, 1, device=x_bchw.device) < 0.5
-    x_bchw = torch.where(flip_mask, torch.flip(x_bchw, dims=[3]), x_bchw)
-    gain = 1.0 + (torch.rand(b, 1, 1, 1, device=x_bchw.device) - 0.5) * 0.45
-    bias = (torch.rand(b, 3, 1, 1, device=x_bchw.device) - 0.5) * 0.25
+    flip_mask = th.rand((b, 1, 1, 1), device=x_bchw.device, generator=torch_gen) < 0.5
+    x_bchw = th.where(flip_mask, th.flip(x_bchw, dims=[3]), x_bchw)
+    gain = 1.0 + (th.rand((b, 1, 1, 1), device=x_bchw.device, generator=torch_gen) - 0.5) * 0.45
+    bias = (th.rand((b, 3, 1, 1), device=x_bchw.device, generator=torch_gen) - 0.5) * 0.25
     x_bchw = x_bchw * gain + bias
-    # CPU-side RNG avoids GPU synchronization while still randomizing occlusion rectangles.
+    # Seeded CPU-side RNG avoids GPU synchronization while keeping occlusion deterministic.
+    rng_local = py_rng if py_rng is not None else random
     if erase_p > 0.0:
         for i in range(b):
-            if random.random() < erase_p:
-                eh = int(h * random.uniform(0.10, 0.35))
-                ew = int(w * random.uniform(0.15, 0.45))
-                ey = random.randint(0, max(0, h - eh))
-                ex = random.randint(0, max(0, w - ew))
+            if rng_local.random() < erase_p:
+                eh = int(h * rng_local.uniform(0.10, 0.35))
+                ew = int(w * rng_local.uniform(0.15, 0.45))
+                ey = rng_local.randint(0, max(0, h - eh))
+                ex = rng_local.randint(0, max(0, w - ew))
                 x_bchw[i, :, ey : ey + eh, ex : ex + ew] = 0.0
     return x_bchw
 
@@ -271,34 +462,113 @@ def _eval_reid_rank1_margin(
     model: OSNetAinDualPart,
     val_tracks: dict[str, list[np.ndarray]],
     device: torch.device,
+    *,
+    gallery_tracks: dict[str, list[np.ndarray]] | None = None,
 ) -> tuple[float, float, bool]:
+    """Evaluate cross-clip / cross-camera gallery vs query Rank-1 and pos-neg cosine margin."""
+    th = _require_torch()
     model.eval()
     query_embs: list[np.ndarray] = []
     query_ids: list[str] = []
+    query_clips: list[str] = []
     gal_embs: list[np.ndarray] = []
     gal_ids: list[str] = []
-    with torch.no_grad():
-        for tid, crops in sorted(val_tracks.items()):
-            mid = max(1, len(crops) // 2)
-            q_batch = torch.from_numpy(prepare_reid_batch_nchw(crops[:mid])).to(device)
-            g_batch = torch.from_numpy(prepare_reid_batch_nchw(crops[mid:])).to(device)
-            q_vec = F.normalize(model(q_batch).mean(dim=0, keepdim=True), p=2, dim=1)
-            g_vec = F.normalize(model(g_batch).mean(dim=0, keepdim=True), p=2, dim=1)
-            query_embs.append(q_vec[0].cpu().numpy())
-            gal_embs.append(g_vec[0].cpu().numpy())
-            query_ids.append(tid)
-            gal_ids.append(tid)
+    gal_clips: list[str] = []
+
+    with th.no_grad():
+        if gallery_tracks is not None:
+            for key, crops in sorted(val_tracks.items()):
+                clip, ident = extract_clip_and_identity(key)
+                q_batch = th.from_numpy(prepare_reid_batch_nchw(crops)).to(device)
+                q_vec = F.normalize(model(q_batch).mean(dim=0, keepdim=True), p=2, dim=1)
+                query_embs.append(q_vec[0].cpu().numpy())
+                query_ids.append(ident)
+                query_clips.append(clip)
+            for key, crops in sorted(gallery_tracks.items()):
+                clip, ident = extract_clip_and_identity(key)
+                g_batch = th.from_numpy(prepare_reid_batch_nchw(crops)).to(device)
+                g_vec = F.normalize(model(g_batch).mean(dim=0, keepdim=True), p=2, dim=1)
+                gal_embs.append(g_vec[0].cpu().numpy())
+                gal_ids.append(ident)
+                gal_clips.append(clip)
+        else:
+            parsed = [
+                (key, *extract_clip_and_identity(key), crops)
+                for key, crops in sorted(val_tracks.items())
+            ]
+            clips_by_id: dict[str, set[str]] = {}
+            for _, clip, ident, _ in parsed:
+                clips_by_id.setdefault(ident, set()).add(clip)
+            has_cross_clip_ids = any(len(cs) >= 2 for cs in clips_by_id.values())
+
+            if has_cross_clip_ids:
+                # Cross-camera / cross-clip retrieval: exclude same-clip same-identity matches.
+                for _, clip, ident, crops in parsed:
+                    batch = th.from_numpy(prepare_reid_batch_nchw(crops)).to(device)
+                    vec = (
+                        F.normalize(model(batch).mean(dim=0, keepdim=True), p=2, dim=1)[0]
+                        .cpu()
+                        .numpy()
+                    )
+                    gal_embs.append(vec)
+                    gal_ids.append(ident)
+                    gal_clips.append(clip)
+                    if len(clips_by_id[ident]) >= 2:
+                        query_embs.append(vec)
+                        query_ids.append(ident)
+                        query_clips.append(clip)
+            else:
+                # Held-out multi-session val clips without shared GT IDs: pool all clips as gallery.
+                for key, clip, _ident, crops in parsed:
+                    mid = max(1, len(crops) // 2)
+                    q_batch = th.from_numpy(prepare_reid_batch_nchw(crops[:mid])).to(device)
+                    g_batch = th.from_numpy(prepare_reid_batch_nchw(crops[mid:])).to(device)
+                    q_vec = F.normalize(model(q_batch).mean(dim=0, keepdim=True), p=2, dim=1)
+                    g_vec = F.normalize(model(g_batch).mean(dim=0, keepdim=True), p=2, dim=1)
+                    query_embs.append(q_vec[0].cpu().numpy())
+                    gal_embs.append(g_vec[0].cpu().numpy())
+                    query_ids.append(key)
+                    gal_ids.append(key)
+                    query_clips.append(f"{clip}#q")
+                    gal_clips.append(f"{clip}#g")
+
+    if not query_embs or not gal_embs:
+        raise AppError(ErrorCode.CV_DATA_001, "Empty query or gallery embeddings in Re-ID eval")
 
     q_mat = np.stack(query_embs, axis=0)
     g_mat = np.stack(gal_embs, axis=0)
     sim = q_mat @ g_mat.T
-    top1_hits = sum(
-        1 for i in range(len(query_ids)) if gal_ids[int(np.argmax(sim[i]))] == query_ids[i]
+
+    q_id_arr = np.asarray(query_ids)
+    g_id_arr = np.asarray(gal_ids)
+    q_clip_arr = np.asarray(query_clips)
+    g_clip_arr = np.asarray(gal_clips)
+
+    same_id = q_id_arr[:, None] == g_id_arr[None, :]
+    same_clip = q_clip_arr[:, None] == g_clip_arr[None, :]
+    valid_mask = ~(same_id & same_clip)
+    pos_mask = same_id & valid_mask
+    neg_mask = (~same_id) & valid_mask
+
+    masked_sim = np.where(valid_mask, sim, -np.inf)
+    top1_hits = 0
+    valid_queries = 0
+    for i in range(len(query_ids)):
+        if not np.any(pos_mask[i]):
+            continue
+        valid_queries += 1
+        best_j = int(np.argmax(masked_sim[i]))
+        if gal_ids[best_j] == query_ids[i]:
+            top1_hits += 1
+
+    rank1 = top1_hits / float(max(1, valid_queries))
+    pos_vals = sim[pos_mask]
+    neg_vals = sim[neg_mask]
+    margin = (
+        float(np.mean(pos_vals) - np.mean(neg_vals))
+        if pos_vals.size > 0 and neg_vals.size > 0
+        else 0.0
     )
-    rank1 = top1_hits / float(max(1, len(query_ids)))
-    diag = np.diag(sim)
-    off = sim[~np.eye(len(query_ids), dtype=bool)]
-    margin = float(np.mean(diag) - np.mean(off)) if off.size > 0 else 0.0
     collapsed = detect_embedding_collapse(np.vstack([q_mat, g_mat]))
     return round(rank1, 4), round(margin, 4), collapsed
 
@@ -311,31 +581,55 @@ def train_and_export(
     out_engine: Path = Path("models/trt/osnet_ain_x0_5_vn.fp16.engine"),
     out_openvino: Path = Path("models/openvino/osnet_ain_x0_5_vn.xml"),
     out_report: Path = Path("eval/results/M9_reid_train_and_parity.json"),
+    teacher_onnx: Path = _TEACHER_ONNX,
+    use_kd: bool = True,
+    val_clips: tuple[Path, ...] = _VAL_CLIPS,
     epochs: int = 24,
     seed: int = 42,
 ) -> dict[str, Any]:
+    th = _require_torch()
+    if onnxslim is None:
+        raise AppError(ErrorCode.CV_MODEL_001, "onnxslim is required for Re-ID ONNX export")
+    from ops.export_nano import build_trt_engine, export_openvino_ir
+    from traffic_vn.reid.osnet_model import OSNetAinDualPart, count_model_parameters
+
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(seed)
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    th.manual_seed(seed)
+    if th.cuda.is_available():
+        th.cuda.manual_seed_all(seed)
+    th.backends.cudnn.benchmark = False
+    th.backends.cudnn.deterministic = True
+    device = th.device("cuda:0" if th.cuda.is_available() else "cpu")
     if device.type == "cuda":
-        torch.backends.cudnn.benchmark = True
-        torch.set_float32_matmul_precision("high")
+        th.set_float32_matmul_precision("high")
 
-    track_map = _extract_vn_train_tracklets(
+    raw_train_tracks = _extract_vn_train_tracklets(
         vehicle_engine, cache_path=_CACHE_DIR / "vn_train_tracklets.npz"
     )
-    all_tids = sorted(track_map)
+    raw_val_tracks = _extract_vn_tracklets(
+        vehicle_engine, clips=val_clips, cache_path=_CACHE_DIR / "vn_val_tracklets.npz"
+    )
+    train_tracks, val_tracks = split_tracklets_cross_session(
+        raw_train_tracks,
+        raw_val_tracks,
+        val_sessions=_VAL_SESSION_IDS,
+        test_sessions=_TEST_SESSION_IDS,
+    )
     rng = random.Random(seed)
-    shuffled_tids = list(all_tids)
-    rng.shuffle(shuffled_tids)
-    val_count = max(20, min(80, len(shuffled_tids) // 8))
-    val_tids = set(shuffled_tids[:val_count])
-    train_tids = [t for t in shuffled_tids[val_count:] if t not in val_tids]
-    val_tracks = {t: track_map[t] for t in sorted(val_tids)}
+    aug_py_rng = random.Random(seed + 17)
+    aug_torch_gen = th.Generator(device=device)
+    aug_torch_gen.manual_seed(seed + 31)
+
+    train_tids = sorted(train_tracks)
+    val_tids = sorted(val_tracks)
 
     rkd_crops, rkd_teacher = _extract_rkd_teacher_cache(
-        cache_path=_CACHE_DIR / "rkd_teacher_train.npz"
+        cache_path=_CACHE_DIR / "rkd_teacher_train.npz",
+        teacher_onnx=teacher_onnx,
+        use_kd=use_kd,
+        excluded_sessions=_VAL_SESSION_IDS | _TEST_SESSION_IDS,
+        seed=seed,
     )
 
     model = OSNetAinDualPart(num_classes=len(train_tids)).to(device)
@@ -343,23 +637,20 @@ def train_and_export(
     assert param_count <= 3_000_000, f"OSNet params {param_count} exceed 3.0M cap"
     kd_proj = nn.Linear(512, 512, bias=False).to(device)
 
-    opt = torch.optim.AdamW(
-        list(model.parameters()) + list(kd_proj.parameters()),
-        lr=1.2e-3,
-        weight_decay=5e-4,
-    )
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=5e-5)
+    train_params = list(model.parameters()) + (list(kd_proj.parameters()) if use_kd else [])
+    opt = th.optim.AdamW(train_params, lr=1.2e-3, weight_decay=5e-4)
+    sched = th.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=5e-5)
 
     p_k, k_k = 16, 4
     steps_per_epoch = max(25, min(50, len(train_tids) // p_k))
-    mean_t = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
-    std_t = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
+    mean_t = th.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
+    std_t = th.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
 
     # Pre-pack train & RKD crops into contiguous RGB NCHW uint8 buffers (0 per-step transpose)
     tid_ranges: list[list[int]] = []
     flat_pk_list: list[np.ndarray] = []
     for t in train_tids:
-        pool = track_map[t]
+        pool = train_tracks[t]
         start_i = len(flat_pk_list)
         flat_pk_list.extend(pool)
         tid_ranges.append(list(range(start_i, len(flat_pk_list))))
@@ -376,7 +667,7 @@ def train_and_export(
         flush=True,
     )
 
-    best_rank1 = -1.0
+    best_score: tuple[float, float] = (-1.0, float("-inf"))
     best_state: dict[str, Any] | None = None
     last_loss = 0.0
 
@@ -384,7 +675,7 @@ def train_and_export(
         t_ep = time.perf_counter()
         model.train()
         kd_proj.train()
-        ep_loss_sum = torch.zeros((), device=device)
+        ep_loss_sum = th.zeros((), device=device)
         for _step in range(steps_per_epoch):
             opt.zero_grad(set_to_none=True)
             chosen_idx = rng.sample(range(len(train_tids)), min(p_k, len(train_tids)))
@@ -395,16 +686,19 @@ def train_and_export(
                 pk_labels.extend([tid_idx] * k_k)
 
             x_pk = (
-                torch.from_numpy(pk_rgb_u8[pk_indices]).to(
-                    device, dtype=torch.float32, non_blocking=True
-                )
+                th.from_numpy(pk_rgb_u8[pk_indices]).to(device, dtype=th.float32, non_blocking=True)
                 / 255.0
             )
-            x_pk = _augment_gpu_batch((x_pk - mean_t) / std_t, erase_p=0.45)
-            y_pk = torch.tensor(pk_labels, dtype=torch.long, device=device)
+            x_pk = _augment_gpu_batch(
+                (x_pk - mean_t) / std_t,
+                erase_p=0.45,
+                py_rng=aug_py_rng,
+                torch_gen=aug_torch_gen,
+            )
+            y_pk = th.tensor(pk_labels, dtype=th.long, device=device)
 
             # Pass 1 (PK): separate forward+backward keeps only one autograd graph in VRAM.
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            with th.autocast("cuda", dtype=th.bfloat16, enabled=device.type == "cuda"):
                 emb_bf, fg_bf, fu_bf, fl_bf, logits_bf, _ = model.forward_train(x_pk)
             emb = emb_bf.float()
             fg = fg_bf.float()
@@ -424,21 +718,26 @@ def train_and_export(
             loss_pk = loss_id + loss_tri + loss_decorr
             loss_pk.backward()  # type: ignore[no-untyped-call, unused-ignore]
 
-            # Pass 2 (RKD + Cosine KD from ResNet34-VeRi776 on vn_vehicle_v2/images/train).
-            loss_kd = torch.zeros((), device=device)
-            if len(rkd_rgb_u8) >= 32:
+            # Pass 2 (RKD + Cosine KD from ResNet34-VeRi776 on train-only crops).
+            loss_kd = th.zeros((), device=device)
+            if use_kd and len(rkd_rgb_u8) >= 32:
                 kd_idx = rng.sample(range(len(rkd_rgb_u8)), min(64, len(rkd_rgb_u8)))
                 x_kd = (
-                    torch.from_numpy(rkd_rgb_u8[kd_idx]).to(
-                        device, dtype=torch.float32, non_blocking=True
+                    th.from_numpy(rkd_rgb_u8[kd_idx]).to(
+                        device, dtype=th.float32, non_blocking=True
                     )
                     / 255.0
                 )
-                x_kd = _augment_gpu_batch((x_kd - mean_t) / std_t, erase_p=0.25)
-                emb_t = torch.from_numpy(rkd_teacher[kd_idx]).to(
-                    device, dtype=torch.float32, non_blocking=True
+                x_kd = _augment_gpu_batch(
+                    (x_kd - mean_t) / std_t,
+                    erase_p=0.25,
+                    py_rng=aug_py_rng,
+                    torch_gen=aug_torch_gen,
                 )
-                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                emb_t = th.from_numpy(rkd_teacher[kd_idx]).to(
+                    device, dtype=th.float32, non_blocking=True
+                )
+                with th.autocast("cuda", dtype=th.bfloat16, enabled=device.type == "cuda"):
                     emb_s_bf = model(x_kd)
                     proj_s_raw = kd_proj(emb_s_bf)
                 emb_s = emb_s_bf.float()
@@ -463,8 +762,8 @@ def train_and_export(
                 f"val_r1={r1:.4f} margin={margin:.4f} col={col}",
                 flush=True,
             )
-            if not col and r1 >= best_rank1:
-                best_rank1 = r1
+            if not col and (r1, margin) > best_score:
+                best_score = (r1, margin)
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         elif (ep + 1) % 2 == 0:
             print(
@@ -479,17 +778,17 @@ def train_and_export(
     assert not val_collapsed, "Trained Re-ID model collapsed on held-out VN tracklets"
 
     out_pt.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"model": model.state_dict(), "param_count": param_count}, out_pt)
+    th.save({"model": model.state_dict(), "param_count": param_count}, out_pt)
 
     # Export dynamic ONNX + onnxslim
     model_cpu = OSNetAinDualPart(num_classes=len(train_tids)).eval()
     model_cpu.load_state_dict(model.state_dict())
     del model, kd_proj, opt
     if device.type == "cuda":
-        torch.cuda.empty_cache()
-    dummy = torch.randn(1, 3, 256, 192, dtype=torch.float32)
+        th.cuda.empty_cache()
+    dummy = th.randn(1, 3, 256, 192, dtype=th.float32)
     out_onnx.parent.mkdir(parents=True, exist_ok=True)
-    torch.onnx.export(
+    th.onnx.export(
         model_cpu,
         (dummy,),
         str(out_onnx),
@@ -519,10 +818,10 @@ def train_and_export(
     # CV_MODEL_004 Cosine Parity Verification across PyTorch, ONNX CUDA, TRT FP16, OpenVINO CPU
     test_crops = [val_tracks[t][0] for t in sorted(val_tracks)[:32]]
     if len(test_crops) < 32:
-        test_crops = (test_crops * 4)[:32]
+        test_crops = (test_crops * 32)[:32]
     x_np = prepare_reid_batch_nchw(test_crops)
-    with torch.no_grad():
-        pt_embs = model_cpu(torch.from_numpy(x_np)).numpy()
+    with th.no_grad():
+        pt_embs = model_cpu(th.from_numpy(x_np)).numpy()
 
     emb_onnx = NanoReIDEmbedder(out_onnx, backend="onnx_cpu", hard_cap=3_000_000)
     emb_trt = NanoReIDEmbedder(out_engine, backend="trt_fp16", hard_cap=3_000_000)

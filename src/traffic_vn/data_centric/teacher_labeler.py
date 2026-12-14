@@ -277,9 +277,16 @@ def label_mined_images(
             else:
                 empty_items.append((item, lbl_path))
 
-    max_empty = int(len(labeled_items) * config.max_empty_fraction)
-    kept_empty = empty_items[:max_empty]
-    dropped_empty = empty_items[max_empty:]
+    kept_empty: list[tuple[MinedFrameItem, Path]] = []
+    dropped_empty: list[tuple[MinedFrameItem, Path]] = []
+    for split_name in ("train", "val"):
+        split_labeled_cnt = sum(1 for item, _, _ in labeled_items if item.split == split_name)
+        split_empty = [
+            (item, lbl_path) for item, lbl_path in empty_items if item.split == split_name
+        ]
+        max_split_empty = int(split_labeled_cnt * config.max_empty_fraction)
+        kept_empty.extend(split_empty[:max_split_empty])
+        dropped_empty.extend(split_empty[max_split_empty:])
     rejected["excess_empty_frames"] += len(dropped_empty)
 
     kept_manifest: list[MinedFrameItem] = []
@@ -431,12 +438,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--weights", type=str, default="models/yolo11l.pt")
     parser.add_argument("--imgsz", type=int, default=1280)
     parser.add_argument("--vn-deep-out", type=Path, default=None)
+    parser.add_argument("--clips-dir", type=Path, default=Path("data/prepared/vn_clips"))
     parser.add_argument("--vn-frames-per-clip", type=int, default=450)
     parser.add_argument("--device", type=str, default="0")
     args = parser.parse_args(argv)
 
     if args.vn_deep_out is not None:
         summary = export_vn_deep_train(
+            clips_dir=args.clips_dir,
             out_dir=args.vn_deep_out,
             teacher_weights=args.weights,
             frames_per_clip=args.vn_frames_per_clip,

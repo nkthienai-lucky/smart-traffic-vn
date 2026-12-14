@@ -59,11 +59,26 @@ def test_download_drive_auto_fallback_on_gdown_none_and_rate_limit_backoff(
 
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         nonlocal calls
+        if cmd and Path(cmd[0]).name == "ffprobe":
+            probe_json = json.dumps(
+                {
+                    "streams": [
+                        {
+                            "codec_type": "video",
+                            "width": 160,
+                            "height": 120,
+                            "r_frame_rate": "15/1",
+                        }
+                    ],
+                    "format": {"duration": "2.0"},
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 0, probe_json, "")
         calls += 1
         out_path = Path(cmd[cmd.index("--out") + 1])
         if calls == 1:
             return subprocess.CompletedProcess(cmd, 1, "", "Error 403: RATE_LIMIT_EXCEEDED")
-        out_path.write_bytes(b"video-bytes")
+        out_path.write_bytes(b"ftypmp42-video-bytes")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -76,7 +91,7 @@ def test_download_drive_auto_fallback_on_gdown_none_and_rate_limit_backoff(
         sleep_fn=slept.append,
     )
     assert res == dest
-    assert dest.read_bytes() == b"video-bytes"
+    assert dest.read_bytes() == b"ftypmp42-video-bytes"
     assert calls == 2
     assert slept == [65.0]
 

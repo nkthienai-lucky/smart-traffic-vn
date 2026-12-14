@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -18,12 +19,56 @@ import cv2
 import numpy as np
 import yaml
 
+from traffic_vn.data_centric.hard_case_miner import _frame_phash
+from traffic_vn.data_centric.hash_utils import cross_hamming_match, hex_hashes_to_uint8
 from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES, COCO_TO_CANONICAL
 from traffic_vn.data_centric.teacher_labeler import load_teacher_yolo
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.schemas import ClipManifestItem
 
 _RARE_CLASS_IDS: frozenset[int] = frozenset({2, 3, 4})  # bus, truck, bicycle
+
+
+def agnostic_nms_boxes(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    labels: np.ndarray,
+    *,
+    iou_thr: float = 0.80,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Collapse overlapping cross-class WBF duplicates to the highest-confidence prediction."""
+    if len(boxes) <= 1:
+        return (
+            np.asarray(boxes, dtype=np.float32).reshape(-1, 4),
+            np.asarray(scores, dtype=np.float32).reshape(-1),
+            np.asarray(labels, dtype=np.int64).reshape(-1),
+        )
+    boxes_f = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+    scores_f = np.asarray(scores, dtype=np.float64).reshape(-1)
+    labels_i = np.asarray(labels, dtype=np.int64).reshape(-1)
+    order = np.argsort(-scores_f, kind="mergesort")
+    areas = np.maximum(0.0, boxes_f[:, 2] - boxes_f[:, 0]) * np.maximum(
+        0.0, boxes_f[:, 3] - boxes_f[:, 1]
+    )
+    keep: list[int] = []
+    for idx in order.tolist():
+        if keep:
+            kept_arr = boxes_f[keep]
+            ix1 = np.maximum(kept_arr[:, 0], boxes_f[idx, 0])
+            iy1 = np.maximum(kept_arr[:, 1], boxes_f[idx, 1])
+            ix2 = np.minimum(kept_arr[:, 2], boxes_f[idx, 2])
+            iy2 = np.minimum(kept_arr[:, 3], boxes_f[idx, 3])
+            inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+            union = np.maximum(1e-12, areas[keep] + areas[idx] - inter)
+            if float(np.max(inter / union)) >= iou_thr:
+                continue
+        keep.append(idx)
+    keep_arr = np.asarray(keep, dtype=np.int64)
+    return (
+        np.asarray(boxes_f[keep_arr], dtype=np.float32),
+        np.asarray(scores_f[keep_arr], dtype=np.float32),
+        labels_i[keep_arr],
+    )
 
 
 def wbf_fuse_boxes(
@@ -35,6 +80,7 @@ def wbf_fuse_boxes(
     iou_thr: float = 0.55,
     skip_box_thr: float = 0.20,
     conf_type: Literal["avg", "max"] = "avg",
+    post_nms_iou_thr: float | None = 0.80,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Weighted Boxes Fusion (pure NumPy) across heterogeneous teacher/TTA predictions.
 
@@ -150,6 +196,10 @@ def wbf_fuse_boxes(
     boxes_arr = np.asarray(out_boxes, dtype=np.float32)[order]
     scores_arr = np.asarray(out_scores, dtype=np.float32)[order]
     labels_arr = np.asarray(out_labels, dtype=np.int64)[order]
+    if post_nms_iou_thr is not None:
+        boxes_arr, scores_arr, labels_arr = agnostic_nms_boxes(
+            boxes_arr, scores_arr, labels_arr, iou_thr=post_nms_iou_thr
+        )
     return boxes_arr, scores_arr, labels_arr
 
 
@@ -306,13 +356,28 @@ def _predict_dual_teacher_wbf_batch(
     return batch_rows
 
 
+def _hash_image_sha_and_phash(img_path: Path) -> tuple[str, str]:
+    if not img_path.is_file():
+        raise AppError(ErrorCode.CV_DATA_001, f"Missing image during V3 leakage check: {img_path}")
+    sha = hashlib.sha256(img_path.read_bytes()).hexdigest()
+    im = cv2.imread(str(img_path))
+    if im is None:
+        raise AppError(
+            ErrorCode.CV_DATA_001, f"Unreadable image during V3 leakage check: {img_path}"
+        )
+    return sha, _frame_phash(im)
+
+
 def validate_v3_zero_leakage(
     train_relpaths: Sequence[str],
     *,
     val_image_names: Sequence[str],
     clips: Sequence[ClipManifestItem],
+    dataset_dir: Path | None = None,
+    val_dir: Path | None = None,
+    max_phash_dist: int = 4,
 ) -> None:
-    """Fail-closed check ensuring zero held-out val/test clip leakage into train lists."""
+    """Fail-closed check ensuring zero held-out val/test clip, SHA-256, or pHash leakage."""
     val_set = {Path(v).name for v in val_image_names}
     non_train_ids = {c.clip_id for c in clips if c.split != "train"}
     non_train_sessions = {c.session_id for c in clips if c.split != "train"}
@@ -327,6 +392,44 @@ def validate_v3_zero_leakage(
                     ErrorCode.CV_DATA_001,
                     f"Non-train clip identifier {blocked!r} leaked into train item {rel!r}",
                 )
+
+    if dataset_dir is None and val_dir is None:
+        return
+
+    base_dir = dataset_dir if dataset_dir is not None else Path(".")
+    eff_val_dir = val_dir if val_dir is not None else (base_dir / "images" / "val")
+    unique_val_paths = [eff_val_dir / Path(v).name for v in dict.fromkeys(val_image_names)]
+    unique_train_rels = list(dict.fromkeys(train_relpaths))
+    if not unique_val_paths or not unique_train_rels:
+        return
+
+    val_shas: set[str] = set()
+    val_phashes: list[str] = []
+    for vp in unique_val_paths:
+        v_sha, v_ph = _hash_image_sha_and_phash(vp)
+        val_shas.add(v_sha)
+        val_phashes.append(v_ph)
+    val_ph_arr = hex_hashes_to_uint8(val_phashes, num_bytes=8)
+
+    train_phashes: list[str] = []
+    for rel in unique_train_rels:
+        tp = base_dir / rel
+        t_sha, t_ph = _hash_image_sha_and_phash(tp)
+        if t_sha in val_shas:
+            raise AppError(
+                ErrorCode.CV_DATA_001,
+                f"SHA-256 leakage between V3 train and val: {rel}",
+            )
+        train_phashes.append(t_ph)
+
+    train_ph_arr = hex_hashes_to_uint8(train_phashes, num_bytes=8)
+    hit = cross_hamming_match(train_ph_arr, val_ph_arr, max_dist=max_phash_dist)
+    if hit is not None:
+        raise AppError(
+            ErrorCode.CV_DATA_001,
+            f"pHash leakage (dist<={max_phash_dist}) between V3 train and val: "
+            f"{unique_train_rels[hit]}",
+        )
 
 
 def _count_label_file(lbl_path: Path) -> Counter[int]:
@@ -354,9 +457,6 @@ def prepare_v3_dataset(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Build Dual-Teacher WBF + Rare-Class/Hard-Case V3 dataset with 2-stage curriculum lists."""
-    from traffic_vn.data_centric.hard_case_miner import _frame_phash
-    from traffic_vn.data_centric.hash_utils import cross_hamming_match, hex_hashes_to_uint8
-
     manifest_path = clips_dir / "manifest.json"
     if not manifest_path.is_file():
         raise AppError(ErrorCode.CV_DATA_001, f"Missing clips manifest: {manifest_path}")
@@ -580,8 +680,12 @@ def prepare_v3_dataset(
     )
 
     val_names = [p.name for p in val_src_imgs]
-    validate_v3_zero_leakage(train_stage1, val_image_names=val_names, clips=clips)
-    validate_v3_zero_leakage(train_stage2, val_image_names=val_names, clips=clips)
+    validate_v3_zero_leakage(
+        train_stage1, val_image_names=val_names, clips=clips, dataset_dir=out_dir
+    )
+    validate_v3_zero_leakage(
+        train_stage2, val_image_names=val_names, clips=clips, dataset_dir=out_dir
+    )
 
     (out_dir / "train_stage1.txt").write_text("\n".join(train_stage1) + "\n", encoding="utf-8")
     (out_dir / "train_stage2.txt").write_text("\n".join(train_stage2) + "\n", encoding="utf-8")
@@ -609,6 +713,7 @@ def prepare_v3_dataset(
             "yolo11l": {"weights": yolo11l_weights, "weight": 1.0},
             "wbf_iou_thr": 0.55,
             "wbf_skip_box_thr": 0.20,
+            "post_wbf_agnostic_nms_iou_thr": 0.80,
             "fused_conf_thr": 0.22,
         },
         "unique_images": {

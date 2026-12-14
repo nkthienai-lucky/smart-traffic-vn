@@ -8,6 +8,7 @@ import os
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -69,6 +70,10 @@ def train_lpd_detector(
     cfg: LpdTrainConfig,
     *,
     src_lpd_dir: Path = Path("data/prepared/lpd"),
+    degrees: float | None = None,
+    perspective: float | None = None,
+    cos_lr: bool | None = None,
+    close_mosaic: int | None = None,
 ) -> dict[str, object]:
     """Verify prepared LPD dataset on disk, fine-tune YOLO11n(-pose), and export ONNX."""
     from ultralytics.models import YOLO
@@ -82,6 +87,15 @@ def train_lpd_detector(
         if not dataset_yaml_path.is_file():
             raise AppError(ErrorCode.CV_DATA_001, f"Missing LPD dataset.yaml: {dataset_yaml_path}")
 
+    eff_degrees = float(getattr(cfg, "degrees", 15.0)) if degrees is None else float(degrees)
+    eff_perspective = (
+        float(getattr(cfg, "perspective", 0.0005)) if perspective is None else float(perspective)
+    )
+    eff_cos_lr = bool(getattr(cfg, "cos_lr", True)) if cos_lr is None else bool(cos_lr)
+    eff_close_mosaic = (
+        int(getattr(cfg, "close_mosaic", 10)) if close_mosaic is None else int(close_mosaic)
+    )
+
     project_dir = Path(cfg.project).resolve()
     base_weights = Path(cfg.base_weights)
     base_weights.parent.mkdir(parents=True, exist_ok=True)
@@ -93,6 +107,10 @@ def train_lpd_detector(
         batch=cfg.batch,
         amp=cfg.amp,
         lr0=cfg.lr0,
+        cos_lr=eff_cos_lr,
+        degrees=eff_degrees,
+        perspective=eff_perspective,
+        close_mosaic=eff_close_mosaic,
         seed=cfg.seed,
         device=cfg.device,
         workers=cfg.workers,
@@ -147,10 +165,28 @@ def train_lpd_detector(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fine-tune Nano 4-Corner LPD or Box Baseline.")
     parser.add_argument("--config", type=Path, default=Path("configs/train/lpd_pose_yolo11n.yaml"))
+    parser.add_argument("--degrees", type=float, default=None)
+    parser.add_argument("--perspective", type=float, default=None)
+    parser.add_argument("--cos-lr", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--close-mosaic", type=int, default=None)
     args = parser.parse_args(argv)
     raw = yaml.safe_load(args.config.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise AppError(ErrorCode.CV_DATA_001, f"Invalid LPD config YAML: {args.config}")
+    extra_train_kwargs: dict[str, Any] = {}
+    for key in ("degrees", "perspective", "cos_lr", "close_mosaic"):
+        if key in raw and key not in LpdTrainConfig.model_fields:
+            extra_train_kwargs[key] = raw.pop(key)
+    if args.degrees is not None:
+        extra_train_kwargs["degrees"] = float(args.degrees)
+    if args.perspective is not None:
+        extra_train_kwargs["perspective"] = float(args.perspective)
+    if args.cos_lr is not None:
+        extra_train_kwargs["cos_lr"] = bool(args.cos_lr)
+    if args.close_mosaic is not None:
+        extra_train_kwargs["close_mosaic"] = int(args.close_mosaic)
     cfg = LpdTrainConfig.model_validate(raw)
-    summary = train_lpd_detector(cfg)
+    summary = train_lpd_detector(cfg, **extra_train_kwargs)
     print(json.dumps(summary, indent=2))
     return 0
 

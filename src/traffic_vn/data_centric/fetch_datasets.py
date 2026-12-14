@@ -11,12 +11,46 @@ from typing import Any, Literal
 
 import yaml
 
-from traffic_vn.data_centric.drive_ingest import download_drive_file, slice_clip
+from traffic_vn.data_centric.drive_ingest import (
+    compute_file_sha256,
+    download_drive_file,
+    probe_video,
+    slice_clip,
+)
 from traffic_vn.data_centric.kaggle_ingest import download_kaggle_dataset
 from traffic_vn.data_centric.lpd_prepare import prepare_lpd_dataset
 from traffic_vn.data_centric.lpr_prepare import prepare_lpr_dataset
 from traffic_vn.data_centric.qa_gate import run_qa_gate
+from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import get_logger
+from traffic_vn.schemas import ClipManifestItem
+
+
+def _safe_child_path(base_dir: Path, *parts: str, single_segment: bool = False) -> Path:
+    """Resolve child path under base_dir and reject path traversal or empty segments."""
+    base_resolved = base_dir.resolve()
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned or "\x00" in cleaned:
+            raise AppError(ErrorCode.CV_DATA_001, f"Empty/invalid path component: {part!r}")
+        p = Path(cleaned)
+        if p.is_absolute() or ".." in p.parts:
+            raise AppError(
+                ErrorCode.CV_DATA_001,
+                f"Path traversal blocked in dataset config component: {part!r}",
+            )
+        if single_segment and (len(p.parts) != 1 or "/" in cleaned or "\\" in cleaned):
+            raise AppError(
+                ErrorCode.CV_DATA_001,
+                f"Path separator blocked in single-segment identifier: {part!r}",
+            )
+    candidate = base_dir.joinpath(*parts).resolve()
+    if not candidate.is_relative_to(base_resolved) or candidate == base_resolved:
+        raise AppError(
+            ErrorCode.CV_DATA_001,
+            f"Resolved path escapes {base_dir}: {parts!r}",
+        )
+    return candidate
 
 
 def _upsert_clip_manifest(
@@ -32,7 +66,10 @@ def _upsert_clip_manifest(
     for item in new_items:
         merged[str(item["clip_id"])] = item
     ordered = [merged[k] for k in sorted(merged)]
-    manifest_path.write_text(json.dumps(ordered, indent=2), encoding="utf-8")
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_manifest = manifest_path.with_suffix(".json.tmp")
+    tmp_manifest.write_text(json.dumps(ordered, indent=2), encoding="utf-8")
+    tmp_manifest.replace(manifest_path)
     return ordered
 
 
@@ -42,10 +79,11 @@ def _process_drive_clips(
     force: bool = False,
     download_mode: Literal["auto", "http", "gdrive"] = "auto",
     delete_raw_after_slice: bool = False,
+    clips_dir: Path = Path("data/prepared/vn_clips"),
+    raw_root_dir: Path = Path("data/raw/drive"),
 ) -> list[dict[str, Any]]:
     logger = get_logger("fetch_datasets")
     default_folder = str(drive_cfg.get("folder_name", "VID_2107"))
-    clips_dir = Path("data/prepared/vn_clips")
     clips_dir.mkdir(parents=True, exist_ok=True)
 
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -57,34 +95,59 @@ def _process_drive_clips(
         first = group_items[0]
         folder_name = str(first.get("source_folder", default_folder))
         src_name = str(first["source_filename"])
-        raw_video = Path("data/raw/drive") / folder_name / src_name
+        raw_video = _safe_child_path(raw_root_dir, folder_name, src_name)
+
+        clip_targets: list[tuple[dict[str, Any], str, Path]] = []
+        for item in group_items:
+            clip_id = str(item["clip_id"])
+            dst_clip = _safe_child_path(clips_dir, f"{clip_id}.mp4", single_segment=True)
+            clip_targets.append((item, clip_id, dst_clip))
 
         # Skip downloading if every target clip already exists and force is False
         all_clips_exist = all(
-            (clips_dir / f"{it['clip_id']}.mp4").is_file()
-            and (clips_dir / f"{it['clip_id']}.mp4").stat().st_size > 0
-            for it in group_items
+            dst_clip.is_file() and dst_clip.stat().st_size > 0 for _, _, dst_clip in clip_targets
         )
         if not all_clips_exist or force:
             logger.info(f"Downloading Drive video {src_name} ({file_id}) mode={download_mode}")
             download_drive_file(file_id, raw_video, force=force, download_mode=download_mode)
 
-        for item in group_items:
-            clip_id = str(item["clip_id"])
-            dst_clip = clips_dir / f"{clip_id}.mp4"
-            logger.info(f"Slicing clip {clip_id} -> {dst_clip}")
-            manifest_item = slice_clip(
-                raw_video,
-                dst_clip,
-                clip_id=clip_id,
-                source_folder=folder_name,
-                source_file_id=file_id,
-                session_id=str(item["session_id"]),
-                split=item["split"],
-                start_sec=float(item["start_sec"]),
-                duration_sec=float(item["duration_sec"]),
-                force=force,
-            )
+        for item, clip_id, dst_clip in clip_targets:
+            if all_clips_exist and not force:
+                logger.info(f"Probing existing clip {clip_id} -> {dst_clip}")
+                out_probe = probe_video(dst_clip)
+                actual_dur = (
+                    out_probe.duration_sec
+                    if out_probe.duration_sec > 0.0
+                    else float(item["duration_sec"])
+                )
+                manifest_item = ClipManifestItem(
+                    clip_id=clip_id,
+                    source_folder=folder_name,
+                    source_file_id=file_id,
+                    source_filename=src_name,
+                    session_id=str(item["session_id"]),
+                    split=item["split"],
+                    start_sec=float(item["start_sec"]),
+                    duration_sec=actual_dur,
+                    fps=out_probe.avg_fps if out_probe.avg_fps > 0.0 else 30.0,
+                    width=out_probe.width,
+                    height=out_probe.height,
+                    sha256=compute_file_sha256(dst_clip),
+                )
+            else:
+                logger.info(f"Slicing clip {clip_id} -> {dst_clip}")
+                manifest_item = slice_clip(
+                    raw_video,
+                    dst_clip,
+                    clip_id=clip_id,
+                    source_folder=folder_name,
+                    source_file_id=file_id,
+                    session_id=str(item["session_id"]),
+                    split=item["split"],
+                    start_sec=float(item["start_sec"]),
+                    duration_sec=float(item["duration_sec"]),
+                    force=force,
+                )
             new_manifest_items.append(manifest_item.model_dump(mode="json"))
 
         if delete_raw_after_slice and raw_video.is_file():

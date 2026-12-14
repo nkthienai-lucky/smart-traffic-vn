@@ -29,8 +29,8 @@ from traffic_vn.lpr.grammar import (
 from traffic_vn.schemas import DatasetAuditReport, LprCropSample, SplitName
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-_PHASH16_MAX_DIST = 4
-_DHASH16_MAX_DIST = 4
+_PHASH16_MAX_DIST = 14
+_DHASH16_MAX_DIST = 14
 
 
 def _git_sha() -> str:
@@ -139,7 +139,12 @@ def _compute_lpr_signatures(img_path: Path) -> tuple[str, str, str, float]:
     return sha, ph16, dh16, aspect
 
 
-def _cluster_lpr_records(records: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+def _cluster_lpr_records(
+    records: list[dict[str, Any]],
+    *,
+    max_phash16_dist: int = _PHASH16_MAX_DIST,
+    max_dhash16_dist: int = _DHASH16_MAX_DIST,
+) -> list[list[dict[str, Any]]]:
     n = len(records)
     parent = list(range(n))
 
@@ -169,7 +174,7 @@ def _cluster_lpr_records(records: list[dict[str, Any]]) -> list[list[dict[str, A
         end = min(n, start + chunk_size)
         ph_dist = _POPCOUNT_LUT[ph_arr[start:end, None, :] ^ ph_arr[None, start:, :]].sum(axis=2)
         dh_dist = _POPCOUNT_LUT[dh_arr[start:end, None, :] ^ dh_arr[None, start:, :]].sum(axis=2)
-        rows, cols = np.where((ph_dist <= _PHASH16_MAX_DIST) & (dh_dist <= _DHASH16_MAX_DIST))
+        rows, cols = np.where((ph_dist <= max_phash16_dist) & (dh_dist <= max_dhash16_dist))
         for r_idx, c_idx in zip(rows.tolist(), cols.tolist(), strict=True):
             i = start + r_idx
             j = start + c_idx
@@ -188,6 +193,8 @@ def prepare_lpr_dataset(
     *,
     val_ratio: float = 0.20,
     seed: int = 42,
+    max_phash16_dist: int = _PHASH16_MAX_DIST,
+    max_dhash16_dist: int = _DHASH16_MAX_DIST,
 ) -> DatasetAuditReport:
     """QA and multi-hash deduplicate VN LPR OCR crops without merging distinct plates."""
     if not raw_dir.is_dir():
@@ -229,7 +236,11 @@ def prepare_lpr_dataset(
     if not records:
         raise AppError(ErrorCode.CV_DATA_001, f"Zero valid LPR records in {raw_dir}")
 
-    clusters = _cluster_lpr_records(records)
+    clusters = _cluster_lpr_records(
+        records,
+        max_phash16_dist=max_phash16_dist,
+        max_dhash16_dist=max_dhash16_dist,
+    )
     label_conflicts: list[dict[str, Any]] = []
     dropped_duplicates: list[str] = []
     deduped_clusters: list[list[dict[str, Any]]] = []
@@ -273,19 +284,58 @@ def prepare_lpr_dataset(
                     dropped_duplicates.append(r["img_path"].name)
                     rejected["duplicate_drop"] += 1
     else:
+        # Group clusters by normalized plate text so multiple crops of the same plate
+        # are never split across train/val/test when source splits are absent.
+        test_plates: set[str] = {
+            str(cl[0]["plate_text_norm"])
+            for cl in deduped_clusters
+            if any(r["orig_split"] == "test" for r in cl)
+        }
+        by_plate: dict[str, list[list[dict[str, Any]]]] = defaultdict(list)
+        splittable_count = 0
+        for cluster in deduped_clusters:
+            plate_key = str(cluster[0]["plate_text_norm"])
+            if plate_key in test_plates:
+                winner = next(
+                    (r for r in cluster if r["orig_split"] == "test"),
+                    cluster[0],
+                )
+                winner["final_split"] = "test"
+                kept_records.append(winner)
+                for r in cluster:
+                    if r is not winner:
+                        dropped_duplicates.append(r["img_path"].name)
+                        rejected["duplicate_drop"] += 1
+            else:
+                by_plate[plate_key].append(cluster)
+                splittable_count += 1
+
+        plate_keys = sorted(by_plate.keys())
+        if len(plate_keys) < 2:
+            raise AppError(
+                ErrorCode.CV_DATA_001,
+                "Cannot create plate-grouped train/val split from fewer than 2 distinct plates",
+            )
         rng = random.Random(seed)
-        indices = list(range(len(deduped_clusters)))
-        rng.shuffle(indices)
-        val_count = max(1, round(len(deduped_clusters) * val_ratio))
-        val_set = set(indices[:val_count])
-        for idx, cluster in enumerate(deduped_clusters):
-            target_split: SplitName = "val" if idx in val_set else "train"
-            winner = cluster[0]
-            winner["final_split"] = target_split
-            kept_records.append(winner)
-            for r in cluster[1:]:
-                dropped_duplicates.append(r["img_path"].name)
-                rejected["duplicate_drop"] += 1
+        rng.shuffle(plate_keys)
+        val_target = max(1, round(splittable_count * val_ratio))
+        val_plates: set[str] = set()
+        val_assigned = 0
+        for pk in plate_keys[:-1]:
+            if val_assigned >= val_target:
+                break
+            val_plates.add(pk)
+            val_assigned += len(by_plate[pk])
+
+        for pk in sorted(by_plate):
+            target_split: SplitName = "val" if pk in val_plates else "train"
+            for cluster in by_plate[pk]:
+                winner = cluster[0]
+                winner["final_split"] = target_split
+                kept_records.append(winner)
+                for r in cluster[1:]:
+                    dropped_duplicates.append(r["img_path"].name)
+                    rejected["duplicate_drop"] += 1
 
     if prepared_dir.exists():
         shutil.rmtree(prepared_dir)

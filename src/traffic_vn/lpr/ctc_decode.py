@@ -254,14 +254,14 @@ def ctc_beam_decode_with_grammar(
 ) -> tuple[str, str, np.ndarray, float, bool]:
     """Decode logits with CTC prefix beam search and re-score top beams via VN grammar.
 
-    Returns `(raw_text, corrected_text, char_probs, mean_conf, is_valid_vn_regex)` for
-    the highest-scoring grammar-valid candidate (or top raw beam if none are valid).
+    Ranks candidates by a unified score ``log_prob + grammar_bonus * is_valid - 0.25 * edits``
+    and returns ``(raw_text, corrected_text, char_probs, mean_conf, is_valid_vn_regex)``.
     """
     beams = ctc_prefix_beam_search(logits, beam_width=beam_width)
     if not beams:
         return "", "", np.zeros((0, len(VN_OCR_ALPHABET)), dtype=np.float32), 0.0, False
 
-    best_rank: tuple[int, float] | None = None
+    best_score: float | None = None
     best_payload: tuple[str, str, np.ndarray, float, bool] | None = None
 
     for raw_text, log_prob, char_probs in beams:
@@ -271,9 +271,8 @@ def ctc_beam_decode_with_grammar(
             len(raw_text) - len(corrected_text)
         )
         score = float(log_prob) + (float(grammar_bonus) if is_valid else 0.0) - 0.25 * float(edits)
-        rank = (1 if is_valid else 0, score)
-        if best_rank is None or rank > best_rank:
-            best_rank = rank
+        if best_score is None or score > best_score:
+            best_score = score
             best_payload = (raw_text, corrected_text, char_probs, mean_conf, is_valid)
 
     assert best_payload is not None

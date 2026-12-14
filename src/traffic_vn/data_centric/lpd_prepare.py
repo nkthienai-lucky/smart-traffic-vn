@@ -23,7 +23,7 @@ from traffic_vn.schemas import DatasetAuditReport, PlateCornerSample, SplitName
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _DEFAULT_CLASS_MAP = {0: "LpD", 1: "LpV"}
-_PHASH_MAX_DIST = 2
+_PHASH_MAX_DIST = 4
 
 
 def _git_sha() -> str:
@@ -175,6 +175,7 @@ def prepare_lpd_dataset(
     *,
     val_ratio: float = 0.30,
     seed: int = 42,
+    max_phash_dist: int = _PHASH_MAX_DIST,
 ) -> DatasetAuditReport:
     """Normalize LPD polygons to 4 CW corners, deduplicate across splits, and export YOLO-Pose."""
     if not raw_dir.is_dir():
@@ -264,7 +265,7 @@ def prepare_lpd_dataset(
         raise AppError(ErrorCode.CV_DATA_001, f"Zero valid LPD samples after QA in {raw_dir}")
 
     has_val = any(rec["orig_split"] == "val" for rec in valid_records)
-    clusters = _cluster_samples(valid_records)
+    clusters = _cluster_samples(valid_records, phash_max_dist=max_phash_dist)
     assigned_records: list[dict[str, Any]] = []
 
     if has_val:
@@ -335,7 +336,17 @@ def prepare_lpd_dataset(
             phash=rec["phash"],
             sha256=rec["sha256"],
         )
-        manifest_items.append(sample.model_dump(mode="json"))
+        entry = sample.model_dump(mode="json")
+        entry["annotations"] = [
+            {
+                "cls_id": int(ann["cls_id"]),
+                "plate_class": ann["plate_class"],
+                "bbox_xywh_norm": list(ann["bbox"]),
+                "corners_norm": [list(pt) for pt in ann["corners"]],
+            }
+            for ann in rec["annotations"]
+        ]
+        manifest_items.append(entry)
         split_counts[final_split] += 1
 
     dataset_yaml: dict[str, Any] = {
