@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
@@ -224,7 +225,7 @@ def export_ocr_onnx(
     max_params: int = 2_000_000,
     arch: Literal["v1", "v2"] | None = None,
 ) -> Path:
-    """Export `NanoPlateCRNN` or `NanoPlateCRNNv2` as static `(1, 3, 40, 160)` FP32 ONNX."""
+    """Export `NanoPlateCRNN` or `NanoPlateCRNNv2` as dynamic-batch `(B, 3, H, W)` FP32 ONNX."""
     param_count = int(sum(p.numel() for p in model.parameters()))
     check_nano_budget(param_count, hard_cap=max_params)
 
@@ -236,15 +237,30 @@ def export_ocr_onnx(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(".onnx.tmp")
 
-    torch.onnx.export(
-        model_cpu,
-        (dummy,),
-        str(tmp_path),
-        input_names=["images"],
-        output_names=["logits"],
-        opset_version=opset,
-        dynamo=False,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=DeprecationWarning,
+            message=r".*(TorchScript|setup_onnx_logging|The feature will be removed).*",
+        )
+        warnings.filterwarnings(
+            "ignore",
+            category=UserWarning,
+            message=r".*(GRU|batch_size other than 1|torch\.onnx).*",
+        )
+        tracer_warn = getattr(torch.jit, "TracerWarning", None)
+        if isinstance(tracer_warn, type) and issubclass(tracer_warn, Warning):
+            warnings.filterwarnings("ignore", category=tracer_warn)
+        torch.onnx.export(
+            model_cpu,
+            (dummy,),
+            str(tmp_path),
+            input_names=["images"],
+            output_names=["logits"],
+            dynamic_axes={"images": {0: "batch"}, "logits": {0: "batch"}},
+            opset_version=opset,
+            dynamo=False,
+        )
     if simplify:
         try:
             import onnxslim

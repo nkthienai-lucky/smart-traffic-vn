@@ -7,10 +7,11 @@ import json
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import yaml
 
-from traffic_vn.data_centric.qa_gate import verify_vehicle_ft_dataset
+from traffic_vn.data_centric.qa_gate import verify_vehicle_dataset
 from traffic_vn.detectors.budget import check_nano_budget
 from traffic_vn.detectors.yolo_adapter import YOLO11nDetector
 from traffic_vn.errors import AppError, ErrorCode
@@ -21,6 +22,9 @@ def train_vehicle_detector(
     cfg: VehicleTrainConfig,
     *,
     clips_manifest: Path | None = Path("data/prepared/vn_clips/manifest.json"),
+    rect: bool | None = None,
+    cos_lr: bool | None = None,
+    copy_paste: float | None = None,
 ) -> dict[str, object]:
     """Verify dataset QA, fine-tune YOLO11n on local GPU, and export canonical 6-class ONNX."""
     from ultralytics.models import YOLO
@@ -29,14 +33,11 @@ def train_vehicle_detector(
     if not dataset_yaml_path.is_file():
         raise AppError(ErrorCode.CV_DATA_001, f"Missing dataset.yaml: {dataset_yaml_path}")
 
-    if dataset_yaml_path.parent.name == "vn_vehicle_ft":
-        verify_vehicle_ft_dataset(dataset_yaml_path.parent, clips_manifest=clips_manifest)
-    else:
-        raw_ds = yaml.safe_load(dataset_yaml_path.read_text(encoding="utf-8")) or {}
-        val_rel = raw_ds.get("val", "images/val")
-        val_dir = dataset_yaml_path.parent / str(val_rel)
-        if not val_dir.is_dir() or not any(val_dir.iterdir()):
-            raise AppError(ErrorCode.CV_DATA_001, f"Empty val split in {val_dir}")
+    verify_vehicle_dataset(dataset_yaml_path, clips_manifest=clips_manifest)
+
+    eff_rect = bool(getattr(cfg, "rect", False)) if rect is None else rect
+    eff_cos_lr = cfg.cos_lr if cos_lr is None else cos_lr
+    eff_copy_paste = cfg.copy_paste if copy_paste is None else copy_paste
 
     project_dir = Path(cfg.project).resolve()
     model = YOLO(cfg.base_weights)
@@ -49,9 +50,10 @@ def train_vehicle_detector(
         optimizer=cfg.optimizer,
         close_mosaic=cfg.close_mosaic,
         lr0=cfg.lr0,
-        cos_lr=cfg.cos_lr,
+        cos_lr=eff_cos_lr,
+        rect=eff_rect,
         mosaic=cfg.mosaic,
-        copy_paste=cfg.copy_paste,
+        copy_paste=eff_copy_paste,
         mixup=cfg.mixup,
         patience=cfg.patience,
         seed=cfg.seed,
@@ -99,11 +101,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         default=Path("configs/train/yolo11n_vn_e1.yaml"),
     )
+    parser.add_argument(
+        "--rect",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override rectangular training batches.",
+    )
+    parser.add_argument(
+        "--cos-lr",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override cosine LR scheduler.",
+    )
+    parser.add_argument(
+        "--copy-paste",
+        type=float,
+        default=None,
+        help="Override copy-paste augmentation probability.",
+    )
     args = parser.parse_args(argv)
 
     raw_cfg = yaml.safe_load(args.config.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw_cfg, dict):
+        raise AppError(ErrorCode.CV_DATA_001, f"Invalid vehicle config YAML: {args.config}")
+    extra_kwargs: dict[str, Any] = {}
+    if "rect" in raw_cfg and "rect" not in VehicleTrainConfig.model_fields:
+        extra_kwargs["rect"] = bool(raw_cfg.pop("rect"))
+    if args.rect is not None:
+        extra_kwargs["rect"] = bool(args.rect)
+    if args.cos_lr is not None:
+        extra_kwargs["cos_lr"] = bool(args.cos_lr)
+    if args.copy_paste is not None:
+        extra_kwargs["copy_paste"] = float(args.copy_paste)
     cfg = VehicleTrainConfig.model_validate(raw_cfg)
-    summary = train_vehicle_detector(cfg)
+    summary = train_vehicle_detector(cfg, **extra_kwargs)
     print(json.dumps(summary, indent=2))
     return 0
 

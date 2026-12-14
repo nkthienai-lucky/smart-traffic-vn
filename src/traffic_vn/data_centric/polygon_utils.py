@@ -14,7 +14,7 @@ _MIN_PRECLIP_COORD = -0.05
 _MAX_PRECLIP_COORD = 1.05
 _MIN_AREA_NORM = 1e-4
 _MIN_APPROX_IOU = 0.85
-_RASTER_SIZE = 256
+_RASTER_SIZE = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,11 +42,37 @@ def polygon_area(pts: np.ndarray) -> float:
 
 
 def polygon_iou_raster(poly_a: np.ndarray, poly_b: np.ndarray, size: int = _RASTER_SIZE) -> float:
-    """Compute approximate polygon IoU by rasterizing normalized [0, 1] coordinates."""
+    """Compute approximate polygon IoU by rasterizing inside the combined local bounding box."""
+    arr_a = np.clip(np.asarray(poly_a, dtype=np.float64), 0.0, 1.0)
+    arr_b = np.clip(np.asarray(poly_b, dtype=np.float64), 0.0, 1.0)
+    if arr_a.ndim != 2 or arr_b.ndim != 2 or len(arr_a) < 3 or len(arr_b) < 3 or size < 2:
+        return 0.0
+
+    ax_min, ay_min = float(arr_a[:, 0].min()), float(arr_a[:, 1].min())
+    ax_max, ay_max = float(arr_a[:, 0].max()), float(arr_a[:, 1].max())
+    bx_min, by_min = float(arr_b[:, 0].min()), float(arr_b[:, 1].min())
+    bx_max, by_max = float(arr_b[:, 0].max()), float(arr_b[:, 1].max())
+
+    if ax_max <= bx_min or bx_max <= ax_min or ay_max <= by_min or by_max <= ay_min:
+        return 0.0
+
+    x_min = min(ax_min, bx_min)
+    y_min = min(ay_min, by_min)
+    span_x = max(ax_max, bx_max) - x_min
+    span_y = max(ay_max, by_max) - y_min
+    if span_x <= 1e-12 or span_y <= 1e-12:
+        return 0.0
+
+    scale = float(size - 1)
+    pts_a = np.empty_like(arr_a, dtype=np.int32)
+    pts_b = np.empty_like(arr_b, dtype=np.int32)
+    pts_a[:, 0] = np.round(((arr_a[:, 0] - x_min) / span_x) * scale).astype(np.int32)
+    pts_a[:, 1] = np.round(((arr_a[:, 1] - y_min) / span_y) * scale).astype(np.int32)
+    pts_b[:, 0] = np.round(((arr_b[:, 0] - x_min) / span_x) * scale).astype(np.int32)
+    pts_b[:, 1] = np.round(((arr_b[:, 1] - y_min) / span_y) * scale).astype(np.int32)
+
     mask_a = np.zeros((size, size), dtype=np.uint8)
     mask_b = np.zeros((size, size), dtype=np.uint8)
-    pts_a = np.round(np.clip(poly_a, 0.0, 1.0) * (size - 1)).astype(np.int32)
-    pts_b = np.round(np.clip(poly_b, 0.0, 1.0) * (size - 1)).astype(np.int32)
     cv2.fillPoly(mask_a, [pts_a], 1)
     cv2.fillPoly(mask_b, [pts_b], 1)
     union = int(np.count_nonzero(mask_a | mask_b))

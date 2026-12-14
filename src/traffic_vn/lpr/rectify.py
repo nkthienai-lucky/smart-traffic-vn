@@ -72,11 +72,19 @@ def find_2line_split_row(
     if h < 2 * _MIN_HALF_HEIGHT_PX:
         return max(1, h // 2)
 
-    gray = (
-        cv2.cvtColor(plate_bgr, cv2.COLOR_BGR2GRAY)
-        if plate_bgr.ndim == 3 and plate_bgr.shape[2] == 3
-        else plate_bgr
-    )
+    if plate_bgr.ndim == 3 and plate_bgr.shape[2] == 3:
+        gray = cv2.cvtColor(plate_bgr, cv2.COLOR_BGR2GRAY)
+    elif plate_bgr.ndim == 3 and plate_bgr.shape[2] == 4:
+        gray = cv2.cvtColor(plate_bgr, cv2.COLOR_BGRA2GRAY)
+    elif plate_bgr.ndim == 3 and plate_bgr.shape[2] == 1:
+        gray = np.squeeze(plate_bgr, axis=2)
+    elif plate_bgr.ndim == 2:
+        gray = plate_bgr
+    else:
+        raise AppError(
+            ErrorCode.CV_LPR_001,
+            f"Unsupported plate shape {plate_bgr.shape} in find_2line_split_row",
+        )
     gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
     row_grad = gx.mean(axis=1)
     max_g = float(row_grad.max())
