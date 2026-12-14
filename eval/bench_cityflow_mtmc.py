@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 import time
@@ -107,6 +108,47 @@ def is_inside_roi(
     cy = min(h - 1, max(0, int(round(y2))))
     val = int(roi_mask[cy, cx]) if roi_mask.ndim == 2 else int(roi_mask[cy, cx, 0])
     return val >= threshold
+
+
+def parse_cityflow_homography(calib_path: Path) -> np.ndarray:
+    """Parse a CityFlow calibration.txt `Homography matrix:` line into a 3x3 float64 matrix."""
+    if not calib_path.is_file():
+        raise FileNotFoundError(f"Missing CityFlow calibration file: {calib_path}")
+    for raw_line in calib_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line.lower().startswith("homography matrix:"):
+            continue
+        payload = line.split(":", 1)[1].strip()
+        rows = [[float(tok) for tok in r.strip().split()] for r in payload.split(";") if r.strip()]
+        mat = np.asarray(rows, dtype=np.float64)
+        if mat.shape != (3, 3):
+            raise ValueError(f"Expected 3x3 homography in {calib_path}, got {mat.shape}")
+        if abs(float(np.linalg.det(mat))) < 1e-12:
+            raise ValueError(f"Singular homography matrix in {calib_path}")
+        return mat
+    raise ValueError(f"Missing 'Homography matrix:' line in {calib_path}")
+
+
+def project_pixel_to_gps(homography: np.ndarray, xy: tuple[float, float]) -> tuple[float, float]:
+    """Invert CityFlow GPS->pixel homography to map pixel (u, v) to (lat, lon)."""
+    h_inv = np.linalg.inv(np.asarray(homography, dtype=np.float64))
+    vec = h_inv @ np.array([float(xy[0]), float(xy[1]), 1.0], dtype=np.float64)
+    if abs(float(vec[2])) < 1e-12:
+        raise ValueError("Degenerate homography projection at w=0")
+    return float(vec[0] / vec[2]), float(vec[1] / vec[2])
+
+
+def gps_to_local_meters(
+    lat: float,
+    lon: float,
+    *,
+    ref_lat: float,
+    ref_lon: float,
+) -> tuple[float, float]:
+    """Convert WGS84 (lat, lon) delta to approximate local tangent (east_m, north_m)."""
+    x_m = (float(lon) - float(ref_lon)) * 111_320.0 * math.cos(math.radians(float(ref_lat)))
+    y_m = (float(lat) - float(ref_lat)) * 110_540.0
+    return x_m, y_m
 
 
 def _git_sha() -> str:
@@ -295,8 +337,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         default=Path("models/trt/osnet_ain_x0_5_vn_v2.fp16.engine"),
     )
+    parser.add_argument(
+        "--v3-reid-engine",
+        type=Path,
+        default=None,
+    )
     parser.add_argument("--frame-step", type=int, default=2)
     parser.add_argument("--max-frames", type=int, default=2500)
+    parser.add_argument(
+        "--min-displacement-m",
+        type=float,
+        default=0.0,
+        help="Optional minimum calibrated world displacement (m) to filter static parked cars.",
+    )
+    parser.add_argument(
+        "--also-moving-filter-m",
+        type=float,
+        default=None,
+        help="If > 0, also run calibrated moving-vehicle filter at this meter threshold.",
+    )
     parser.add_argument(
         "--out-json",
         type=Path,
@@ -306,6 +365,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     s02_dir = args.cityflow_dir / "validation" / "S02"
     offsets_sec = parse_cam_timestamps(args.cityflow_dir / "cam_timestamp" / "S02.txt")
+    cam_homographies = {
+        c: parse_cityflow_homography(s02_dir / c / "calibration.txt") for c in _S02_CAMS
+    }
+    ref_lat, ref_lon = project_pixel_to_gps(cam_homographies[_S02_CAMS[0]], (960.0, 540.0))
 
     det_runner = create_tensor_runner(args.vehicle_engine, "trt_fp16")
     detector = OnnxNanoDetector(
@@ -327,6 +390,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     trk_times: dict[str, dict[int, tuple[int, int]]] = {}
     trk_cls: dict[str, dict[int, str]] = {}
     trk_keyframes: dict[str, dict[int, list[tuple[np.ndarray, float, tuple[float, float]]]]] = {}
+    trk_disp_m: dict[str, dict[int, float]] = {}
     total_obs = 0
     selected_kf = 0
 
@@ -350,6 +414,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         cam_times: dict[int, tuple[int, int]] = {}
         cam_cls: dict[int, str] = {}
         cam_kf: dict[int, list[tuple[np.ndarray, float, tuple[float, float]]]] = defaultdict(list)
+        cam_anchors_m: dict[int, tuple[tuple[float, float], tuple[float, float]]] = {}
+        h_cam = cam_homographies[cam]
         max_seen_fid = 0
 
         with src:
@@ -391,6 +457,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     else:
                         cam_times[tid] = (cam_times[tid][0], ts_ms)
                     cam_cls[tid] = CANONICAL_CLASSES[int(tr.class_id)]
+                    lat_i, lon_i = project_pixel_to_gps(h_cam, (0.5 * (x1 + x2), y2))
+                    xy_m = gps_to_local_meters(lat_i, lon_i, ref_lat=ref_lat, ref_lon=ref_lon)
+                    if tid not in cam_anchors_m:
+                        cam_anchors_m[tid] = (xy_m, xy_m)
+                    else:
+                        cam_anchors_m[tid] = (cam_anchors_m[tid][0], xy_m)
 
                 cands = qgate.select(fr, trks, frame_idx=fi, ts_ms=ts_ms)
                 for c in cands:
@@ -411,30 +483,64 @@ def main(argv: Sequence[str] | None = None) -> int:
         trk_times[cam] = cam_times
         trk_cls[cam] = cam_cls
         trk_keyframes[cam] = cam_kf
+        trk_disp_m[cam] = {
+            tid: math.hypot(p1[0] - p0[0], p1[1] - p0[1]) for tid, (p0, p1) in cam_anchors_m.items()
+        }
 
     det_trk_wall_ms = (time.perf_counter() - t_det0) * 1000.0
     topo = _build_intersection_topology(_S02_CAMS)
 
-    models_out: dict[str, Any] = {}
-    for label, path in (
+    candidate_specs: list[tuple[str, Path]] = [
         ("osnet_v1_m9_trt_fp16", args.v1_reid_engine),
         ("osnet_v2_m14b_trt_fp16", args.v2_reid_engine),
-    ):
-        models_out[label] = _eval_reid_candidate(
-            label=label,
-            reid_path=path,
-            reid_backend="trt_fp16",
-            cams=_S02_CAMS,
-            gt_per_cam=gt_per_cam,
-            seq_lens=seq_lens,
-            raw_per_cam=raw_per_cam,
-            trk_times=trk_times,
-            trk_cls=trk_cls,
-            trk_keyframes=trk_keyframes,
-            topo=topo,
-            total_obs=total_obs,
-            selected_kf=selected_kf,
-        )
+    ]
+    if args.v3_reid_engine is not None:
+        candidate_specs.append(("osnet_v3_m18_trt_fp16", args.v3_reid_engine))
+
+    def _run_for_min_disp(min_disp: float) -> dict[str, Any]:
+        if min_disp <= 0.0:
+            f_raw = raw_per_cam
+            f_times = trk_times
+            f_cls = trk_cls
+            f_kf = trk_keyframes
+        else:
+            keep_tids = {
+                c: {tid for tid, d in trk_disp_m[c].items() if d >= min_disp} for c in _S02_CAMS
+            }
+            f_raw = {c: [b for b in raw_per_cam[c] if b[1] in keep_tids[c]] for c in _S02_CAMS}
+            f_times = {
+                c: {t: v for t, v in trk_times[c].items() if t in keep_tids[c]} for c in _S02_CAMS
+            }
+            f_cls = {
+                c: {t: v for t, v in trk_cls[c].items() if t in keep_tids[c]} for c in _S02_CAMS
+            }
+            f_kf = {
+                c: {t: v for t, v in trk_keyframes[c].items() if t in keep_tids[c]}
+                for c in _S02_CAMS
+            }
+        out_map: dict[str, Any] = {}
+        for label, path in candidate_specs:
+            out_map[label] = _eval_reid_candidate(
+                label=label,
+                reid_path=path,
+                reid_backend="trt_fp16",
+                cams=_S02_CAMS,
+                gt_per_cam=gt_per_cam,
+                seq_lens=seq_lens,
+                raw_per_cam=f_raw,
+                trk_times=f_times,
+                trk_cls=f_cls,
+                trk_keyframes=f_kf,
+                topo=topo,
+                total_obs=total_obs,
+                selected_kf=selected_kf,
+            )
+        return out_map
+
+    models_out = _run_for_min_disp(float(args.min_displacement_m))
+    moving_filtered_out: dict[str, Any] | None = None
+    if args.also_moving_filter_m is not None and float(args.also_moving_filter_m) > 0.0:
+        moving_filtered_out = _run_for_min_disp(float(args.also_moving_filter_m))
 
     payload: dict[str, Any] = {
         "schema_version": "1.0",
@@ -443,12 +549,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         "dataset": "CityFlow validation/S02 (real-world 4-camera intersection, zero-shot)",
         "cameras": list(_S02_CAMS),
         "frame_step": args.frame_step,
+        "min_displacement_m": float(args.min_displacement_m),
         "seq_lengths": seq_lens,
         "gt_boxes_sampled": sum(len(v) for v in gt_per_cam.values()),
+        "total_tracklets_unfiltered": sum(len(v) for v in trk_times.values()),
         "vehicle_detector_engine": str(args.vehicle_engine),
         "det_and_track_wall_ms": round(det_trk_wall_ms, 2),
         "models": models_out,
     }
+    if moving_filtered_out is not None:
+        payload["calibrated_moving_filter_m"] = float(args.also_moving_filter_m)
+        payload["models_moving_filtered"] = moving_filtered_out
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(payload, indent=2))

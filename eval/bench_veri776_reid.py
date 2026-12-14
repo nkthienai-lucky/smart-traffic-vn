@@ -224,6 +224,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         default=Path("models/trt/osnet_ain_x0_5_vn_v2.fp16.engine"),
     )
+    parser.add_argument("--v3-onnx", type=Path, default=None)
+    parser.add_argument("--v3-trt", type=Path, default=None)
     parser.add_argument(
         "--out-json",
         type=Path,
@@ -244,6 +246,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
     if args.v2_trt.is_file():
         candidates.append(("osnet_v2_m14b_trt_fp16", args.v2_trt, "trt_fp16"))
+    if args.v3_onnx is not None and args.v3_onnx.is_file():
+        candidates.append(("osnet_v3_m18_onnx_cuda", args.v3_onnx, "onnx_cuda"))
+    if args.v3_trt is not None and args.v3_trt.is_file():
+        candidates.append(("osnet_v3_m18_trt_fp16", args.v3_trt, "trt_fp16"))
 
     models_out: dict[str, Any] = {}
     for label, model_path, backend in candidates:
