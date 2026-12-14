@@ -2,7 +2,7 @@
 
 **All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal Voting, Homography Speed & Data-Centric CV**
 
-> **Trạng thái:** **`M0–M19 Complete`** (`All-Nano Edge Cascade, YOLO11n_vn_v4 Gold-Val, OSNet-AIN v3 Multi-Cam Re-ID, VeRi-776 & CityFlow S02 GPS World-Overlap MTMC, FastAPI /ready /metrics & Hardened Docker Stack`; chi tiết số đo & Git SHA xem [`STATUS.md`](./STATUS.md))  
+> **Trạng thái:** **`M0–M20 Complete`** (`All-Nano Edge Cascade, YOLO11n_vn_v4 Gold-Val, OSNet-AIN v3 Multi-Cam Re-ID, VeRi-776 & CityFlow S02 GPS World-Overlap MTMC, cv-edge-sdk v0.2.1, FastAPI /ready /metrics & Hardened Docker Stack`; chi tiết số đo & Git SHA xem [`STATUS.md`](./STATUS.md))  
 > Dự án thứ hai (**Project 2**) trong không gian [`AI-Engineer-CV`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap), triển khai theo mô hình **Independent Polyrepo** nằm ngang hàng với [`edge-mtmc-tracker`](https://github.com/nkthienai-lucky/edge-mtmc-tracker) (`M0–M7 Complete`).
 
 **`smart-traffic-vn`** giải quyết trực diện các bài toán đặc thù của **giao thông đường phố Việt Nam** trên phần cứng **Edge giới hạn tài nguyên**:
