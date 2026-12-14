@@ -114,12 +114,23 @@ class OnnxEndToEndNanoDetector:
         pad_top: float,
     ) -> list[Detection]:
         scores = np.asarray(scores_raw, dtype=np.float32)
+        boxes_arr = np.asarray(boxes_cxcywh, dtype=np.float32)
+        if scores.size == 0 or boxes_arr.size == 0:
+            return []
+
+        finite_scores_mask = np.isfinite(scores)
+        if not np.any(finite_scores_mask):
+            return []
+
+        finite_only = np.where(finite_scores_mask, scores, np.nan)
+        with np.errstate(invalid="ignore"):
+            s_min = float(np.nanmin(finite_only))
+            s_max = float(np.nanmax(finite_only))
         needs_sigmoid = self._apply_sigmoid is True or (
-            self._apply_sigmoid == "auto"
-            and (float(np.min(scores)) < 0.0 or float(np.max(scores)) > 1.0)
+            self._apply_sigmoid == "auto" and (s_min < 0.0 or s_max > 1.0)
         )
         if needs_sigmoid:
-            scores = _sigmoid(scores)
+            scores = _sigmoid(np.where(finite_scores_mask, scores, -60.0))
 
         num_classes = scores.shape[1]
         cmap = self._resolve_class_map(num_classes)
@@ -132,11 +143,18 @@ class OnnxEndToEndNanoDetector:
         best_confs = valid_scores[np.arange(len(scores)), best_pos]
         best_cids = np.array([cmap[mapped_cols[p]] for p in best_pos], dtype=np.int32)
 
-        keep = best_confs >= self._conf_floor
+        valid_row_mask = (
+            np.all(finite_scores_mask[:, mapped_cols], axis=1)
+            & np.all(np.isfinite(boxes_arr), axis=1)
+            & (boxes_arr[:, 2] > 0.0)
+            & (boxes_arr[:, 3] > 0.0)
+        )
+        with np.errstate(invalid="ignore"):
+            keep = valid_row_mask & (best_confs >= self._conf_floor) & (best_confs <= 1.0)
         if not np.any(keep):
             return []
 
-        kept_boxes = boxes_cxcywh[keep]
+        kept_boxes = boxes_arr[keep]
         kept_confs = best_confs[keep]
         kept_cids = best_cids[keep]
 

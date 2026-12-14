@@ -33,7 +33,11 @@ from traffic_vn.reid.embedder import NanoReIDEmbedder
 from traffic_vn.reid.pooling import DualPrototypePooler
 from traffic_vn.reid.quality_gate import LazyQualityGate
 from traffic_vn.runtime.backends import TensorRunner, create_tensor_runner
-from traffic_vn.runtime.pipeline import LiveFrameHub, _sample_vram_mb, draw_hud_overlay
+from traffic_vn.runtime.pipeline import (
+    LiveFrameHub,
+    _sample_vram_mb,
+    encode_hud_jpeg,
+)
 from traffic_vn.runtime.storage import SQLiteEventStore
 from traffic_vn.schemas import (
     AnalyticsFrameResult,
@@ -98,8 +102,39 @@ class MultiCamFrameHub:
         self._hubs: dict[str, LiveFrameHub] = {}
         self._latest_frames: dict[str, np.ndarray] = {}
         self._grid_hub = LiveFrameHub()
+        self._viewers = 0
         for cid in camera_ids:
             self._hubs[str(cid)] = LiveFrameHub()
+
+    def add_viewer(self) -> None:
+        """Increment direct viewer count on the multi-camera hub."""
+        with self._lock:
+            self._viewers += 1
+
+    def remove_viewer(self) -> None:
+        """Decrement direct viewer count on the multi-camera hub."""
+        with self._lock:
+            self._viewers = max(0, self._viewers - 1)
+
+    @property
+    def has_direct_viewers(self) -> bool:
+        """Return True if viewers are directly registered on MultiCamFrameHub."""
+        with self._lock:
+            return self._viewers > 0
+
+    @property
+    def grid_has_viewers(self) -> bool:
+        """Return True if the composite grid stream or MultiCamFrameHub has viewers."""
+        with self._lock:
+            return self._viewers > 0 or self._grid_hub.has_viewers
+
+    @property
+    def has_viewers(self) -> bool:
+        """Return True if the grid hub, direct hub, or any per-camera hub has active viewers."""
+        with self._lock:
+            if self._viewers > 0 or self._grid_hub.has_viewers:
+                return True
+            return any(h.has_viewers for h in self._hubs.values())
 
     def register_camera(self, camera_id: str) -> LiveFrameHub:
         with self._lock:
@@ -226,6 +261,7 @@ class MultiCamEdgeOrchestrator:
         multi_hub: MultiCamFrameHub | None = None,
         encode_hud_jpeg: bool = False,
         hud_publish_stride: int = 1,
+        skip_hud_when_idle: bool = False,
         detector: OnnxNanoDetector | None = None,
         lpd_runner: TensorRunner | None = None,
         ocr_runner: TensorRunner | None = None,
@@ -238,6 +274,7 @@ class MultiCamEdgeOrchestrator:
         self._multi_hub = multi_hub
         self._encode_hud_jpeg = bool(encode_hud_jpeg)
         self._hud_publish_stride = max(1, int(hud_publish_stride))
+        self._skip_hud_when_idle = bool(skip_hud_when_idle)
 
         self._cam_cfgs: dict[str, CameraCalibrationConfig] = {}
         self._frame_wh: dict[str, tuple[int, int]] = {}
@@ -259,6 +296,7 @@ class MultiCamEdgeOrchestrator:
         self._track_global_ids: dict[str, dict[int, str]] = {}
         self._confirmed_plates: dict[str, set[int]] = {}
         self._latest_plate_states: dict[str, dict[int, TrackPlateState]] = {}
+        self._last_known_plate_states: dict[tuple[str, int], TrackPlateState] = {}
         self._latest_flows: dict[str, dict[str, dict[str, dict[str, int]]]] = {}
         self._last_frame_idx_by_cam: dict[str, int] = {}
 
@@ -374,6 +412,7 @@ class MultiCamEdgeOrchestrator:
         self._persisted_anomalies = 0
         self._global_tracks_seen: set[str] = set()
         self._batches_processed = 0
+        self._total_frames_processed = 0
         self._detector_runs = 0
 
     def _build_observation(
@@ -391,6 +430,7 @@ class MultiCamEdgeOrchestrator:
             return None
         ws = tuple(self._track_world_samples.get(key, ()))
         world_xy = ws[-1][1] if ws else None
+        plate_state = plate_states.get(tid) or self._last_known_plate_states.get(key)
         return TrackletObservation(
             uid=f"{cid}:{tid}",
             camera_id=cid,
@@ -405,7 +445,7 @@ class MultiCamEdgeOrchestrator:
             world_xy_m=world_xy,
             world_samples=ws,
             quality=proto.mean_quality,
-            plate_state=plate_states.get(tid),
+            plate_state=plate_state,
         )
 
     def _sync_mtmc_observations(self, observations: Sequence[TrackletObservation]) -> None:
@@ -487,8 +527,13 @@ class MultiCamEdgeOrchestrator:
             self._latest_plate_states[cid] = dict(plate_states)
 
             for tid, st in plate_states.items():
+                tid_int = int(tid)
+                pkey = (cid, tid_int)
+                prev_st = self._last_known_plate_states.get(pkey)
+                if prev_st is None or st.status == "CONFIRMED" or prev_st.status != "CONFIRMED":
+                    self._last_known_plate_states[pkey] = st
                 if st.status == "CONFIRMED" and st.plate_text:
-                    self._confirmed_plates[cid].add(int(tid))
+                    self._confirmed_plates[cid].add(tid_int)
 
             analytics = self._analytics[cid].process_frame(
                 tracks, plate_states, frame_idx=frame_idx, ts_ms=ts_ms
@@ -555,6 +600,7 @@ class MultiCamEdgeOrchestrator:
                 self._track_world_samples.pop(k, None)
                 self._track_last_sync_frame.pop(k, None)
                 self._track_synced_plate.pop(k, None)
+                self._last_known_plate_states.pop(k, None)
                 self._track_global_ids[cid].pop(tid, None)
 
             if self.reid_embedder is not None:
@@ -606,6 +652,7 @@ class MultiCamEdgeOrchestrator:
         if len(self._batch_latencies_ms) > 300:
             del self._batch_latencies_ms[:-300]
         self._batches_processed += 1
+        self._total_frames_processed += len(cam_ids)
 
         warm = (
             self._batch_latencies_ms[5:]
@@ -652,28 +699,37 @@ class MultiCamEdgeOrchestrator:
             if self._multi_hub is not None and (frame_idx % self._hud_publish_stride == 0):
                 canvas: np.ndarray | None = None
                 jpg_bytes: bytes | None = None
+                need_grid = False
                 if self._encode_hud_jpeg:
-                    canvas = draw_hud_overlay(
-                        frame_bgr,
-                        camera_cfg=self._cam_cfgs[cid],
-                        tracks=tracks,
-                        plate_states=plate_states,
-                        analytics=analytics,
-                        fps=agg_fps / max(1, len(cam_ids)),
-                        did_detect=did_detect_by_cam.get(cid, False),
-                        show_plates=True,
-                        global_ids=self._track_global_ids.get(cid),
-                    )
-                    ok, jpg_buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
-                    if ok:
-                        jpg_bytes = jpg_buf.tobytes()
+                    if not self._skip_hud_when_idle:
+                        need_grid = True
+                        need_cam_jpg = True
+                    else:
+                        cam_hub = self._multi_hub.get_hub(cid)
+                        need_grid = self._multi_hub.grid_has_viewers
+                        need_cam_jpg = self._multi_hub.has_direct_viewers or (
+                            cam_hub is not None and cam_hub.has_viewers
+                        )
+                    if need_grid or need_cam_jpg:
+                        canvas, jpg_bytes = encode_hud_jpeg(
+                            frame_bgr,
+                            camera_cfg=self._cam_cfgs[cid],
+                            tracks=tracks,
+                            plate_states=plate_states,
+                            analytics=analytics,
+                            fps=agg_fps / max(1, len(cam_ids)),
+                            did_detect=did_detect_by_cam.get(cid, False),
+                            show_plates=True,
+                            global_ids=self._track_global_ids.get(cid),
+                            encode_jpeg=need_cam_jpg,
+                        )
                 self._multi_hub.publish(
                     cid,
                     telemetry=snap,
                     flow_totals=merged_flows,
                     jpeg_bytes=jpg_bytes,
                     canvas_bgr=canvas,
-                    publish_grid=(cid == last_cid),
+                    publish_grid=(cid == last_cid) and need_grid,
                 )
             out[cid] = (analytics, snap)
         return out
@@ -685,8 +741,13 @@ class MultiCamEdgeOrchestrator:
             final_states = worker.latest_states()
             self._latest_plate_states[cid] = dict(final_states)
             for tid, st in final_states.items():
+                tid_int = int(tid)
+                pkey = (cid, tid_int)
+                prev_st = self._last_known_plate_states.get(pkey)
+                if prev_st is None or st.status == "CONFIRMED" or prev_st.status != "CONFIRMED":
+                    self._last_known_plate_states[pkey] = st
                 if st.status == "CONFIRMED" and st.plate_text:
-                    self._confirmed_plates[cid].add(int(tid))
+                    self._confirmed_plates[cid].add(tid_int)
             if self.store is not None and final_states:
                 self.store.upsert_confirmed_plates(
                     cid, final_states, frame_idx=self._last_frame_idx_by_cam.get(cid, 0)
@@ -702,6 +763,7 @@ class MultiCamEdgeOrchestrator:
                 if obs is not None:
                     final_obs.append(obs)
             self._sync_mtmc_observations(final_obs)
+        self._last_known_plate_states.clear()
 
         warm = (
             self._batch_latencies_ms[10:]
@@ -711,13 +773,18 @@ class MultiCamEdgeOrchestrator:
         mean_ms = float(np.mean(warm)) if warm else 0.0
         p95_ms = float(np.percentile(warm, 95)) if warm else 0.0
         n_streams = len(self._trackers)
+        avg_streams = (
+            self._total_frames_processed / self._batches_processed
+            if self._batches_processed > 0
+            else float(n_streams)
+        )
         return {
             "profile_name": self._profile.profile_name,
             "backend": self._profile.backend,
             "streams": n_streams,
             "batches_processed": self._batches_processed,
-            "total_frames_processed": self._batches_processed * n_streams,
-            "aggregate_fps": round((1000.0 * n_streams) / mean_ms, 2) if mean_ms > 0.0 else 0.0,
+            "total_frames_processed": self._total_frames_processed,
+            "aggregate_fps": round((1000.0 * avg_streams) / mean_ms, 2) if mean_ms > 0.0 else 0.0,
             "per_stream_fps": round(1000.0 / mean_ms, 2) if mean_ms > 0.0 else 0.0,
             "batch_mean_ms": round(mean_ms, 3),
             "batch_p95_ms": round(p95_ms, 3),
@@ -741,6 +808,7 @@ def run_multicam_edge_pipeline(
     multi_hub: MultiCamFrameHub | None = None,
     encode_hud_jpeg: bool = True,
     hud_publish_stride: int = 1,
+    skip_hud_when_idle: bool = False,
     loop_sources: bool = False,
     logger: StructuredLogger | None = None,
 ) -> dict[str, Any]:
@@ -778,6 +846,7 @@ def run_multicam_edge_pipeline(
             multi_hub=multi_hub,
             encode_hud_jpeg=encode_hud_jpeg,
             hud_publish_stride=hud_publish_stride,
+            skip_hud_when_idle=skip_hud_when_idle,
             logger=log,
         )
 

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import os
 import resource
+import threading
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -13,7 +15,6 @@ from typing import Any, Literal
 
 import cv2
 import numpy as np
-from cv_edge_sdk.runtime import LiveFrameHub as SdkLiveFrameHub
 
 from traffic_vn.analytics.homography import load_camera_config
 from traffic_vn.analytics.pipeline import TrafficAnalyticsEngine
@@ -265,11 +266,64 @@ def draw_hud_overlay(
     return canvas
 
 
+def encode_hud_jpeg(
+    frame_bgr: np.ndarray,
+    *,
+    camera_cfg: CameraCalibrationConfig,
+    tracks: list[TrackState],
+    plate_states: dict[int, TrackPlateState],
+    analytics: AnalyticsFrameResult,
+    fps: float,
+    did_detect: bool,
+    show_plates: bool = False,
+    global_ids: Mapping[int, str] | None = None,
+    encode_jpeg: bool = True,
+    jpeg_quality: int = 68,
+) -> tuple[np.ndarray, bytes | None]:
+    """Render HUD overlay and optionally encode it as JPEG bytes."""
+    canvas = draw_hud_overlay(
+        frame_bgr,
+        camera_cfg=camera_cfg,
+        tracks=tracks,
+        plate_states=plate_states,
+        analytics=analytics,
+        fps=fps,
+        did_detect=did_detect,
+        show_plates=show_plates,
+        global_ids=global_ids,
+    )
+    if not encode_jpeg:
+        return (canvas, None)
+    ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+    return (canvas, buf.tobytes() if ok else None)
+
+
 class LiveFrameHub:
     """Thread-safe non-blocking latest HUD JPEG and state holder for MJPEG/WS streaming."""
 
     def __init__(self) -> None:
-        self._hub = SdkLiveFrameHub()
+        self._cond = threading.Condition()
+        self._seq = 0
+        self._payload: dict[str, Any] | None = None
+        self._jpeg_bytes: bytes | None = None
+        self._jpeg_b64: str | None = None
+        self._viewers = 0
+
+    def add_viewer(self) -> None:
+        """Increment the active viewer count in a thread-safe manner."""
+        with self._cond:
+            self._viewers += 1
+
+    def remove_viewer(self) -> None:
+        """Decrement the active viewer count in a thread-safe manner."""
+        with self._cond:
+            self._viewers = max(0, self._viewers - 1)
+
+    @property
+    def has_viewers(self) -> bool:
+        """Return True when at least one MJPEG or WebSocket viewer is connected."""
+        with self._cond:
+            return self._viewers > 0
 
     def publish(
         self,
@@ -279,31 +333,55 @@ class LiveFrameHub:
         jpeg_bytes: bytes | None = None,
         jpeg_b64: str | None = None,
     ) -> None:
-        self._hub.publish(
-            {
-                "telemetry": telemetry.model_dump(),
-                "flow_totals": flow_totals,
-            },
-            jpeg_bytes=jpeg_bytes,
-            jpeg_b64=jpeg_b64,
-        )
+        """Publish latest telemetry, flow totals, and optional JPEG frame."""
+        payload = {
+            "telemetry": telemetry.model_dump(),
+            "flow_totals": flow_totals,
+        }
+        with self._cond:
+            self._seq += 1
+            self._payload = payload
+            self._jpeg_bytes = jpeg_bytes
+            self._jpeg_b64 = jpeg_b64
+            self._cond.notify_all()
+
+    def get_jpeg_if_newer(self, last_seq: int) -> tuple[int, bytes | None]:
+        """Non-blocking check returning (seq, jpeg_bytes) when seq > last_seq."""
+        with self._cond:
+            if self._seq <= last_seq:
+                return (self._seq, None)
+            if self._jpeg_bytes is None and self._jpeg_b64 is not None:
+                self._jpeg_bytes = base64.b64decode(self._jpeg_b64)
+            return (self._seq, self._jpeg_bytes)
 
     def wait_for_jpeg(self, last_seq: int, timeout_sec: float = 1.0) -> tuple[int, bytes | None]:
         """Block until a newer frame sequence arrives or timeout expires."""
-        return self._hub.wait_for_jpeg(last_seq, timeout_sec=timeout_sec)
+        with self._cond:
+            if self._seq <= last_seq:
+                self._cond.wait(timeout=max(0.0, float(timeout_sec)))
+            if self._seq <= last_seq:
+                return (self._seq, None)
+            if self._jpeg_bytes is None and self._jpeg_b64 is not None:
+                self._jpeg_bytes = base64.b64decode(self._jpeg_b64)
+            return (self._seq, self._jpeg_bytes)
 
     def snapshot(self, *, include_frame: bool = True) -> tuple[int, dict[str, Any]]:
         """Return latest sequence and telemetry dict, lazily base64-encoding JPEG if requested."""
-        seq, sdk_payload = self._hub.snapshot(include_frame=include_frame)
-        if sdk_payload is None:
-            return (seq, {})
-        payload = {
-            "seq": seq,
-            "telemetry": sdk_payload.get("telemetry"),
-            "flow_totals": sdk_payload.get("flow_totals"),
-            "frame_jpeg_b64": sdk_payload.get("jpeg_b64") if include_frame else None,
-        }
-        return (seq, payload)
+        with self._cond:
+            if self._payload is None:
+                return (self._seq, {})
+            frame_b64: str | None = None
+            if include_frame:
+                if self._jpeg_b64 is None and self._jpeg_bytes is not None:
+                    self._jpeg_b64 = base64.b64encode(self._jpeg_bytes).decode("ascii")
+                frame_b64 = self._jpeg_b64
+            payload = {
+                "seq": self._seq,
+                "telemetry": self._payload.get("telemetry"),
+                "flow_totals": self._payload.get("flow_totals"),
+                "frame_jpeg_b64": frame_b64,
+            }
+            return (self._seq, payload)
 
 
 class EdgeTrafficPipeline:
@@ -321,6 +399,7 @@ class EdgeTrafficPipeline:
         hub: LiveFrameHub | None = None,
         encode_hud_jpeg: bool = False,
         hud_publish_stride: int = 1,
+        skip_hud_when_idle: bool = False,
         logger: StructuredLogger | None = None,
     ) -> None:
         self._profile = profile
@@ -330,6 +409,7 @@ class EdgeTrafficPipeline:
         self._fps = float(effective_fps)
         self._encode_hud_jpeg = encode_hud_jpeg
         self._hud_publish_stride = max(1, int(hud_publish_stride))
+        self._skip_hud_when_idle = bool(skip_hud_when_idle)
         self._hub = hub
 
         resolved_models = self._resolve_stage_models()
@@ -552,8 +632,11 @@ class EdgeTrafficPipeline:
 
         if self._hub is not None and (frame_idx % self._hud_publish_stride == 0):
             jpeg_bytes: bytes | None = None
-            if self._encode_hud_jpeg:
-                hud = draw_hud_overlay(
+            should_encode = self._encode_hud_jpeg and (
+                not self._skip_hud_when_idle or self._hub.has_viewers
+            )
+            if should_encode:
+                _, jpeg_bytes = encode_hud_jpeg(
                     frame_bgr,
                     camera_cfg=self._cam_cfg,
                     tracks=tracks,
@@ -562,9 +645,6 @@ class EdgeTrafficPipeline:
                     fps=inst_fps,
                     did_detect=did_detect,
                 )
-                ok, buf = cv2.imencode(".jpg", hud, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
-                if ok:
-                    jpeg_bytes = buf.tobytes()
             self._hub.publish(
                 telemetry=snap,
                 flow_totals=analytics.flow_totals,
@@ -627,6 +707,7 @@ def run_edge_pipeline_on_source(
     hub: LiveFrameHub | None = None,
     encode_hud_jpeg: bool = False,
     hud_publish_stride: int = 1,
+    skip_hud_when_idle: bool = False,
     on_frame: Callable[[AnalyticsFrameResult, TelemetrySnapshot], None] | None = None,
     logger: StructuredLogger | None = None,
 ) -> dict[str, Any]:
@@ -671,6 +752,7 @@ def run_edge_pipeline_on_source(
             hub=hub,
             encode_hud_jpeg=encode_hud_jpeg,
             hud_publish_stride=hud_publish_stride,
+            skip_hud_when_idle=skip_hud_when_idle,
             logger=log,
         )
         stack.callback(pipeline.close)

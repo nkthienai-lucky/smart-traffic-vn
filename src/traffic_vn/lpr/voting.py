@@ -16,6 +16,12 @@ from traffic_vn.lpr.grammar import (
 )
 from traffic_vn.schemas import TemporalVotingConfig, TrackPlateState
 
+_CHAR_TO_IDX: dict[str, int] = {ch: i for i, ch in enumerate(VN_OCR_ALPHABET)}
+
+
+def _hamming_distance(text_a: str, text_b: str) -> int:
+    return sum(1 for ch_a, ch_b in zip(text_a, text_b, strict=True) if ch_a != ch_b)
+
 
 @dataclass(slots=True)
 class _PlateObservation:
@@ -226,6 +232,41 @@ class TemporalPlateVoter:
             hist.status = "CONFIRMED"
             hist.locked = True
             return
+
+        if (
+            final_valid
+            and is_valid_vn_plate(final_text)
+            and len(valid_aligned) >= self._cfg.min_valid_votes
+            and valid_weight_sum > 1e-9
+        ):
+            near_valid_obs = [
+                o for o in valid_aligned if _hamming_distance(o.corrected_text, final_text) <= 1
+            ]
+            near_weight_sum = sum(o.quality_weight for o in near_valid_obs)
+            near_support_ratio = near_weight_sum / valid_weight_sum
+            pos_support: list[float] = []
+            for pos, ch in enumerate(final_text):
+                agree_w = sum(
+                    o.quality_weight for o in valid_aligned if o.corrected_text[pos] == ch
+                )
+                pos_agree = agree_w / valid_weight_sum
+                ch_idx = _CHAR_TO_IDX.get(ch)
+                pos_post = float(norm_probs[pos, ch_idx]) if ch_idx is not None else 0.0
+                pos_support.append(max(pos_agree, pos_post))
+            mean_pos_support = float(np.mean(pos_support)) if pos_support else 0.0
+            min_pos_support = float(np.min(pos_support)) if pos_support else 0.0
+            char_consensus = min(near_support_ratio, mean_pos_support)
+            if (
+                len(near_valid_obs) >= self._cfg.min_valid_votes
+                and near_weight_sum >= self._cfg.min_lock_weight
+                and char_consensus >= self._cfg.consensus_min
+                and min_pos_support > 0.50
+            ):
+                hist.valid_votes = len(near_valid_obs)
+                hist.consensus_ratio = float(np.clip(char_consensus, 0.0, 1.0))
+                hist.status = "CONFIRMED"
+                hist.locked = True
+                return
 
         if (
             self._cfg.fast_lock_enabled

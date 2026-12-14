@@ -123,10 +123,15 @@ class OnlineMtmcAssociator:
         cfg: MtmcConfig | None = None,
         *,
         logger: StructuredLogger | None = None,
+        auto_rerank_interval: int = 0,
+        auto_rerank_window_ms: int = 15_000,
     ) -> None:
         self._topo = topology
         self._cfg = cfg or MtmcConfig()
         self._logger = logger or get_logger("mtmc_online")
+        self._auto_rerank_interval = max(0, int(auto_rerank_interval))
+        self._auto_rerank_window_ms = max(1, int(auto_rerank_window_ms))
+        self._batch_seq = 0
         self._gallery = StreamingVectorGallery(dim=512, use_rust=self._cfg.use_rust_gallery)
         self._obs_by_uid: dict[str, TrackletObservation] = {}
         self._uid_to_gid: dict[str, str] = {}
@@ -252,13 +257,24 @@ class OnlineMtmcAssociator:
         st = self._check_st(obs, cand_obs)
         sim = _obs_pair_sim(obs, cand_obs.emb, cand_obs.alt_emb, cand_obs.part_vis)
         if cand_gid is not None and cand_gid in self._global_ema:
+            ema_vec = self._global_ema[cand_gid]
             sim_ema = part_aware_cosine_sim(
                 obs.emb,
-                self._global_ema[cand_gid],
+                ema_vec,
                 part_vis_q=obs.part_vis,
                 part_vis_p=(1.0, 1.0),
             )
-            sim = 0.5 * sim + 0.5 * float(sim_ema)
+            if obs.alt_emb is not None:
+                sim_ema = max(
+                    sim_ema,
+                    part_aware_cosine_sim(
+                        obs.alt_emb,
+                        ema_vec,
+                        part_vis_q=obs.part_vis,
+                        part_vis_p=(1.0, 1.0),
+                    ),
+                )
+            sim = max(sim, float(sim_ema))
 
         norm_plate_c = (
             normalize_plate_text(cand_obs.plate_state.plate_text)
@@ -348,27 +364,28 @@ class OnlineMtmcAssociator:
         cands: dict[str, TrackletObservation] = {}
         if norm_plate_in:
             for hit, _, _ in self._gallery.lookup_by_plate(norm_plate_in):
-                if (
-                    hit.uid != obs.uid
-                    and hit.camera_id != obs.camera_id
-                    and hit.uid in self._obs_by_uid
-                ):
+                if hit.uid != obs.uid and hit.uid in self._obs_by_uid:
                     cands[hit.uid] = self._obs_by_uid[hit.uid]
 
-        # Windowed visual search via Rust SIMD / NumPy gallery
+        # Windowed visual search via Rust SIMD / NumPy gallery (overlap gated downstream)
         win_ms = int(self._cfg.window_sec * 1000.0)
-        hits: list[GalleryHit] = self._gallery.search(
-            obs.emb,
-            exclude_cam=obs.camera_id,
-            allowed_classes=_compatible_classes(obs.class_name),
-            min_t_ms=max(0, obs.t_start_ms - win_ms),
-            max_t_ms=obs.t_end_ms + win_ms,
-            top_k=24,
-            query_part_vis=obs.part_vis,
-        )
-        for hit in hits:
-            if hit.uid != obs.uid and hit.uid in self._obs_by_uid:
-                cands[hit.uid] = self._obs_by_uid[hit.uid]
+        allowed_classes = _compatible_classes(obs.class_name)
+        min_t_ms = max(0, obs.t_start_ms - win_ms)
+        max_t_ms = obs.t_end_ms + win_ms
+        query_embs = [obs.emb] if obs.alt_emb is None else [obs.emb, obs.alt_emb]
+        for query_emb in query_embs:
+            hits: list[GalleryHit] = self._gallery.search(
+                query_emb,
+                exclude_cam=None,
+                allowed_classes=allowed_classes,
+                min_t_ms=min_t_ms,
+                max_t_ms=max_t_ms,
+                top_k=48,
+                query_part_vis=obs.part_vis,
+            )
+            for hit in hits:
+                if hit.uid != obs.uid and hit.uid in self._obs_by_uid:
+                    cands[hit.uid] = self._obs_by_uid[hit.uid]
         return list(cands.values())
 
     def _finalize_link(
@@ -435,6 +452,7 @@ class OnlineMtmcAssociator:
             return []
 
         per_obs_scores: list[dict[str, tuple[str, float, float, float, str]]] = []
+        per_obs_plates: list[tuple[str | None, bool]] = []
         gid_pool_set: set[str] = set()
 
         for obs in observations:
@@ -448,6 +466,7 @@ class OnlineMtmcAssociator:
                 and obs.plate_state.status == "CONFIRMED"
                 and norm_plate_in is not None
             )
+            per_obs_plates.append((norm_plate_in, is_conf_in))
             cands = self._collect_candidates(obs)
             best_by_gid: dict[str, tuple[str, float, float, float, str]] = {}
             for cand in cands:
@@ -500,6 +519,27 @@ class OnlineMtmcAssociator:
             raw_existing = self._uid_to_gid.get(obs.uid)
             existing_gid = _resolve_gid(raw_existing) if raw_existing is not None else None
             match = assigned.get(idx)
+            if match is None and existing_gid is None:
+                norm_plate_in, is_conf_in = per_obs_plates[idx]
+                best_intra: tuple[str, float, float, float, str] | None = None
+                for cand in self._collect_candidates(obs):
+                    cgid = self._uid_to_gid.get(cand.uid)
+                    if cgid is None or self._has_same_cam_overlap(cgid, obs):
+                        continue
+                    ev = self._evaluate_candidate(
+                        obs,
+                        cand,
+                        norm_plate_in=norm_plate_in,
+                        is_confirmed_in=is_conf_in,
+                        cand_gid=cgid,
+                    )
+                    if ev is None:
+                        continue
+                    tier, cost, sim, st_pen = ev
+                    if best_intra is None or cost < best_intra[1]:
+                        best_intra = (tier, cost, sim, st_pen, cgid)
+                match = best_intra
+
             if match is not None:
                 tier, cost, sim, st_pen, raw_target = match
                 target_gid = _resolve_gid(raw_target)
@@ -522,7 +562,259 @@ class OnlineMtmcAssociator:
             links.append(
                 self._finalize_link(obs, gid=gid, tier=tier, cost=cost, sim=sim, st_pen=st_pen)
             )
+        self._batch_seq += 1
+        if self._auto_rerank_interval > 0 and self._batch_seq % self._auto_rerank_interval == 0:
+            merged_pairs = self.rerank_recent_window(
+                now_ms=max(int(o.t_end_ms) for o in observations),
+                window_ms=self._auto_rerank_window_ms,
+            )
+            if merged_pairs:
+                rerank_map = dict(merged_pairs)
+                links = [
+                    lk.model_copy(update={"global_id": rerank_map.get(lk.global_id, lk.global_id)})
+                    for lk in links
+                ]
         return links
+
+    def rerank_recent_window(
+        self,
+        now_ms: int,
+        window_ms: int = 15_000,
+        *,
+        min_visual_sim: float | None = None,
+        max_cost: float | None = None,
+        jaccard_threshold: float = 0.45,
+    ) -> list[tuple[str, str]]:
+        """Re-rank recent global IDs and merge fragmented tracks with compatible appearance & ST."""
+        cutoff_ms = int(now_ms) - max(0, int(window_ms))
+        recent_records: list[tuple[int, str, list[TrackletObservation]]] = []
+        for gid, uids in self._gid_members.items():
+            members = [self._obs_by_uid[u] for u in uids if u in self._obs_by_uid]
+            if not members:
+                continue
+            if max(m.t_end_ms for m in members) >= cutoff_ms:
+                recent_records.append((min(m.t_start_ms for m in members), gid, members))
+
+        n = len(recent_records)
+        if n < 2:
+            return []
+        recent_records.sort(key=lambda item: (item[0], item[1]))
+
+        gids = [rec[1] for rec in recent_records]
+        members_list = [rec[2] for rec in recent_records]
+        sim_mat = np.eye(n, dtype=np.float64)
+        cannot_link = np.zeros((n, n), dtype=bool)
+        pair_info: dict[tuple[int, int], tuple[float, float, bool]] = {}
+        hard_st_blocks = {
+            "same_camera_overlap",
+            "overlap_world_dist_exceeded",
+            "impossible_simultaneous_transit",
+            "transition_window_miss",
+            "zone_transit_window_miss",
+        }
+
+        for i in range(n):
+            gid_i = gids[i]
+            mems_i = members_list[i]
+            for j in range(i + 1, n):
+                gid_j = gids[j]
+                mems_j = members_list[j]
+                blocked = False
+                any_st_allowed = False
+                any_confirmed_plate = False
+                best_sim = -1.0
+                best_cost = 1e6
+
+                for mi in mems_i:
+                    pi = (
+                        normalize_plate_text(mi.plate_state.plate_text)
+                        if mi.plate_state is not None and mi.plate_state.plate_text
+                        else None
+                    )
+                    ci_conf = bool(
+                        mi.plate_state is not None
+                        and mi.plate_state.status == "CONFIRMED"
+                        and pi is not None
+                    )
+                    for mj in mems_j:
+                        if mi.camera_id == mj.camera_id and min(mi.t_end_ms, mj.t_end_ms) >= max(
+                            mi.t_start_ms, mj.t_start_ms
+                        ):
+                            blocked = True
+                            break
+                        cls_pen = class_compatibility_penalty(mi.class_name, mj.class_name)
+                        if cls_pen is None:
+                            blocked = True
+                            break
+
+                        pj = (
+                            normalize_plate_text(mj.plate_state.plate_text)
+                            if mj.plate_state is not None and mj.plate_state.plate_text
+                            else None
+                        )
+                        cj_conf = bool(
+                            mj.plate_state is not None
+                            and mj.plate_state.status == "CONFIRMED"
+                            and pj is not None
+                        )
+                        pair_sim = _obs_pair_sim(mi, mj.emb, mj.alt_emb, mj.part_vis)
+                        for ema_gid, q_obs in ((gid_i, mj), (gid_j, mi)):
+                            if ema_gid in self._global_ema:
+                                ema_vec = self._global_ema[ema_gid]
+                                pair_sim = max(
+                                    pair_sim,
+                                    part_aware_cosine_sim(
+                                        q_obs.emb,
+                                        ema_vec,
+                                        part_vis_q=q_obs.part_vis,
+                                        part_vis_p=(1.0, 1.0),
+                                    ),
+                                )
+                                if q_obs.alt_emb is not None:
+                                    pair_sim = max(
+                                        pair_sim,
+                                        part_aware_cosine_sim(
+                                            q_obs.alt_emb,
+                                            ema_vec,
+                                            part_vis_q=q_obs.part_vis,
+                                            part_vis_p=(1.0, 1.0),
+                                        ),
+                                    )
+
+                        if ci_conf and cj_conf and pi != pj:
+                            d_ocr = vn_ocr_confusion_distance(str(pi), str(pj))
+                            if not (0.0 < d_ocr <= 1.0 and pair_sim >= 0.55):
+                                blocked = True
+                                break
+
+                        st = self._check_st(mi, mj)
+                        if not st.allowed:
+                            if st.reason in hard_st_blocks:
+                                blocked = True
+                                break
+                            continue
+
+                        any_st_allowed = True
+                        best_sim = max(best_sim, pair_sim)
+                        d_attr = (
+                            bhattacharyya_distance(mi.attr_hist, mj.attr_hist)
+                            if (mi.attr_hist is not None and mj.attr_hist is not None)
+                            else 0.35
+                        )
+                        c_vis = (
+                            0.65 * (1.0 - pair_sim) + 0.10 * d_attr + 0.25 * st.penalty + cls_pen
+                        )
+                        best_cost = min(best_cost, c_vis)
+                        if (
+                            ci_conf
+                            and cj_conf
+                            and pi == pj
+                            and pair_sim >= self._cfg.min_plate_vis_sanity
+                        ):
+                            any_confirmed_plate = True
+                            c_plate = 0.05 + 0.15 * st.penalty + 0.5 * cls_pen
+                            best_cost = min(best_cost, c_plate)
+                    if blocked:
+                        break
+
+                if blocked or not any_st_allowed:
+                    cannot_link[i, j] = cannot_link[j, i] = True
+                    sim_mat[i, j] = sim_mat[j, i] = -1.0
+                else:
+                    sim_mat[i, j] = sim_mat[j, i] = best_sim
+                    pair_info[(i, j)] = (best_cost, best_sim, any_confirmed_plate)
+
+        jaccard_dist = (
+            _compute_masked_jaccard(
+                sim_mat,
+                cannot_link,
+                k1=min(self._cfg.offline_k1, n),
+                k2=min(self._cfg.offline_k2, n),
+                lambda_val=self._cfg.offline_lambda,
+            )
+            if n >= 3
+            else None
+        )
+
+        eff_min_sim = 0.78 if min_visual_sim is None else float(min_visual_sim)
+        eff_max_cost = max(self._cfg.tau_visual, 0.24) if max_cost is None else float(max_cost)
+        candidates: list[tuple[float, int, int]] = []
+        for (i, j), (best_cost, best_sim, same_plate) in pair_info.items():
+            passes_jaccard = (
+                jaccard_dist is not None
+                and best_sim >= eff_min_sim
+                and float(jaccard_dist[i, j]) <= jaccard_threshold
+            )
+            if (
+                same_plate
+                or (best_sim >= eff_min_sim and best_cost <= eff_max_cost)
+                or passes_jaccard
+            ):
+                candidates.append((best_cost, i, j))
+        candidates.sort()
+
+        redirect: dict[str, str] = {}
+
+        def _resolve(gid: str) -> str:
+            cur = gid
+            seen: set[str] = set()
+            while cur in redirect and cur not in seen:
+                seen.add(cur)
+                cur = redirect[cur]
+            return cur
+
+        def _can_merge_gids(keeper_gid: str, loser_gid: str) -> bool:
+            k_mems = [
+                self._obs_by_uid[u]
+                for u in self._gid_members.get(keeper_gid, ())
+                if u in self._obs_by_uid
+            ]
+            l_mems = [
+                self._obs_by_uid[u]
+                for u in self._gid_members.get(loser_gid, ())
+                if u in self._obs_by_uid
+            ]
+            for mk in k_mems:
+                pk = (
+                    normalize_plate_text(mk.plate_state.plate_text)
+                    if mk.plate_state is not None and mk.plate_state.plate_text
+                    else None
+                )
+                ck = bool(
+                    mk.plate_state is not None
+                    and mk.plate_state.status == "CONFIRMED"
+                    and pk is not None
+                )
+                for ml in l_mems:
+                    if class_compatibility_penalty(mk.class_name, ml.class_name) is None:
+                        return False
+                    pl = (
+                        normalize_plate_text(ml.plate_state.plate_text)
+                        if ml.plate_state is not None and ml.plate_state.plate_text
+                        else None
+                    )
+                    cl = bool(
+                        ml.plate_state is not None
+                        and ml.plate_state.status == "CONFIRMED"
+                        and pl is not None
+                    )
+                    if ck and cl and pk != pl:
+                        sim_kl = _obs_pair_sim(mk, ml.emb, ml.alt_emb, ml.part_vis)
+                        d_ocr = vn_ocr_confusion_distance(str(pk), str(pl))
+                        if not (0.0 < d_ocr <= 1.0 and sim_kl >= 0.55):
+                            return False
+            return True
+
+        merged_pairs: list[tuple[str, str]] = []
+        for _, i, j in candidates:
+            keeper = _resolve(gids[i])
+            loser = _resolve(gids[j])
+            if keeper == loser or not _can_merge_gids(keeper, loser):
+                continue
+            if self._merge_global_ids(loser, keeper, reason="RERANK_WINDOW"):
+                redirect[loser] = keeper
+                merged_pairs.append((loser, keeper))
+        return merged_pairs
 
     def evict_expired(self, current_ms: int) -> int:
         cutoff = int(current_ms) - int(round(self._cfg.window_sec * 1000.0))

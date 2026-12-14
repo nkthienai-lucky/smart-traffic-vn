@@ -45,13 +45,20 @@ _MILITARY_PREFIXES = (
     r"TC|TH|TK|TM|TR|TT|VB|VC|VK|VT"
 )
 
+_UNASSIGNED_PROVINCES: frozenset[int] = frozenset({13, 42, 44, 45, 46, 87})
+
 # Civil & special VN plate patterns after stripping separators (-, ., space).
+# Standard civil series letters exclude I, J, O, Q, W; province codes start at 11..99.
 VN_PLATE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^[0-9]{2}[A-Z][0-9]{4,5}$"),  # Civil car: 30H12345
-    re.compile(r"^[0-9]{2}[A-Z][A-Z0-9][0-9]{4,5}$"),  # Motorbike/2-letter: 59Y173281
-    re.compile(r"^[0-9]{2}(?:MĐ|TĐ)[0-9]?[0-9]{4,5}$"),  # Electric motorbike: 60MĐ101657, 50TĐ03010
-    re.compile(r"^[0-9]{2}(?:LD|KT|NG|NN|QT|CV|DA|MK|MD|TD|HC)[0-9]{4,5}$"),
-    re.compile(r"^[0-9]{2}(?:NG|NN|QT|CV)[0-9]{5,7}$"),
+    re.compile(r"^(?:1[1-9]|[2-9][0-9])[A-HK-NPR-VXYZ][0-9]{4,5}$"),  # Civil car: 30H12345
+    re.compile(
+        r"^(?:1[1-9]|[2-9][0-9])[A-HK-NPR-VXYZ][A-HK-NPR-VXYZ0-9][0-9]{4,5}$"
+    ),  # Motorbike/2-letter: 59Y173281
+    re.compile(
+        r"^(?:1[1-9]|[2-9][0-9])(?:MĐ|TĐ)[0-9]?[0-9]{4,5}$"
+    ),  # Electric motorbike: 60MĐ101657, 50TĐ03010
+    re.compile(r"^(?:1[1-9]|[2-9][0-9])(?:LD|KT|NG|NN|QT|CV|DA|MK|MD|TD|HC)[0-9]{4,5}$"),
+    re.compile(r"^(?:1[1-9]|[2-9][0-9])(?:NG|NN|QT|CV)[0-9]{5,7}$"),
     re.compile(rf"^(?:{_MILITARY_PREFIXES})[0-9]{{4,5}}$"),
 )
 
@@ -61,7 +68,8 @@ _TEMPLATES_BY_LEN: dict[int, tuple[str, ...]] = {
     7: ("DDLDDDD", "LLDDDDD"),
     8: ("DDLDDDDD", "DDLADDDD", "DDLLDDDD"),
     9: ("DDLADDDDD", "DDLLDDDDD"),
-    10: ("DDLAADDDDD", "DDLLDDDDDD"),
+    10: ("DDLLDDDDDD",),
+    11: ("DDLLDDDDDDD",),
 }
 
 
@@ -75,6 +83,10 @@ def is_valid_vn_plate(norm_text: str) -> bool:
     """Check normalized plate text against Vietnamese license plate grammar."""
     if not norm_text:
         return False
+    if len(norm_text) >= 2 and norm_text[0].isdigit() and norm_text[1].isdigit():
+        prov = int(norm_text[:2])
+        if prov < 11 or prov in _UNASSIGNED_PROVINCES:
+            return False
     return any(pat.fullmatch(norm_text) is not None for pat in VN_PLATE_PATTERNS)
 
 
@@ -109,12 +121,18 @@ def _slot_candidates(
     elif role == "L":
         if ("A" <= ch <= "Z") or ch == "Đ":
             cands.append((ch, 0, _prob(ch)))
-            for alt in _LETTER_CONFUSIONS.get(ch, ()):
-                if all(c != alt for c, _, _ in cands):
-                    cands.append((alt, 1, _prob(alt)))
-        else:
-            for alt in _LETTER_CONFUSIONS.get(ch, ()):
+        for alt in _LETTER_CONFUSIONS.get(ch, ()):
+            if all(c != alt for c, _, _ in cands):
                 cands.append((alt, 1, _prob(alt)))
+        if pos_probs is not None:
+            letter_slice = pos_probs[10:]
+            top_offsets = np.argsort(letter_slice)[::-1][:2]
+            for offset_np in top_offsets:
+                offset = int(offset_np)
+                best_l = VN_OCR_ALPHABET[10 + offset]
+                p_val = float(letter_slice[offset])
+                if p_val >= 0.10 and all(c != best_l for c, _, _ in cands):
+                    cands.append((best_l, 1, p_val))
     else:  # 'A' alphanumeric (can also convert D->Đ for TĐ/MĐ slots)
         cands.append((ch, 0, _prob(ch)))
         for alt in _LETTER_CONFUSIONS.get(ch, ()) + _DIGIT_CONFUSIONS.get(ch, ()):
@@ -145,14 +163,9 @@ def correct_plate_with_grammar(
     best_valid: tuple[int, float, str] | None = None
 
     for tmpl in templates:
-        # Special template 'DDLAADDDDD' only when pos 2..3 can form MĐ/TĐ.
-        eff_roles = tmpl
-        if tmpl == "DDLAADDDDD":
-            eff_roles = "DDLLDDDDDD"
-
         slot_lists: list[list[tuple[str, int, float]]] = []
         possible = True
-        for i, role in enumerate(eff_roles):
+        for i, role in enumerate(tmpl):
             opts = _slot_candidates(
                 norm[i], role, probs_aligned[i] if probs_aligned is not None else None
             )

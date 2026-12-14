@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -11,7 +12,10 @@ import numpy as np
 
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, get_logger
-from traffic_vn.lpr.ctc_decode import ctc_greedy_decode_with_probs
+from traffic_vn.lpr.ctc_decode import (
+    ctc_beam_decode_with_grammar,
+    ctc_greedy_decode_with_probs,
+)
 from traffic_vn.lpr.grammar import VN_OCR_ALPHABET, correct_plate_with_grammar
 from traffic_vn.schemas import OcrReadResult
 
@@ -45,6 +49,8 @@ class OnnxPlateOcr:
         providers: Sequence[str] | None = None,
         runner: TensorRunner | None = None,
         out_wh: tuple[int, int] = (160, 40),
+        use_beam_search: bool = True,
+        beam_width: int = 10,
         logger: StructuredLogger | None = None,
     ) -> None:
         from traffic_vn.runtime.backends import OnnxTensorRunner
@@ -54,6 +60,8 @@ class OnnxPlateOcr:
 
         self._onnx_path = Path(onnx_path) if onnx_path is not None else None
         self._out_wh = out_wh
+        self._use_beam_search = bool(use_beam_search)
+        self._beam_width = max(1, int(beam_width))
         self._logger = logger or get_logger("ocr_onnx_detector")
 
         if runner is not None:
@@ -110,18 +118,24 @@ class OnnxPlateOcr:
         raw = self._runner.infer(chw[None, ...])
         arr = np.asarray(raw, dtype=np.float32)
         if arr.ndim == 3:
-            return np.asarray(arr[0], dtype=np.float32)
-        return arr
+            arr = np.asarray(arr[0], dtype=np.float32)
+        return np.asarray(np.nan_to_num(arr, nan=0.0, posinf=50.0, neginf=-50.0), dtype=np.float32)
 
     def predict_with_probs(self, plate_bgr: np.ndarray) -> tuple[OcrReadResult, np.ndarray]:
         """Decode plate image and return both schema `OcrReadResult` and `(L, 37)` probs."""
         logits = self.predict_raw_logits(plate_bgr)
-        raw_text, char_probs, mean_conf = ctc_greedy_decode_with_probs(logits)
-        corrected_text, is_valid = correct_plate_with_grammar(raw_text, char_probs=char_probs)
+        if self._use_beam_search and self._beam_width > 1:
+            raw_text, corrected_text, char_probs, mean_conf, is_valid = (
+                ctc_beam_decode_with_grammar(logits, beam_width=self._beam_width)
+            )
+        else:
+            raw_text, char_probs, mean_conf = ctc_greedy_decode_with_probs(logits)
+            corrected_text, is_valid = correct_plate_with_grammar(raw_text, char_probs=char_probs)
+        conf_val = float(np.clip(mean_conf, 0.0, 1.0)) if math.isfinite(mean_conf) else 0.0
         result = OcrReadResult(
             raw_text=raw_text,
             corrected_text=corrected_text,
-            conf=float(np.clip(mean_conf, 0.0, 1.0)),
+            conf=conf_val,
             is_valid_vn_regex=is_valid,
             char_probs_shape=(int(char_probs.shape[0]), int(char_probs.shape[1])),
         )

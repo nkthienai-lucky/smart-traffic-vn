@@ -5,7 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -144,10 +145,27 @@ _COUNT_TABLE_QUERIES: dict[str, str] = {
 }
 
 
+class _ConnProxy:
+    """Delegate sqlite3.Connection access while mirroring trace callbacks to _read_conn."""
+
+    def __init__(self, write_conn: sqlite3.Connection, read_conn: sqlite3.Connection) -> None:
+        self._write_conn = write_conn
+        self._read_conn = read_conn
+
+    def set_trace_callback(self, trace_callback: Callable[[str], object] | None) -> None:
+        self._write_conn.set_trace_callback(trace_callback)
+        if self._read_conn is not self._write_conn:
+            self._read_conn.set_trace_callback(trace_callback)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._write_conn, name)
+
+
 class SQLiteEventStore:
     """Persistent WAL SQLite store safe for concurrent AI writer and FastAPI readers."""
 
     def __init__(self, db_path: str | Path) -> None:
+        raw_path = str(db_path)
         self.db_path = Path(db_path)
         self._db = SQLiteWalConnection(
             self.db_path,
@@ -157,11 +175,36 @@ class SQLiteEventStore:
             row_factory=sqlite3.Row,
         )
         self._lock = self._db.lock
-        self._conn = self._db.connection
+        self._write_conn = self._db.connection
         self._closed = False
         self._persisted_plates: dict[tuple[str, int], tuple[str, int, float]] = {}
         with self._lock:
-            self._conn.executescript(_SCHEMA_SQL)
+            self._write_conn.executescript(_SCHEMA_SQL)
+
+        if raw_path == ":memory:" or raw_path.startswith("file:"):
+            self._read_conn = self._write_conn
+            self._read_lock: threading.RLock = self._lock
+        else:
+            ro_uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+            try:
+                self._read_conn = sqlite3.connect(
+                    ro_uri,
+                    uri=True,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                self._read_conn.row_factory = sqlite3.Row
+                self._read_conn.execute("PRAGMA query_only=ON;")
+                self._read_conn.execute("PRAGMA busy_timeout=5000;")
+                self._read_lock = threading.RLock()
+            except sqlite3.Error as exc:
+                self._db.close()
+                raise AppError(
+                    ErrorCode.CV_API_001,
+                    f"Failed to initialize read-only WAL connection ({ro_uri}): {exc}",
+                ) from exc
+
+        self._conn = _ConnProxy(self._write_conn, self._read_conn)
 
     def __enter__(self) -> SQLiteEventStore:
         return self
@@ -175,9 +218,9 @@ class SQLiteEventStore:
 
     def query_journal_mode(self) -> str:
         """Query live SQLite journal_mode pragma (expected 'wal')."""
-        with self._lock:
+        with self._read_lock:
             self._ensure_open()
-            row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+            row = self._read_conn.execute("PRAGMA journal_mode;").fetchone()
             return str(row[0]) if row else "unknown"
 
     def record_flow_events(self, events: Sequence[FlowCountEvent]) -> None:
@@ -202,7 +245,7 @@ class SQLiteEventStore:
                 for ev in events
             ]
             with self._db.transaction():
-                self._conn.executemany(
+                self._write_conn.executemany(
                     """
                     INSERT OR IGNORE INTO flow_events (
                         camera_id, line_id, direction, track_id, class_id,
@@ -239,7 +282,7 @@ class SQLiteEventStore:
                 for ev in events
             ]
             with self._db.transaction():
-                self._conn.executemany(
+                self._write_conn.executemany(
                     """
                     INSERT INTO violations (
                         event_id, camera_id, track_id, violation_type, rule_id,
@@ -260,7 +303,7 @@ class SQLiteEventStore:
                 return
             rows = [(u.plate_text, u.event_id) for u in updates]
             with self._db.transaction():
-                self._conn.executemany(
+                self._write_conn.executemany(
                     "UPDATE violations SET plate_text = ? WHERE event_id = ?",
                     rows,
                 )
@@ -301,7 +344,7 @@ class SQLiteEventStore:
             if not dirty_rows:
                 return
             with self._db.transaction():
-                self._conn.executemany(
+                self._write_conn.executemany(
                     """
                     INSERT INTO confirmed_plates (
                         camera_id, track_id, plate_text, conf,
@@ -324,7 +367,7 @@ class SQLiteEventStore:
         with self._lock:
             self._ensure_open()
             with self._db.transaction():
-                self._conn.execute(
+                self._write_conn.execute(
                     """
                     INSERT INTO telemetry_snapshots (
                         ts_iso, profile_name, backend, camera_id, frame_idx,
@@ -353,9 +396,9 @@ class SQLiteEventStore:
 
     def query_telemetry(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """Fetch latest telemetry snapshots ordered descending by id."""
-        with self._lock:
+        with self._read_lock:
             self._ensure_open()
-            cur = self._conn.execute(
+            cur = self._read_conn.execute(
                 "SELECT * FROM telemetry_snapshots ORDER BY id DESC LIMIT ?",
                 (max(1, int(limit)),),
             )
@@ -363,9 +406,9 @@ class SQLiteEventStore:
 
     def query_flow(self, *, limit: int = 100) -> dict[str, Any]:
         """Return aggregated directional class totals and recent line-crossing events."""
-        with self._lock:
+        with self._read_lock:
             self._ensure_open()
-            agg_rows = self._conn.execute(
+            agg_rows = self._read_conn.execute(
                 """
                 SELECT line_id, direction, class_name, COUNT(*) AS cnt
                 FROM flow_events
@@ -378,7 +421,7 @@ class SQLiteEventStore:
                 dir_map = line_map.setdefault(str(r["direction"]), {})
                 dir_map[str(r["class_name"])] = int(r["cnt"])
 
-            recent_rows = self._conn.execute(
+            recent_rows = self._read_conn.execute(
                 "SELECT * FROM flow_events ORDER BY id DESC LIMIT ?",
                 (max(1, int(limit)),),
             ).fetchall()
@@ -386,9 +429,9 @@ class SQLiteEventStore:
 
     def query_plates(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """Fetch confirmed license plates ordered by latest updated_frame_idx."""
-        with self._lock:
+        with self._read_lock:
             self._ensure_open()
-            cur = self._conn.execute(
+            cur = self._read_conn.execute(
                 "SELECT * FROM confirmed_plates ORDER BY updated_frame_idx DESC LIMIT ?",
                 (max(1, int(limit)),),
             )
@@ -396,9 +439,9 @@ class SQLiteEventStore:
 
     def query_violations(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """Fetch violation events ordered by most recent ts_ms."""
-        with self._lock:
+        with self._read_lock:
             self._ensure_open()
-            cur = self._conn.execute(
+            cur = self._read_conn.execute(
                 "SELECT * FROM violations ORDER BY ts_ms DESC, frame_idx DESC LIMIT ?",
                 (max(1, int(limit)),),
             )
@@ -411,7 +454,7 @@ class SQLiteEventStore:
             if not links:
                 return
             with self._db.transaction():
-                self._conn.executemany(
+                self._write_conn.executemany(
                     """
                     INSERT INTO global_tracks (
                         global_id, class_name, plate_text, first_seen_ms, last_seen_ms
@@ -432,7 +475,7 @@ class SQLiteEventStore:
                         for lk in links
                     ],
                 )
-                self._conn.executemany(
+                self._write_conn.executemany(
                     """
                     INSERT INTO tracklet_links (
                         camera_id, track_id, global_id, class_name, plate_text,
@@ -465,7 +508,7 @@ class SQLiteEventStore:
                         for lk in links
                     ],
                 )
-                self._conn.execute(
+                self._write_conn.execute(
                     "DELETE FROM global_tracks WHERE global_id NOT IN "
                     "(SELECT DISTINCT global_id FROM tracklet_links)"
                 )
@@ -477,7 +520,7 @@ class SQLiteEventStore:
             if not anomalies:
                 return
             with self._db.transaction():
-                self._conn.executemany(
+                self._write_conn.executemany(
                     """
                     INSERT OR IGNORE INTO plate_anomalies (
                         anomaly_id, plate_text, cam_a, track_a, cam_b, track_b,
@@ -503,9 +546,9 @@ class SQLiteEventStore:
 
     def query_global_tracks(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """Fetch global cross-camera tracks and attached per-camera tracklet links."""
-        with self._lock:
+        with self._read_lock:
             self._ensure_open()
-            grows = self._conn.execute(
+            grows = self._read_conn.execute(
                 "SELECT * FROM global_tracks ORDER BY last_seen_ms DESC LIMIT ?",
                 (max(1, int(limit)),),
             ).fetchall()
@@ -518,7 +561,7 @@ class SQLiteEventStore:
             for start in range(0, len(global_ids), chunk_size):
                 chunk = global_ids[start : start + chunk_size]
                 placeholders = ",".join("?" for _ in chunk)
-                link_rows = self._conn.execute(
+                link_rows = self._read_conn.execute(
                     f"SELECT * FROM tracklet_links WHERE global_id IN ({placeholders}) "
                     "ORDER BY first_seen_ms ASC",
                     chunk,
@@ -536,9 +579,9 @@ class SQLiteEventStore:
 
     def query_plate_anomalies(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """Fetch duplicate-plate anomaly events."""
-        with self._lock:
+        with self._read_lock:
             self._ensure_open()
-            rows = self._conn.execute(
+            rows = self._read_conn.execute(
                 "SELECT * FROM plate_anomalies ORDER BY ts_b_ms DESC LIMIT ?",
                 (max(1, int(limit)),),
             ).fetchall()
@@ -560,27 +603,30 @@ class SQLiteEventStore:
         sql = _COUNT_TABLE_QUERIES.get(table)
         if sql is None:
             raise ValueError(f"Unsupported table name: {table!r}")
-        with self._lock:
+        with self._read_lock:
             self._ensure_open()
-            row = self._conn.execute(sql).fetchone()
+            row = self._read_conn.execute(sql).fetchone()
             return int(row[0]) if row else 0
 
     def row_counts(self) -> dict[str, int]:
         """Return exact row counts across all tables (useful for soak test checks)."""
-        with self._lock:
+        with self._read_lock:
             self._ensure_open()
             out: dict[str, int] = {}
             for key, sql in _COUNT_TABLE_QUERIES.items():
                 out_key = "telemetry_snapshots" if key == "telemetry" else key
-                row = self._conn.execute(sql).fetchone()
+                row = self._read_conn.execute(sql).fetchone()
                 out[out_key] = int(row[0]) if row else 0
             return out
 
     def close(self) -> None:
-        """Checkpoint WAL cleanly and close SQLite connection."""
-        with self._lock:
+        """Checkpoint WAL cleanly and close SQLite writer and reader connections."""
+        with self._lock, self._read_lock:
             if not self._closed:
                 self._closed = True
+                if self._read_conn is not self._write_conn:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._read_conn.close()
                 with contextlib.suppress(sqlite3.Error):
-                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    self._write_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
                 self._db.close()

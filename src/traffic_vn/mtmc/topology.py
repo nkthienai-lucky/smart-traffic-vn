@@ -313,17 +313,19 @@ class SpatioTemporalGraph:
                 return StCheckResult(False, 1.0, "same_camera_overlap")
             return StCheckResult(True, 0.25, "same_camera_sequential")
 
-        norm_cls = normalize_canonical_class_name(class_a)
-        _ = normalize_canonical_class_name(class_b)
+        norm_cls_a = normalize_canonical_class_name(class_a)
+        norm_cls_b = normalize_canonical_class_name(class_b)
 
         # 1. Temporal overlap path for overlapping FOV pairs
         has_time_overlap = min(t_end_a, t_end_b) >= max(t_start_a, t_start_b)
         if has_time_overlap and (cam_a, cam_b) in self.overlap_pairs:
             if world_xy_a is not None and world_xy_b is not None:
                 dist_m = math.hypot(world_xy_a[0] - world_xy_b[0], world_xy_a[1] - world_xy_b[1])
-                nom = float(self._cfg.d_max_nominal_m.get(norm_cls, 4.5))  # type: ignore[call-overload]
-                occ = float(self._cfg.d_max_occluded_m.get(norm_cls, 6.5))  # type: ignore[call-overload]
-                limit = occ if is_occluded else nom
+                nom_a = float(self._cfg.d_max_nominal_m.get(norm_cls_a, 4.5))  # type: ignore[call-overload]
+                nom_b = float(self._cfg.d_max_nominal_m.get(norm_cls_b, 4.5))  # type: ignore[call-overload]
+                occ_a = float(self._cfg.d_max_occluded_m.get(norm_cls_a, 6.5))  # type: ignore[call-overload]
+                occ_b = float(self._cfg.d_max_occluded_m.get(norm_cls_b, 6.5))  # type: ignore[call-overload]
+                limit = max(occ_a, occ_b) if is_occluded else max(nom_a, nom_b)
                 if dist_m > limit:
                     return StCheckResult(
                         False, 1.0, "overlap_world_dist_exceeded", overlap_dist_m=dist_m
@@ -339,10 +341,12 @@ class SpatioTemporalGraph:
             fc, tc, ez, nz, dt = cam_b, cam_a, exit_zone_b, entry_zone_a, t_start_a - t_end_b
         else:
             # Time overlap without declared overlap_pairs: allow unless disconnected.
-            edge_ab = self.transitions.get((cam_a, cam_b)) or self.transitions.get((cam_b, cam_a))
-            if edge_ab is None and (cam_a, cam_b) not in self.overlap_pairs:
+            e_ab = self.transitions.get((cam_a, cam_b))
+            e_ba = self.transitions.get((cam_b, cam_a))
+            edges = [e for e in (e_ab, e_ba) if e is not None]
+            if not edges and (cam_a, cam_b) not in self.overlap_pairs:
                 return StCheckResult(False, 1.0, "non_overlapping_disconnected")
-            if edge_ab is not None and edge_ab.t_min_ms > 2000:
+            if edges and min(e.t_min_ms for e in edges) > 2000:
                 return StCheckResult(False, 1.0, "impossible_simultaneous_transit", dt_ms=0)
             return StCheckResult(True, 0.35, "quasi_overlap_transit", dt_ms=0)
 

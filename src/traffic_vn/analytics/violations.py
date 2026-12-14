@@ -115,6 +115,7 @@ class ViolationFSM:
         self._world_trajectories: dict[int, deque[tuple[int, float, float]]] = {}
         self._last_seen_ts_ms: dict[int, int] = {}
         self._confirmed_awaiting_plate: dict[int, list[FsmKey]] = {}
+        self._resolved_awaiting_plate: dict[int, list[str]] = {}
 
     def update(
         self,
@@ -130,29 +131,42 @@ class ViolationFSM:
         plate_updates: list[ViolationPlateUpdate] = []
         frame_states: dict[str, ViolationFsmState] = {}
 
-        # 1. Emit late plate updates for any previously confirmed violations once LPR confirms.
+        # 1. Emit late plate updates for confirmed or resolved violations once LPR confirms.
         if plate_states:
             for tid, plate_state in plate_states.items():
                 if plate_state.status != "CONFIRMED" or not plate_state.plate_text:
                     continue
-                keys = self._confirmed_awaiting_plate.pop(int(tid), None)
-                if not keys:
-                    continue
-                for key in keys:
-                    entry = self._entries.get(key)
-                    if entry is None or entry.active_event_id is None or entry.plate_attached:
-                        continue
-                    entry.plate_attached = True
-                    plate_updates.append(
-                        ViolationPlateUpdate(
-                            event_id=entry.active_event_id,
-                            camera_id=self._cfg.camera_id,
-                            track_id=int(tid),
-                            plate_text=plate_state.plate_text,
-                            frame_idx=frame_idx,
-                            ts_ms=ts_ms,
+                tid_int = int(tid)
+                keys = self._confirmed_awaiting_plate.pop(tid_int, None)
+                if keys:
+                    for key in keys:
+                        entry = self._entries.get(key)
+                        if entry is None or entry.active_event_id is None or entry.plate_attached:
+                            continue
+                        entry.plate_attached = True
+                        plate_updates.append(
+                            ViolationPlateUpdate(
+                                event_id=entry.active_event_id,
+                                camera_id=self._cfg.camera_id,
+                                track_id=tid_int,
+                                plate_text=plate_state.plate_text,
+                                frame_idx=frame_idx,
+                                ts_ms=ts_ms,
+                            )
                         )
-                    )
+                resolved_ids = self._resolved_awaiting_plate.pop(tid_int, None)
+                if resolved_ids:
+                    for event_id in resolved_ids:
+                        plate_updates.append(
+                            ViolationPlateUpdate(
+                                event_id=event_id,
+                                camera_id=self._cfg.camera_id,
+                                track_id=tid_int,
+                                plate_text=plate_state.plate_text,
+                                frame_idx=frame_idx,
+                                ts_ms=ts_ms,
+                            )
+                        )
 
         seen_keys_this_frame: set[FsmKey] = set()
 
@@ -166,11 +180,17 @@ class ViolationFSM:
 
             foot_px = HomographyProjector.footpoint_from_xyxy(tr.xyxy)
             speed_sample = speeds.get(tid)
-            world_xy = (
-                speed_sample.world_xy_m
-                if speed_sample is not None and speed_sample.world_xy_m is not None
-                else self._projector.pixel_to_world(foot_px[0], foot_px[1])
-            )
+            if speed_sample is not None:
+                world_xy: Point2D | None = (
+                    None
+                    if speed_sample.rejected_reason in {"far_field_jacobian", "behind_horizon"}
+                    else speed_sample.world_xy_m
+                )
+            else:
+                eval_xy, _, _, rej_reason = self._projector.evaluate_point(foot_px[0], foot_px[1])
+                world_xy = (
+                    None if rej_reason in {"far_field_jacobian", "behind_horizon"} else eval_xy
+                )
             if world_xy is not None:
                 self._append_world_trajectory(tid, ts_ms, world_xy)
 
@@ -318,6 +338,13 @@ class ViolationFSM:
         while traj and traj[0][0] < cutoff:
             traj.popleft()
 
+    @staticmethod
+    def _angle_against_unit(dx: float, dy: float, allowed_unit: Point2D) -> float:
+        dist = math.hypot(dx, dy)
+        dot = (dx / dist) * allowed_unit[0] + (dy / dist) * allowed_unit[1]
+        cos_theta = float(np.clip(dot, -1.0, 1.0))
+        return math.degrees(math.acos(cos_theta))
+
     def _check_wrong_way(
         self,
         tid: int,
@@ -325,31 +352,61 @@ class ViolationFSM:
         allowed_unit: Point2D,
     ) -> tuple[bool, dict[str, Any]]:
         traj = self._world_trajectories.get(tid)
-        if not traj or len(traj) < 2:
+        if not traj or len(traj) < 3:
             return (False, {})
-        curr_x, curr_y = traj[-1][1], traj[-1][2]
-        best_dist = 0.0
-        best_dx = 0.0
-        best_dy = 0.0
-        for _, px, py in traj:
-            dx = curr_x - px
-            dy = curr_y - py
-            dist = math.hypot(dx, dy)
-            if dist > best_dist:
-                best_dist = dist
-                best_dx = dx
-                best_dy = dy
-        if best_dist < float(self._rules.wrong_way_min_dist_m) or best_dist <= 1e-6:
+
+        min_dist = float(self._rules.wrong_way_min_dist_m)
+        min_angle = float(self._rules.wrong_way_min_angle_deg)
+        pts = list(traj)
+        n = len(pts)
+
+        if n >= 6:
+            hx = sorted((pts[0][1], pts[1][1], pts[2][1]))[1]
+            hy = sorted((pts[0][2], pts[1][2], pts[2][2]))[1]
+            tx = sorted((pts[-3][1], pts[-2][1], pts[-1][1]))[1]
+            ty = sorted((pts[-3][2], pts[-2][2], pts[-1][2]))[1]
+            dx = tx - hx
+            dy = ty - hy
+        else:
+            dx = pts[-1][1] - pts[0][1]
+            dy = pts[-1][2] - pts[0][2]
+            dist_raw = math.hypot(dx, dy)
+            if dist_raw < min_dist or dist_raw <= 1e-6:
+                return (False, {})
+            if self._angle_against_unit(dx, dy, allowed_unit) <= min_angle:
+                return (False, {})
+            step_dxs = [pts[i + 1][1] - pts[i][1] for i in range(n - 1)]
+            step_dys = [pts[i + 1][2] - pts[i][2] for i in range(n - 1)]
+            if n == 3:
+                for sx, sy in zip(step_dxs, step_dys, strict=True):
+                    if math.hypot(sx, sy) <= 1e-6:
+                        return (False, {})
+                    if self._angle_against_unit(sx, sy, allowed_unit) <= min_angle:
+                        return (False, {})
+            else:
+                inner_dx = pts[-2][1] - pts[1][1]
+                inner_dy = pts[-2][2] - pts[1][2]
+                if math.hypot(inner_dx, inner_dy) <= 1e-6:
+                    return (False, {})
+                if self._angle_against_unit(inner_dx, inner_dy, allowed_unit) <= min_angle:
+                    return (False, {})
+                med_sx = float(np.median(step_dxs))
+                med_sy = float(np.median(step_dys))
+                if math.hypot(med_sx, med_sy) <= 1e-6:
+                    return (False, {})
+                if self._angle_against_unit(med_sx, med_sy, allowed_unit) <= min_angle:
+                    return (False, {})
+
+        dist = math.hypot(dx, dy)
+        if dist < min_dist or dist <= 1e-6:
             return (False, {})
-        dot = (best_dx / best_dist) * allowed_unit[0] + (best_dy / best_dist) * allowed_unit[1]
-        cos_theta = float(np.clip(dot, -1.0, 1.0))
-        angle_deg = math.degrees(math.acos(cos_theta))
-        matched = angle_deg > float(self._rules.wrong_way_min_angle_deg)
+        angle_deg = self._angle_against_unit(dx, dy, allowed_unit)
+        matched = angle_deg > min_angle
         return (
             matched,
             {
                 "angle_deg": round(angle_deg, 2),
-                "displacement_m": round(best_dist, 3),
+                "displacement_m": round(dist, 3),
                 "ts_ms": ts_ms,
             },
         )
@@ -364,7 +421,9 @@ class ViolationFSM:
     ) -> tuple[bool, dict[str, Any]]:
         if world_xy is None:
             return (False, {})
-        if speed_kmh is not None and speed_kmh > float(self._rules.illegal_stop_max_kmh):
+        if speed_kmh is None or not math.isfinite(speed_kmh):
+            return (False, {})
+        if speed_kmh > float(self._rules.illegal_stop_max_kmh):
             return (False, {})
         if entry.anchor_world_xy is None:
             entry.anchor_world_xy = world_xy
@@ -498,6 +557,8 @@ class ViolationFSM:
             keys.remove(key)
             if not keys:
                 self._confirmed_awaiting_plate.pop(key[0], None)
+        if entry.active_event_id is not None and not entry.plate_attached:
+            self._resolved_awaiting_plate.setdefault(key[0], []).append(entry.active_event_id)
         entry.active_event_id = None
         entry.plate_attached = False
         self._reset_to_idle(entry)
@@ -513,6 +574,7 @@ class ViolationFSM:
             self._last_seen_ts_ms.pop(tid, None)
             self._world_trajectories.pop(tid, None)
             self._confirmed_awaiting_plate.pop(tid, None)
+            self._resolved_awaiting_plate.pop(tid, None)
         for key in [k for k in self._entries if k[0] in stale_ids]:
             self._entries.pop(key, None)
 

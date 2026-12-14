@@ -211,9 +211,10 @@ class LazyLprTrigger:
         for tid in active_track_ids:
             if frame_idx is not None:
                 self._last_seen[tid] = max(self._last_seen.get(tid, 0), frame_idx)
+        candidate_tids = set(self._last_seen).union(self._attempts, self._last_attempt)
         stale = [
             tid
-            for tid in self._attempts
+            for tid in candidate_tids
             if tid not in active_track_ids
             and (frame_idx is None or (frame_idx - self._last_seen.get(tid, 0)) > grace_frames)
         ]

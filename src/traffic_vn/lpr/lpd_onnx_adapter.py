@@ -52,7 +52,15 @@ def decode_lpd_onnx_output(
     cls_ids = np.argmax(cls_scores, axis=1)
     confs = cls_scores[np.arange(len(preds)), cls_ids]
 
-    keep_mask = confs >= conf_floor
+    with np.errstate(invalid="ignore"):
+        keep_mask = (
+            np.isfinite(confs)
+            & (confs >= conf_floor)
+            & (confs <= 1.0)
+            & np.all(np.isfinite(preds[:, :4]), axis=1)
+            & (preds[:, 2] > 0.0)
+            & (preds[:, 3] > 0.0)
+        )
     if not np.any(keep_mask):
         return []
 
