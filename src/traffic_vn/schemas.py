@@ -903,10 +903,36 @@ class MultiCamProfileConfig(_StrictModel):
     mtmc: MtmcConfig = Field(default_factory=MtmcConfig)
     reid: ReidConfig = Field(default_factory=ReidConfig)
 
+    @model_validator(mode="after")
+    def _validate_multicam_profile(self) -> MultiCamProfileConfig:
+        if (self.target_width is None) != (self.target_height is None):
+            raise ValueError("target_width and target_height must both be set or both None")
+        if (
+            self.target_width is not None
+            and self.target_height is not None
+            and self.ingest_kind == "nvdec"
+            and (self.target_width % 2 != 0 or self.target_height % 2 != 0)
+        ):
+            raise ValueError("nvdec target resolution must use even width and height")
+
+        seen_cams: set[str] = set()
+        for stream in self.streams:
+            if stream.camera_id in seen_cams:
+                raise ValueError(f"Duplicate camera_id in streams: {stream.camera_id!r}")
+            seen_cams.add(stream.camera_id)
+
+        for transition in self.transitions:
+            if transition.from_cam not in seen_cams or transition.to_cam not in seen_cams:
+                raise ValueError(
+                    f"Transition {transition.from_cam!r} -> {transition.to_cam!r} "
+                    "references unknown camera_id"
+                )
+        return self
+
 
 class CalibrationValidateRequest(_StrictModel):
     """Interactive 4-point ground-plane homography validation payload."""
 
     image_wh: tuple[PositiveInt, PositiveInt]
-    points: list[HomographyCorrespondence] = Field(min_length=4)
+    points: list[HomographyCorrespondence] = Field(min_length=4, max_length=128)
     max_meters_per_pixel: FinitePositiveFloat = 0.35

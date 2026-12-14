@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import resource
 import time
@@ -404,6 +405,7 @@ class EdgeTrafficPipeline:
         self._last_frame_idx = 0
         self._latencies_ms: list[float] = []
         self._active_backend_desc = f"veh={veh_runner.backend_name}{lpr_desc}"
+        self._closed = False
 
     def _resolve_stage_models(
         self,
@@ -573,6 +575,9 @@ class EdgeTrafficPipeline:
 
     def close(self) -> None:
         """Stop background workers cleanly so cascade metrics are safe to summarize."""
+        if self._closed:
+            return
+        self._closed = True
         if self._async_lpr is not None:
             self._async_lpr.wait_idle(timeout_sec=1.5)
             final_states = self._async_lpr.latest_states()
@@ -630,52 +635,55 @@ def run_edge_pipeline_on_source(
 
     log = logger or get_logger("edge_runner")
     cam_cfg = load_camera_config(profile.camera_config_path)
-    src = create_video_source(
-        source_uri,
-        ingest_kind=profile.ingest_kind,
-        target_width=profile.target_width,
-        target_height=profile.target_height,
-        cam_id=cam_cfg.camera_id,
-        logger=log,
-    )
     owns_store = store is None
-    active_store = store if store is not None else SQLiteEventStore(profile.db_path)
-    rerun_sink = (
-        RerunTrafficSink(profile.rerun_rrd_path, image_stride=profile.rerun_image_stride)
-        if profile.rerun_rrd_path
-        else None
-    )
-    pipeline = EdgeTrafficPipeline(
-        profile,
-        frame_width=src.width,
-        frame_height=src.height,
-        effective_fps=src.fps,
-        store=active_store,
-        rerun_sink=rerun_sink,
-        hub=hub,
-        encode_hud_jpeg=encode_hud_jpeg,
-        hud_publish_stride=hud_publish_stride,
-        logger=log,
-    )
     frames_processed = 0
-    try:
-        with src:
-            for vf in src:
-                if max_frames is not None and vf.frame_idx >= max_frames:
-                    break
-                res, snap = pipeline.process_frame(
-                    vf.frame_bgr, frame_idx=vf.frame_idx, ts_ms=vf.ts_ms
-                )
-                frames_processed += 1
-                if on_frame is not None:
-                    on_frame(res, snap)
-    finally:
-        pipeline.close()
-        if rerun_sink is not None:
-            rerun_sink.close()
-        if owns_store:
-            active_store.close()
+    with contextlib.ExitStack() as stack:
+        src = create_video_source(
+            source_uri,
+            ingest_kind=profile.ingest_kind,
+            target_width=profile.target_width,
+            target_height=profile.target_height,
+            cam_id=cam_cfg.camera_id,
+            logger=log,
+        )
+        stack.callback(src.close)
 
-    summary = pipeline.build_summary(frames_processed=frames_processed)
-    summary["ingest_active_kind"] = src.active_kind
+        if owns_store:
+            active_store = stack.enter_context(SQLiteEventStore(profile.db_path))
+        else:
+            assert store is not None
+            active_store = store
+
+        rerun_sink: RerunTrafficSink | None = None
+        if profile.rerun_rrd_path:
+            rerun_sink = RerunTrafficSink(
+                profile.rerun_rrd_path, image_stride=profile.rerun_image_stride
+            )
+            stack.callback(rerun_sink.close)
+
+        pipeline = EdgeTrafficPipeline(
+            profile,
+            frame_width=src.width,
+            frame_height=src.height,
+            effective_fps=src.fps,
+            store=active_store,
+            rerun_sink=rerun_sink,
+            hub=hub,
+            encode_hud_jpeg=encode_hud_jpeg,
+            hud_publish_stride=hud_publish_stride,
+            logger=log,
+        )
+        stack.callback(pipeline.close)
+
+        for vf in src:
+            if max_frames is not None and vf.frame_idx >= max_frames:
+                break
+            res, snap = pipeline.process_frame(vf.frame_bgr, frame_idx=vf.frame_idx, ts_ms=vf.ts_ms)
+            frames_processed += 1
+            if on_frame is not None:
+                on_frame(res, snap)
+
+        pipeline.close()
+        summary = pipeline.build_summary(frames_processed=frames_processed)
+        summary["ingest_active_kind"] = src.active_kind
     return summary

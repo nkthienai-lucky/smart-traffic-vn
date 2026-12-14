@@ -6,7 +6,7 @@
 
 ## Verification Evidence
 <!-- Chỉ ghi lệnh đã chạy thực tế và kết quả/SHA/artifact thực đo; tuyệt đối không điền số ước lượng -->
-- Local gate: `<!-- e.g. ./ops/verify.sh — PASS (ruff, mypy --strict, pytest, cargo test) -->`
+- Local gate: `<!-- e.g. ./ops/verify.sh — PASS (ruff, mypy --strict, pytest) -->`
 - Additional checks: `<!-- e.g. integration/E2E/benchmark command + output if applicable -->`
 
 ## Review & Merge Checklist
@@ -15,4 +15,4 @@
 - [ ] Toàn bộ Required Status Checks trên GitHub Actions CI xanh 100%.
 - [ ] Đã qua 1 lượt review đối kháng trên diff và xử lý hết finding (nếu có).
 - [ ] Đã đồng bộ `STATUS.md` / `LESSONS.md` / `README.md` nếu đổi trạng thái milestone hoặc số đo thực nghiệm.
-- [ ] Không lọt secrets, credential, license cấm (`ultralytics` sau `BaseDetector`, `openssl-sys` trong `Cargo.lock`).
+- [ ] Không lọt secrets, credential, license cấm (`ultralytics` sau `BaseDetector`).

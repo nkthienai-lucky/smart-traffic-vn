@@ -286,15 +286,20 @@ def test_lpr_cascade_prune_stale_tracks_works_on_skipped_frames(tmp_path: Path) 
 def test_sqlite_store_preserves_transaction_atomicity(tmp_path: Path) -> None:
     store = SQLiteEventStore(tmp_path / "tx_atomicity.db")
     try:
-        assert store._conn.isolation_level == "DEFERRED"
-        store._conn.execute(
-            "INSERT INTO flow_events("
-            "camera_id, line_id, direction, track_id, class_id, "
-            "class_name, frame_idx, ts_ms, footpoint_x, footpoint_y"
-            ") VALUES ('c1', 'l1', 'in', 1, 0, 'motorbike', 1, 0, 10.0, 20.0)"
-        )
-        assert store._conn.in_transaction
-        store._conn.rollback()
+        assert store._conn.isolation_level is None
+        try:
+            with store._db.transaction():
+                store._db.execute(
+                    "INSERT INTO flow_events("
+                    "camera_id, line_id, direction, track_id, class_id, "
+                    "class_name, frame_idx, ts_ms, footpoint_x, footpoint_y"
+                    ") VALUES ('c1', 'l1', 'in', 1, 0, 'motorbike', 1, 0, 10.0, 20.0)"
+                )
+                assert store._conn.in_transaction
+                raise RuntimeError("simulated mid-transaction failure")
+        except RuntimeError:
+            pass
+        assert not store._conn.in_transaction
         row = store._conn.execute(
             "SELECT track_id FROM flow_events WHERE camera_id = 'c1'"
         ).fetchone()

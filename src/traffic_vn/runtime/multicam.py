@@ -7,7 +7,7 @@ import math
 import resource
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +38,7 @@ from traffic_vn.runtime.storage import SQLiteEventStore
 from traffic_vn.schemas import (
     AnalyticsFrameResult,
     CameraCalibrationConfig,
+    Detection,
     GlobalTrackLink,
     MultiCamProfileConfig,
     PerspectiveTrackerConfig,
@@ -373,6 +374,7 @@ class MultiCamEdgeOrchestrator:
         self._persisted_anomalies = 0
         self._global_tracks_seen: set[str] = set()
         self._batches_processed = 0
+        self._detector_runs = 0
 
     def _build_observation(
         self,
@@ -432,8 +434,23 @@ class MultiCamEdgeOrchestrator:
         if not cam_ids:
             return {}
 
-        frames_list = [frames_by_cam[cid][0] for cid in cam_ids]
-        dets_batch = self.detector.predict_batch(frames_list)
+        stride = max(1, int(self._profile.detect_stride))
+        det_cam_ids: list[str] = []
+        det_frames: list[np.ndarray] = []
+        for cid in cam_ids:
+            frame_bgr, frame_idx, _ = frames_by_cam[cid]
+            if int(frame_idx) % stride == 0:
+                det_cam_ids.append(cid)
+                det_frames.append(frame_bgr)
+
+        dets_by_cam: dict[str, list[Detection]] = {}
+        did_detect_by_cam: dict[str, bool] = {}
+        if det_frames:
+            self._detector_runs += 1
+            dets_batch = self.detector.predict_batch(det_frames)
+            for cid, dets in zip(det_cam_ids, dets_batch, strict=True):
+                dets_by_cam[cid] = dets
+                did_detect_by_cam[cid] = True
 
         per_cam_tracks: dict[str, list[TrackState]] = {}
         per_cam_plates: dict[str, dict[int, TrackPlateState]] = {}
@@ -441,13 +458,20 @@ class MultiCamEdgeOrchestrator:
         reid_crop_jobs: list[tuple[str, int, np.ndarray, float, tuple[float, float]]] = []
         mtmc_obs_batch: list[TrackletObservation] = []
 
-        for cid, dets in zip(cam_ids, dets_batch, strict=True):
+        for cid in cam_ids:
             frame_bgr, frame_idx, ts_ms = frames_by_cam[cid]
             self._last_frame_idx_by_cam[cid] = max(
                 self._last_frame_idx_by_cam.get(cid, 0), int(frame_idx)
             )
             wh = self._frame_wh[cid]
-            tracks = self._trackers[cid].update(dets, frame_idx=frame_idx, ts_ms=ts_ms, frame_wh=wh)
+            if did_detect_by_cam.get(cid, False):
+                tracks = self._trackers[cid].update(
+                    dets_by_cam[cid], frame_idx=frame_idx, ts_ms=ts_ms, frame_wh=wh
+                )
+            else:
+                tracks = self._trackers[cid].predict_only(
+                    frame_idx, ts_ms, frame_wh=wh, is_stride_skip=True
+                )
             per_cam_tracks[cid] = tracks
 
             if cid in self._async_workers:
@@ -513,9 +537,6 @@ class MultiCamEdgeOrchestrator:
                         (cid, int(cand.track_id), crop, float(cand.quality), cand.part_vis)
                     )
 
-                self._quality_gates[cid].prune_stale_tracks(active_ids)
-                self._poolers[cid].prune_stale_tracks(active_ids)
-
             # Flush exited tracks on this camera to MTMC before pruning
             stale_tids = [
                 tid
@@ -535,6 +556,10 @@ class MultiCamEdgeOrchestrator:
                 self._track_last_sync_frame.pop(k, None)
                 self._track_synced_plate.pop(k, None)
                 self._track_global_ids[cid].pop(tid, None)
+
+            if self.reid_embedder is not None:
+                self._quality_gates[cid].prune_stale_tracks(active_ids)
+                self._poolers[cid].prune_stale_tracks(active_ids)
 
         if self.reid_embedder is not None and reid_crop_jobs:
             embs = self.reid_embedder.predict_batch([job[2] for job in reid_crop_jobs])
@@ -605,7 +630,7 @@ class MultiCamEdgeOrchestrator:
                 backend=self._profile.backend,
                 camera_id=cid,
                 frame_idx=frame_idx,
-                detector_runs=self._batches_processed,
+                detector_runs=self._detector_runs,
                 motion_skipped_frames=0,
                 effective_fps=round(agg_fps, 2),
                 latency_p95_ms=round(p95_ms, 3),
@@ -635,7 +660,7 @@ class MultiCamEdgeOrchestrator:
                         plate_states=plate_states,
                         analytics=analytics,
                         fps=agg_fps / max(1, len(cam_ids)),
-                        did_detect=True,
+                        did_detect=did_detect_by_cam.get(cid, False),
                         show_plates=True,
                         global_ids=self._track_global_ids.get(cid),
                     )
@@ -756,32 +781,41 @@ def run_multicam_edge_pipeline(
             logger=log,
         )
 
-        iters = {cid: iter(src) for cid, src in sources.items()}
+        iters: dict[str, Iterator[Any]] = {cid: iter(src) for cid, src in sources.items()}
         frame_count = 0
-        while max_frames is None or frame_count < max_frames:
+        while iters and (max_frames is None or frame_count < max_frames):
             batch: dict[str, tuple[np.ndarray, int, int]] = {}
-            for cid, it in list(iters.items()):
+            for cid in list(iters):
                 try:
-                    vf = next(it)
+                    vf = next(iters[cid])
                 except StopIteration:
-                    if loop_sources:
+                    if not loop_sources:
+                        iters.pop(cid, None)
+                        with contextlib.suppress(Exception):
+                            sources[cid].close()
+                        continue
+                    with contextlib.suppress(Exception):
                         sources[cid].close()
-                        spec = next(s for s in profile.streams if s.camera_id == cid)
-                        sources[cid] = create_video_source(
-                            spec.source_uri,
-                            ingest_kind=profile.ingest_kind,
-                            target_width=profile.target_width,
-                            target_height=profile.target_height,
-                            cam_id=cid,
-                            logger=log,
-                        )
-                        iters[cid] = iter(sources[cid])
+                    spec = next(s for s in profile.streams if s.camera_id == cid)
+                    sources[cid] = create_video_source(
+                        spec.source_uri,
+                        ingest_kind=profile.ingest_kind,
+                        target_width=profile.target_width,
+                        target_height=profile.target_height,
+                        cam_id=cid,
+                        logger=log,
+                    )
+                    iters[cid] = iter(sources[cid])
+                    try:
                         vf = next(iters[cid])
-                    else:
+                    except StopIteration:
+                        iters.pop(cid, None)
+                        with contextlib.suppress(Exception):
+                            sources[cid].close()
                         continue
                 ts_ms = round(frame_count * 1000.0 / max(1.0, fps_by_cam[cid]))
                 batch[cid] = (vf.frame_bgr, frame_count, ts_ms)
-            if len(batch) < len(sources):
+            if not batch:
                 break
             orch.process_batch(batch)
             frame_count += 1

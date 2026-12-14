@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from cv_edge_sdk.runtime import SQLiteWalConnection
 
+from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.schemas import (
     FlowCountEvent,
     GlobalTrackLink,
@@ -118,7 +120,28 @@ CREATE TABLE IF NOT EXISTS plate_anomalies (
     reason TEXT NOT NULL,
     visual_sim REAL NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_tracklet_links_gid_seen
+    ON tracklet_links(global_id, first_seen_ms);
+CREATE INDEX IF NOT EXISTS idx_global_tracks_last_seen
+    ON global_tracks(last_seen_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_violations_ts_frame
+    ON violations(ts_ms DESC, frame_idx DESC);
+CREATE INDEX IF NOT EXISTS idx_confirmed_plates_frame
+    ON confirmed_plates(updated_frame_idx DESC);
+CREATE INDEX IF NOT EXISTS idx_flow_events_line_dir_cls
+    ON flow_events(line_id, direction, class_name);
 """
+
+_COUNT_TABLE_QUERIES: dict[str, str] = {
+    "telemetry": "SELECT COUNT(*) FROM telemetry_snapshots",
+    "flow_events": "SELECT COUNT(*) FROM flow_events",
+    "violations": "SELECT COUNT(*) FROM violations",
+    "confirmed_plates": "SELECT COUNT(*) FROM confirmed_plates",
+    "global_tracks": "SELECT COUNT(*) FROM global_tracks",
+    "tracklet_links": "SELECT COUNT(*) FROM tracklet_links",
+    "plate_anomalies": "SELECT COUNT(*) FROM plate_anomalies",
+}
 
 
 class SQLiteEventStore:
@@ -135,13 +158,10 @@ class SQLiteEventStore:
         )
         self._lock = self._db.lock
         self._conn = self._db.connection
-        # Restore DEFERRED transaction mode so multi-statement DML commits atomically on .commit()
-        self._conn.isolation_level = "DEFERRED"
         self._closed = False
         self._persisted_plates: dict[tuple[str, int], tuple[str, int, float]] = {}
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
-            self._conn.commit()
 
     def __enter__(self) -> SQLiteEventStore:
         return self
@@ -149,93 +169,101 @@ class SQLiteEventStore:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise AppError(ErrorCode.CV_API_001, "SQLiteEventStore is closed")
+
     def query_journal_mode(self) -> str:
         """Query live SQLite journal_mode pragma (expected 'wal')."""
         with self._lock:
+            self._ensure_open()
             row = self._conn.execute("PRAGMA journal_mode;").fetchone()
             return str(row[0]) if row else "unknown"
 
     def record_flow_events(self, events: Sequence[FlowCountEvent]) -> None:
         """Persist new directional line-crossing events idempotently."""
-        if not events:
-            return
-        rows = [
-            (
-                ev.camera_id,
-                ev.line_id,
-                ev.direction,
-                ev.track_id,
-                int(ev.class_id),
-                ev.class_name,
-                ev.frame_idx,
-                ev.ts_ms,
-                ev.footpoint_px[0],
-                ev.footpoint_px[1],
-            )
-            for ev in events
-        ]
         with self._lock:
-            self._conn.executemany(
-                """
-                INSERT OR IGNORE INTO flow_events (
-                    camera_id, line_id, direction, track_id, class_id,
-                    class_name, frame_idx, ts_ms, footpoint_x, footpoint_y
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows,
-            )
-            self._conn.commit()
+            self._ensure_open()
+            if not events:
+                return
+            rows = [
+                (
+                    ev.camera_id,
+                    ev.line_id,
+                    ev.direction,
+                    ev.track_id,
+                    int(ev.class_id),
+                    ev.class_name,
+                    ev.frame_idx,
+                    ev.ts_ms,
+                    ev.footpoint_px[0],
+                    ev.footpoint_px[1],
+                )
+                for ev in events
+            ]
+            with self._db.transaction():
+                self._conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO flow_events (
+                        camera_id, line_id, direction, track_id, class_id,
+                        class_name, frame_idx, ts_ms, footpoint_x, footpoint_y
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
 
     def record_violations(self, events: Sequence[ViolationEvent]) -> None:
         """Persist confirmed ViolationEvents, preserving non-null plate_text on replay."""
-        if not events:
-            return
-        rows = [
-            (
-                ev.event_id,
-                ev.camera_id,
-                ev.track_id,
-                ev.violation_type,
-                ev.rule_id,
-                int(ev.class_id),
-                ev.class_name,
-                ev.plate_text,
-                ev.speed_kmh,
-                ev.world_xy_m[0] if ev.world_xy_m is not None else None,
-                ev.world_xy_m[1] if ev.world_xy_m is not None else None,
-                json.dumps(list(ev.bbox_xyxy)),
-                ev.frame_idx,
-                ev.ts_ms,
-                json.dumps(ev.evidence),
-            )
-            for ev in events
-        ]
         with self._lock:
-            self._conn.executemany(
-                """
-                INSERT INTO violations (
-                    event_id, camera_id, track_id, violation_type, rule_id,
-                    class_id, class_name, plate_text, speed_kmh, world_x_m,
-                    world_y_m, bbox_json, frame_idx, ts_ms, evidence_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(event_id) DO UPDATE SET
-                    plate_text = COALESCE(violations.plate_text, excluded.plate_text)
-                """,
-                rows,
-            )
-            self._conn.commit()
+            self._ensure_open()
+            if not events:
+                return
+            rows = [
+                (
+                    ev.event_id,
+                    ev.camera_id,
+                    ev.track_id,
+                    ev.violation_type,
+                    ev.rule_id,
+                    int(ev.class_id),
+                    ev.class_name,
+                    ev.plate_text,
+                    ev.speed_kmh,
+                    ev.world_xy_m[0] if ev.world_xy_m is not None else None,
+                    ev.world_xy_m[1] if ev.world_xy_m is not None else None,
+                    json.dumps(list(ev.bbox_xyxy)),
+                    ev.frame_idx,
+                    ev.ts_ms,
+                    json.dumps(ev.evidence),
+                )
+                for ev in events
+            ]
+            with self._db.transaction():
+                self._conn.executemany(
+                    """
+                    INSERT INTO violations (
+                        event_id, camera_id, track_id, violation_type, rule_id,
+                        class_id, class_name, plate_text, speed_kmh, world_x_m,
+                        world_y_m, bbox_json, frame_idx, ts_ms, evidence_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(event_id) DO UPDATE SET
+                        plate_text = COALESCE(violations.plate_text, excluded.plate_text)
+                    """,
+                    rows,
+                )
 
     def apply_plate_updates(self, updates: Sequence[ViolationPlateUpdate]) -> None:
         """Attach late-confirmed license plates to previously persisted violation rows."""
-        if not updates:
-            return
-        rows = [(u.plate_text, u.event_id) for u in updates]
         with self._lock:
-            self._conn.executemany(
-                "UPDATE violations SET plate_text = ? WHERE event_id = ?",
-                rows,
-            )
-            self._conn.commit()
+            self._ensure_open()
+            if not updates:
+                return
+            rows = [(u.plate_text, u.event_id) for u in updates]
+            with self._db.transaction():
+                self._conn.executemany(
+                    "UPDATE violations SET plate_text = ? WHERE event_id = ?",
+                    rows,
+                )
 
     def upsert_confirmed_plates(
         self,
@@ -246,6 +274,7 @@ class SQLiteEventStore:
     ) -> None:
         """Upsert confirmed track license plates into confirmed_plates table when dirty."""
         with self._lock:
+            self._ensure_open()
             dirty_rows: list[tuple[str, int, str, float, float, int, int]] = []
             updates: list[tuple[tuple[str, int], tuple[str, int, float]]] = []
             for st in plate_states.values():
@@ -271,59 +300,61 @@ class SQLiteEventStore:
 
             if not dirty_rows:
                 return
-            self._conn.executemany(
-                """
-                INSERT INTO confirmed_plates (
-                    camera_id, track_id, plate_text, conf,
-                    consensus_ratio, valid_votes, updated_frame_idx
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(camera_id, track_id) DO UPDATE SET
-                    plate_text = excluded.plate_text,
-                    conf = excluded.conf,
-                    consensus_ratio = excluded.consensus_ratio,
-                    valid_votes = excluded.valid_votes,
-                    updated_frame_idx = excluded.updated_frame_idx
-                """,
-                dirty_rows,
-            )
-            self._conn.commit()
+            with self._db.transaction():
+                self._conn.executemany(
+                    """
+                    INSERT INTO confirmed_plates (
+                        camera_id, track_id, plate_text, conf,
+                        consensus_ratio, valid_votes, updated_frame_idx
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(camera_id, track_id) DO UPDATE SET
+                        plate_text = excluded.plate_text,
+                        conf = excluded.conf,
+                        consensus_ratio = excluded.consensus_ratio,
+                        valid_votes = excluded.valid_votes,
+                        updated_frame_idx = excluded.updated_frame_idx
+                    """,
+                    dirty_rows,
+                )
             for key, sig in updates:
                 self._persisted_plates[key] = sig
 
     def record_telemetry(self, snap: TelemetrySnapshot) -> None:
         """Insert a single telemetry snapshot row."""
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO telemetry_snapshots (
-                    ts_iso, profile_name, backend, camera_id, frame_idx,
-                    detector_runs, motion_skipped_frames, effective_fps,
-                    latency_p95_ms, active_tracks, confirmed_plates,
-                    total_violations, peak_vram_mb, peak_rss_mb
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    snap.ts_iso,
-                    snap.profile_name,
-                    snap.backend,
-                    snap.camera_id,
-                    snap.frame_idx,
-                    snap.detector_runs,
-                    snap.motion_skipped_frames,
-                    snap.effective_fps,
-                    snap.latency_p95_ms,
-                    snap.active_tracks,
-                    snap.confirmed_plates,
-                    snap.total_violations,
-                    snap.peak_vram_mb,
-                    snap.peak_rss_mb,
-                ),
-            )
-            self._conn.commit()
+            self._ensure_open()
+            with self._db.transaction():
+                self._conn.execute(
+                    """
+                    INSERT INTO telemetry_snapshots (
+                        ts_iso, profile_name, backend, camera_id, frame_idx,
+                        detector_runs, motion_skipped_frames, effective_fps,
+                        latency_p95_ms, active_tracks, confirmed_plates,
+                        total_violations, peak_vram_mb, peak_rss_mb
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        snap.ts_iso,
+                        snap.profile_name,
+                        snap.backend,
+                        snap.camera_id,
+                        snap.frame_idx,
+                        snap.detector_runs,
+                        snap.motion_skipped_frames,
+                        snap.effective_fps,
+                        snap.latency_p95_ms,
+                        snap.active_tracks,
+                        snap.confirmed_plates,
+                        snap.total_violations,
+                        snap.peak_vram_mb,
+                        snap.peak_rss_mb,
+                    ),
+                )
 
     def query_telemetry(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """Fetch latest telemetry snapshots ordered descending by id."""
         with self._lock:
+            self._ensure_open()
             cur = self._conn.execute(
                 "SELECT * FROM telemetry_snapshots ORDER BY id DESC LIMIT ?",
                 (max(1, int(limit)),),
@@ -333,6 +364,7 @@ class SQLiteEventStore:
     def query_flow(self, *, limit: int = 100) -> dict[str, Any]:
         """Return aggregated directional class totals and recent line-crossing events."""
         with self._lock:
+            self._ensure_open()
             agg_rows = self._conn.execute(
                 """
                 SELECT line_id, direction, class_name, COUNT(*) AS cnt
@@ -355,6 +387,7 @@ class SQLiteEventStore:
     def query_plates(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """Fetch confirmed license plates ordered by latest updated_frame_idx."""
         with self._lock:
+            self._ensure_open()
             cur = self._conn.execute(
                 "SELECT * FROM confirmed_plates ORDER BY updated_frame_idx DESC LIMIT ?",
                 (max(1, int(limit)),),
@@ -364,6 +397,7 @@ class SQLiteEventStore:
     def query_violations(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """Fetch violation events ordered by most recent ts_ms."""
         with self._lock:
+            self._ensure_open()
             cur = self._conn.execute(
                 "SELECT * FROM violations ORDER BY ts_ms DESC, frame_idx DESC LIMIT ?",
                 (max(1, int(limit)),),
@@ -372,135 +406,174 @@ class SQLiteEventStore:
 
     def upsert_global_track_links(self, links: Sequence[GlobalTrackLink]) -> None:
         """Persist cross-camera MTMC global track entities and local tracklet links."""
-        if not links:
-            return
         with self._lock:
-            self._conn.executemany(
-                """
-                INSERT INTO global_tracks (
-                    global_id, class_name, plate_text, first_seen_ms, last_seen_ms
-                ) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(global_id) DO UPDATE SET
-                    plate_text = COALESCE(excluded.plate_text, global_tracks.plate_text),
-                    first_seen_ms = MIN(global_tracks.first_seen_ms, excluded.first_seen_ms),
-                    last_seen_ms = MAX(global_tracks.last_seen_ms, excluded.last_seen_ms)
-                """,
-                [
-                    (lk.global_id, lk.class_name, lk.plate_text, lk.first_seen_ms, lk.last_seen_ms)
-                    for lk in links
-                ],
-            )
-            self._conn.executemany(
-                """
-                INSERT INTO tracklet_links (
-                    camera_id, track_id, global_id, class_name, plate_text,
-                    match_tier, match_cost, visual_sim, st_penalty, first_seen_ms, last_seen_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(camera_id, track_id) DO UPDATE SET
-                    global_id = excluded.global_id,
-                    plate_text = COALESCE(excluded.plate_text, tracklet_links.plate_text),
-                    match_tier = excluded.match_tier,
-                    match_cost = excluded.match_cost,
-                    visual_sim = excluded.visual_sim,
-                    st_penalty = excluded.st_penalty,
-                    first_seen_ms = MIN(tracklet_links.first_seen_ms, excluded.first_seen_ms),
-                    last_seen_ms = MAX(tracklet_links.last_seen_ms, excluded.last_seen_ms)
-                """,
-                [
-                    (
-                        lk.camera_id,
-                        int(lk.track_id),
-                        lk.global_id,
-                        lk.class_name,
-                        lk.plate_text,
-                        lk.match_tier,
-                        float(lk.match_cost),
-                        float(lk.visual_sim),
-                        float(lk.st_penalty),
-                        int(lk.first_seen_ms),
-                        int(lk.last_seen_ms),
-                    )
-                    for lk in links
-                ],
-            )
-            self._conn.execute(
-                "DELETE FROM global_tracks WHERE global_id NOT IN "
-                "(SELECT DISTINCT global_id FROM tracklet_links)"
-            )
-            self._conn.commit()
+            self._ensure_open()
+            if not links:
+                return
+            with self._db.transaction():
+                self._conn.executemany(
+                    """
+                    INSERT INTO global_tracks (
+                        global_id, class_name, plate_text, first_seen_ms, last_seen_ms
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(global_id) DO UPDATE SET
+                        plate_text = COALESCE(excluded.plate_text, global_tracks.plate_text),
+                        first_seen_ms = MIN(global_tracks.first_seen_ms, excluded.first_seen_ms),
+                        last_seen_ms = MAX(global_tracks.last_seen_ms, excluded.last_seen_ms)
+                    """,
+                    [
+                        (
+                            lk.global_id,
+                            lk.class_name,
+                            lk.plate_text,
+                            lk.first_seen_ms,
+                            lk.last_seen_ms,
+                        )
+                        for lk in links
+                    ],
+                )
+                self._conn.executemany(
+                    """
+                    INSERT INTO tracklet_links (
+                        camera_id, track_id, global_id, class_name, plate_text,
+                        match_tier, match_cost, visual_sim, st_penalty, first_seen_ms, last_seen_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(camera_id, track_id) DO UPDATE SET
+                        global_id = excluded.global_id,
+                        plate_text = COALESCE(excluded.plate_text, tracklet_links.plate_text),
+                        match_tier = excluded.match_tier,
+                        match_cost = excluded.match_cost,
+                        visual_sim = excluded.visual_sim,
+                        st_penalty = excluded.st_penalty,
+                        first_seen_ms = MIN(tracklet_links.first_seen_ms, excluded.first_seen_ms),
+                        last_seen_ms = MAX(tracklet_links.last_seen_ms, excluded.last_seen_ms)
+                    """,
+                    [
+                        (
+                            lk.camera_id,
+                            int(lk.track_id),
+                            lk.global_id,
+                            lk.class_name,
+                            lk.plate_text,
+                            lk.match_tier,
+                            float(lk.match_cost),
+                            float(lk.visual_sim),
+                            float(lk.st_penalty),
+                            int(lk.first_seen_ms),
+                            int(lk.last_seen_ms),
+                        )
+                        for lk in links
+                    ],
+                )
+                self._conn.execute(
+                    "DELETE FROM global_tracks WHERE global_id NOT IN "
+                    "(SELECT DISTINCT global_id FROM tracklet_links)"
+                )
 
     def record_plate_anomalies(self, anomalies: Sequence[PlateAnomalyEvent]) -> None:
         """Insert idempotent duplicate-plate clone/teleportation alerts."""
-        if not anomalies:
-            return
         with self._lock:
-            self._conn.executemany(
-                """
-                INSERT OR IGNORE INTO plate_anomalies (
-                    anomaly_id, plate_text, cam_a, track_a, cam_b, track_b,
-                    ts_a_ms, ts_b_ms, reason, visual_sim
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        a.anomaly_id,
-                        a.plate_text,
-                        a.cam_a,
-                        int(a.track_a),
-                        a.cam_b,
-                        int(a.track_b),
-                        int(a.ts_a_ms),
-                        int(a.ts_b_ms),
-                        a.reason,
-                        float(a.visual_sim),
-                    )
-                    for a in anomalies
-                ],
-            )
-            self._conn.commit()
+            self._ensure_open()
+            if not anomalies:
+                return
+            with self._db.transaction():
+                self._conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO plate_anomalies (
+                        anomaly_id, plate_text, cam_a, track_a, cam_b, track_b,
+                        ts_a_ms, ts_b_ms, reason, visual_sim
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            a.anomaly_id,
+                            a.plate_text,
+                            a.cam_a,
+                            int(a.track_a),
+                            a.cam_b,
+                            int(a.track_b),
+                            int(a.ts_a_ms),
+                            int(a.ts_b_ms),
+                            a.reason,
+                            float(a.visual_sim),
+                        )
+                        for a in anomalies
+                    ],
+                )
 
     def query_global_tracks(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """Fetch global cross-camera tracks and attached per-camera tracklet links."""
         with self._lock:
+            self._ensure_open()
             grows = self._conn.execute(
                 "SELECT * FROM global_tracks ORDER BY last_seen_ms DESC LIMIT ?",
                 (max(1, int(limit)),),
             ).fetchall()
+            if not grows:
+                return []
+
+            global_ids = [str(gr["global_id"]) for gr in grows]
+            links_by_gid: dict[str, list[dict[str, Any]]] = {}
+            chunk_size = 500
+            for start in range(0, len(global_ids), chunk_size):
+                chunk = global_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                link_rows = self._conn.execute(
+                    f"SELECT * FROM tracklet_links WHERE global_id IN ({placeholders}) "
+                    "ORDER BY first_seen_ms ASC",
+                    chunk,
+                ).fetchall()
+                for lr in link_rows:
+                    d_lr = dict(lr)
+                    links_by_gid.setdefault(str(d_lr["global_id"]), []).append(d_lr)
+
             out: list[dict[str, Any]] = []
             for gr in grows:
                 d = dict(gr)
-                links = self._conn.execute(
-                    "SELECT * FROM tracklet_links WHERE global_id = ? ORDER BY first_seen_ms ASC",
-                    (d["global_id"],),
-                ).fetchall()
-                d["tracklets"] = [dict(lr) for lr in links]
+                d["tracklets"] = links_by_gid.get(str(d["global_id"]), [])
                 out.append(d)
             return out
 
     def query_plate_anomalies(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """Fetch duplicate-plate anomaly events."""
         with self._lock:
+            self._ensure_open()
             rows = self._conn.execute(
                 "SELECT * FROM plate_anomalies ORDER BY ts_b_ms DESC LIMIT ?",
                 (max(1, int(limit)),),
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def count_table(
+        self,
+        table: Literal[
+            "telemetry",
+            "flow_events",
+            "violations",
+            "confirmed_plates",
+            "global_tracks",
+            "tracklet_links",
+            "plate_anomalies",
+        ],
+    ) -> int:
+        """Return exact row count for an allowlisted SQLite table."""
+        sql = _COUNT_TABLE_QUERIES.get(table)
+        if sql is None:
+            raise ValueError(f"Unsupported table name: {table!r}")
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(sql).fetchone()
+            return int(row[0]) if row else 0
+
     def row_counts(self) -> dict[str, int]:
         """Return exact row counts across all tables (useful for soak test checks)."""
         with self._lock:
+            self._ensure_open()
             out: dict[str, int] = {}
-            for table in (
-                "flow_events",
-                "violations",
-                "confirmed_plates",
-                "telemetry_snapshots",
-                "global_tracks",
-                "tracklet_links",
-                "plate_anomalies",
-            ):
-                row = self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
-                out[table] = int(row[0]) if row else 0
+            for key, sql in _COUNT_TABLE_QUERIES.items():
+                out_key = "telemetry_snapshots" if key == "telemetry" else key
+                row = self._conn.execute(sql).fetchone()
+                out[out_key] = int(row[0]) if row else 0
             return out
 
     def close(self) -> None:
@@ -508,9 +581,6 @@ class SQLiteEventStore:
         with self._lock:
             if not self._closed:
                 self._closed = True
-                try:
+                with contextlib.suppress(sqlite3.Error):
                     self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-                    self._conn.commit()
-                except sqlite3.Error:
-                    pass
                 self._db.close()

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import inspect
+from collections.abc import MutableMapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -13,6 +16,8 @@ import onnx
 import pytest
 from fastapi.testclient import TestClient
 from onnx import TensorProto, helper
+from pydantic import ValidationError
+from starlette.websockets import WebSocketDisconnect
 
 from traffic_vn.analytics.homography import load_camera_config
 from traffic_vn.api.app import create_app
@@ -27,11 +32,17 @@ from traffic_vn.runtime.backends import (
     normalize_tensor_shape,
 )
 from traffic_vn.runtime.ingest import FFmpegVideoSource
+from traffic_vn.runtime.multicam import load_multicam_profile
 from traffic_vn.runtime.pipeline import LiveFrameHub, draw_hud_overlay
 from traffic_vn.runtime.rerun_sink import RerunTrafficSink
 from traffic_vn.runtime.storage import SQLiteEventStore
 from traffic_vn.schemas import (
     AnalyticsFrameResult,
+    CalibrationValidateRequest,
+    CameraStreamSpec,
+    CameraTransitionSpec,
+    HomographyCorrespondence,
+    MultiCamProfileConfig,
     TelemetrySnapshot,
     TrackPlateState,
     TrackState,
@@ -230,8 +241,6 @@ def test_rerun_traffic_sink_headless_saves_nonempty_rrd(tmp_path: Path) -> None:
 def test_ws_live_slow_client_drop_logs_cv_api_001(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
-    import asyncio
-
     store = SQLiteEventStore(tmp_path / "ws_slow.db")
     try:
         hub = LiveFrameHub()
@@ -246,6 +255,8 @@ def test_ws_live_slow_client_drop_logs_cv_api_001(
         )
 
         async def _timeout_wait_for(*args: object, **kwargs: object) -> None:
+            if args and inspect.iscoroutine(args[0]):
+                args[0].close()
             raise TimeoutError("simulated slow websocket client")
 
         monkeypatch.setattr(asyncio, "wait_for", _timeout_wait_for)
@@ -521,3 +532,317 @@ def test_ws_live_initial_sqlite_fallback_before_first_publish(tmp_path: Path) ->
         assert msg["telemetry"]["frame_idx"] == 5
         assert "flow_totals" in msg
     store.close()
+
+
+def test_api_key_auth_cors_security_headers_and_ws_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SQLiteEventStore(tmp_path / "auth.db")
+    try:
+        monkeypatch.setenv("TRAFFIC_VN_API_KEY", "secret-env-key")
+        app = create_app(
+            store,
+            camera_id="cam_auth",
+            allowed_origins=["https://hud.example.com"],
+            ws_poll_interval_sec=0.02,
+        )
+        client = TestClient(app)
+
+        # /health remains open without auth and still carries security headers
+        h = client.get("/health", headers={"Origin": "https://hud.example.com"})
+        assert h.status_code == 200
+        assert h.headers["x-content-type-options"] == "nosniff"
+        assert h.headers["x-frame-options"] == "DENY"
+        assert h.headers["referrer-policy"] == "no-referrer"
+        assert h.headers["access-control-allow-origin"] == "https://hud.example.com"
+
+        # /api/v1/* rejects missing/wrong keys with 401 + security headers
+        no_key = client.get("/api/v1/plates")
+        assert no_key.status_code == 401
+        assert no_key.headers["x-content-type-options"] == "nosniff"
+        assert no_key.headers["x-frame-options"] == "DENY"
+
+        bad_key = client.get("/api/v1/plates", headers={"X-API-Key": "wrong-key"})
+        assert bad_key.status_code == 401
+
+        ok_bearer = client.get("/api/v1/plates", headers={"Authorization": "Bearer secret-env-key"})
+        assert ok_bearer.status_code == 200
+        ok_xapi = client.get("/api/v1/plates", headers={"X-API-Key": "secret-env-key"})
+        assert ok_xapi.status_code == 200
+
+        # WS rejects bad/missing key (4401) and disallowed Origin (4403) before accept
+        with pytest.raises(WebSocketDisconnect) as exc_unauth, client.websocket_connect("/ws/live"):
+            pass
+        assert exc_unauth.value.code == 4401
+
+        with (
+            pytest.raises(WebSocketDisconnect) as exc_bad_origin,
+            client.websocket_connect(
+                "/ws/live?api_key=secret-env-key",
+                headers={"Origin": "https://evil.example.net"},
+            ),
+        ):
+            pass
+        assert exc_bad_origin.value.code == 4403
+
+        with client.websocket_connect(
+            "/ws/live?api_key=secret-env-key",
+            headers={"Origin": "https://hud.example.com"},
+        ) as ws:
+            msg = ws.receive_json()
+            assert msg["seq"] == 0
+
+        with client.websocket_connect(
+            "/ws/live",
+            headers={"Authorization": "Bearer secret-env-key"},
+        ) as ws:
+            msg = ws.receive_json()
+            assert msg["seq"] == 0
+    finally:
+        store.close()
+
+
+def test_sanitized_sqlite_error_and_cam_id_validation(tmp_path: Path, capsys: Any) -> None:
+    db_file = tmp_path / "sensitive_internal_path.db"
+    store = SQLiteEventStore(db_file)
+    log = StructuredLogger("sanitize_test")
+    app = create_app(store, camera_id="cam_ok", logger=log)
+    client = TestClient(app)
+
+    # Invalid cam_id characters / >64 chars rejected with 422 before handler
+    assert client.get("/api/v1/cameras/bad!cam$/stream.mjpeg").status_code == 422
+    assert client.get(f"/api/v1/cameras/{'a' * 65}/stream.mjpeg").status_code == 422
+
+    # Unknown valid cam_id does not reflect user-controlled string in 404 detail
+    unknown_resp = client.get("/api/v1/cameras/cam_other_99/stream.mjpeg")
+    assert unknown_resp.status_code == 404
+    assert "cam_other_99" not in unknown_resp.text
+
+    # SQLite error returns generic message (no internal sqlite exception leaked)
+    store.close()
+    err_resp = client.get("/api/v1/plates")
+    assert err_resp.status_code == 503
+    body = err_resp.json()
+    assert body["error_code"] == ErrorCode.CV_API_001.value
+    assert body["detail"] == "Database operation failed"
+    assert "closed" not in body["detail"].lower()
+    assert str(db_file) not in err_resp.text
+    captured = capsys.readouterr().out
+    assert ErrorCode.CV_API_001.value in captured
+
+
+def test_mjpeg_and_ws_client_caps_and_nonblocking_disconnect(tmp_path: Path) -> None:
+    store = SQLiteEventStore(tmp_path / "caps.db")
+    hub = LiveFrameHub()
+    ok, buf = cv2.imencode(".jpg", np.zeros((16, 16, 3), dtype=np.uint8))
+    assert ok
+    snap = TelemetrySnapshot(
+        ts_iso=datetime.now(UTC).isoformat(),
+        profile_name="cap_test",
+        backend="openvino_cpu",
+        camera_id="cam_cap",
+        frame_idx=1,
+        detector_runs=1,
+        motion_skipped_frames=0,
+        effective_fps=30.0,
+        latency_p95_ms=5.0,
+        active_tracks=0,
+        confirmed_plates=0,
+        total_violations=0,
+        peak_vram_mb=0.0,
+        peak_rss_mb=64.0,
+    )
+    hub.publish(telemetry=snap, flow_totals={}, jpeg_bytes=buf.tobytes())
+
+    try:
+        app = create_app(
+            store,
+            hub=hub,
+            camera_id="cam_cap",
+            max_mjpeg_clients=1,
+            max_ws_clients=1,
+            ws_poll_interval_sec=0.02,
+        )
+
+        # Verify WS max_ws_clients enforcement + cleanup on disconnect
+        client = TestClient(app)
+        with client.websocket_connect("/ws/live") as ws1:
+            assert ws1.receive_json()["telemetry"]["camera_id"] == "cam_cap"
+            with (
+                pytest.raises(WebSocketDisconnect) as exc_full,
+                client.websocket_connect("/ws/live"),
+            ):
+                pass
+            assert exc_full.value.code == 1013
+
+        with client.websocket_connect("/ws/live") as ws2:
+            assert ws2.receive_json()["telemetry"]["camera_id"] == "cam_cap"
+
+        # Verify MJPEG max_mjpeg_clients enforcement + non-blocking disconnect cleanup via ASGI
+        async def _run_concurrent_mjpeg() -> None:
+            first_chunk_seen = asyncio.Event()
+            disconnect_first = asyncio.Event()
+            stream1_statuses: list[int] = []
+
+            async def _receive1() -> dict[str, Any]:
+                await disconnect_first.wait()
+                return {"type": "http.disconnect"}
+
+            async def _send1(msg: MutableMapping[str, Any]) -> None:
+                if msg["type"] == "http.response.start":
+                    stream1_statuses.append(int(msg["status"]))
+                elif msg["type"] == "http.response.body" and msg.get("body"):
+                    first_chunk_seen.set()
+
+            scope1: dict[str, Any] = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/api/v1/stream.mjpeg",
+                "raw_path": b"/api/v1/stream.mjpeg",
+                "query_string": b"",
+                "headers": [],
+                "client": ("127.0.0.1", 12345),
+                "server": ("testserver", 80),
+            }
+            task1 = asyncio.create_task(app(scope1, _receive1, _send1))
+            await asyncio.wait_for(first_chunk_seen.wait(), timeout=2.0)
+            assert stream1_statuses == [200]
+
+            # While stream 1 is active, stream 2 must receive HTTP 503
+            resp2_status: list[int] = []
+
+            async def _receive2() -> dict[str, Any]:
+                await asyncio.Event().wait()
+                return {"type": "http.disconnect"}
+
+            async def _send2(msg: MutableMapping[str, Any]) -> None:
+                if msg["type"] == "http.response.start":
+                    resp2_status.append(int(msg["status"]))
+
+            await app(dict(scope1), _receive2, _send2)
+            assert resp2_status == [503]
+
+            # Disconnect stream 1 and verify slot is released for stream 3
+            disconnect_first.set()
+            await asyncio.wait_for(task1, timeout=2.0)
+
+            resp3_status: list[int] = []
+
+            async def _send3(msg: MutableMapping[str, Any]) -> None:
+                if msg["type"] == "http.response.start":
+                    resp3_status.append(int(msg["status"]))
+
+            scope3 = dict(scope1)
+            scope3["query_string"] = b"max_frames=1"
+            await app(scope3, _receive2, _send3)
+            assert resp3_status == [200]
+
+        asyncio.run(_run_concurrent_mjpeg())
+    finally:
+        store.close()
+
+
+def test_single_resource_routes_prefer_count_table_over_row_counts(tmp_path: Path) -> None:
+    store = SQLiteEventStore(tmp_path / "count_table.db")
+    calls: list[str] = []
+
+    class _CountTableStore:
+        def count_table(self, table: str) -> int:
+            calls.append(table)
+            return 7
+
+        def row_counts(self) -> dict[str, int]:
+            raise AssertionError("row_counts() should not be called when count_table exists")
+
+        def query_plates(self, *, limit: int = 100) -> list[dict[str, Any]]:
+            return []
+
+        def query_global_tracks(self, *, limit: int = 100) -> list[dict[str, Any]]:
+            return []
+
+        def query_plate_anomalies(self, *, limit: int = 100) -> list[dict[str, Any]]:
+            return []
+
+    try:
+        app = create_app(_CountTableStore(), camera_id="cam_cnt")  # type: ignore[arg-type]
+        client = TestClient(app)
+        assert client.get("/api/v1/plates").json()["total"] == 7
+        assert client.get("/api/v1/global-tracks").json()["total"] == 7
+        assert client.get("/api/v1/plate-anomalies").json()["total"] == 7
+        assert calls == ["confirmed_plates", "global_tracks", "plate_anomalies"]
+    finally:
+        store.close()
+
+
+def test_calibration_points_cap_and_multicam_profile_validation(tmp_path: Path) -> None:
+    # Existing multicam GPU YAML remains valid
+    gpu_mc = load_multicam_profile(_REPO_ROOT / "configs" / "edge_multicam_gpu.yaml")
+    assert gpu_mc.target_width == 1280 and gpu_mc.target_height == 720
+
+    # CalibrationValidateRequest rejects > 128 points both via schema and API (422)
+    pts = [HomographyCorrespondence(image_norm=(0.2, 0.5), world_m=(0.0, 10.0)) for _ in range(129)]
+    with pytest.raises(ValidationError):
+        CalibrationValidateRequest(image_wh=(1280, 720), points=pts)
+
+    store = SQLiteEventStore(tmp_path / "calib_cap.db")
+    try:
+        client = TestClient(create_app(store))
+        resp = client.post(
+            "/api/v1/calibration/validate",
+            json={
+                "image_wh": [1280, 720],
+                "points": [{"image_norm": [0.2, 0.5], "world_m": [0.0, 10.0]}] * 129,
+            },
+        )
+        assert resp.status_code == 422
+    finally:
+        store.close()
+
+    base_kwargs: dict[str, Any] = {
+        "profile_name": "mc_val",
+        "vehicle_model_path": "m_v.engine",
+        "lpd_model_path": "m_l.engine",
+        "ocr_model_path": "m_o.engine",
+        "reid_model_path": "m_r.engine",
+        "streams": [
+            CameraStreamSpec(camera_id="c1", source_uri="a.mp4", camera_config_path="a.yaml"),
+            CameraStreamSpec(camera_id="c2", source_uri="b.mp4", camera_config_path="b.yaml"),
+        ],
+    }
+
+    # Duplicate camera_id in streams rejected
+    with pytest.raises(ValidationError, match="Duplicate camera_id"):
+        MultiCamProfileConfig(
+            **{
+                **base_kwargs,
+                "streams": [
+                    CameraStreamSpec(
+                        camera_id="c1", source_uri="a.mp4", camera_config_path="a.yaml"
+                    ),
+                    CameraStreamSpec(
+                        camera_id="c1", source_uri="b.mp4", camera_config_path="b.yaml"
+                    ),
+                ],
+            }
+        )
+
+    # Unknown camera in transitions rejected
+    with pytest.raises(ValidationError, match="unknown camera_id"):
+        MultiCamProfileConfig(
+            **{
+                **base_kwargs,
+                "transitions": [CameraTransitionSpec(from_cam="c1", to_cam="missing_cam")],
+            }
+        )
+
+    # Target dimension pairing and nvdec even alignment enforced
+    with pytest.raises(ValidationError, match="both be set or both None"):
+        MultiCamProfileConfig(**{**base_kwargs, "target_width": 1280, "target_height": None})
+
+    with pytest.raises(ValidationError, match="even width and height"):
+        MultiCamProfileConfig(
+            **{**base_kwargs, "ingest_kind": "nvdec", "target_width": 1281, "target_height": 720}
+        )

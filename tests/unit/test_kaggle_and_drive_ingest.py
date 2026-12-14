@@ -73,7 +73,7 @@ def test_real_mp4_probe_and_clip_slice(tmp_path: Path, monkeypatch: pytest.Monke
     src_mp4 = tmp_path / "sample.mp4"
     writer = cv2.VideoWriter(
         str(src_mp4),
-        cv2.VideoWriter_fourcc(*"mp4v"),
+        cv2.VideoWriter.fourcc("m", "p", "4", "v"),
         15.0,
         (160, 120),
     )

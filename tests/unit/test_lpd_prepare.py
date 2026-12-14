@@ -33,7 +33,7 @@ def _rotated_lpv_corners(angle_deg: float, cx: float = 0.5, cy: float = 0.5) -> 
     )
     rad = math.radians(angle_deg)
     rot = np.array([[math.cos(rad), math.sin(rad)], [-math.sin(rad), math.cos(rad)]])
-    return base @ rot + np.array([cx, cy])
+    return np.asarray(base @ rot + np.array([cx, cy], dtype=np.float64), dtype=np.float64)
 
 
 @pytest.mark.parametrize("angle_deg", [-40.0, 40.0])

@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from cv_edge_sdk.tracking import (
+    KalmanConfig,
+    compute_biou_matrix,
+    initiate_kalman,
+    linear_match,
+    predict_kalman,
+    state_to_xyxy,
+    update_kalman,
+    warp_kalman_state,
+)
 
 from traffic_vn.schemas import Detection, PerspectiveTrackerConfig, TrackerConfig
 from traffic_vn.tracking.baseline_bytetrack import BaselineByteTrack
-from traffic_vn.tracking.cbiou import compute_biou_matrix, linear_match
 from traffic_vn.tracking.factory import create_tracker
-from traffic_vn.tracking.kalman_nsa import ScaleProportionalKalman
 from traffic_vn.tracking.perspective_tracker import (
     PerspectiveCBIoUTracker,
     compute_perspective_scale,
@@ -30,21 +38,27 @@ def test_symmetric_vector_biou_and_size_ratio_guard() -> None:
         boxes_b,
         beta_a=np.array([0.4, 0.2]),
         beta_b=np.array([0.4, 0.2]),
+        expand_mode="half",
     )
     assert mat.shape == (2, 2)
     assert mat[0, 0] > 0.1  # expanded gap closes!
 
-    matches, unmatched_a, unmatched_b = linear_match(
-        boxes_a,
-        boxes_b,
-        beta_a=np.array([0.4, 0.2]),
-        beta_b=np.array([0.4, 0.2]),
-        min_biou=0.1,
-        size_ratio_max=2.5,
-    )
+    cost = np.where(mat >= 0.1, 1.0 - mat, 1e6)
+    # Apply size_ratio_max=2.5 rejection as PerspectiveCBIoUTracker does (pair (1, 1) is 3x wide)
+    cost[1, 1] = 1e6
+    matches = linear_match(cost, max_cost=1.0 - 0.1)
     assert matches == [(0, 0)]
-    assert unmatched_a == [1]
-    assert unmatched_b == [1]
+
+    # Verify PerspectiveCBIoUTracker enforces size_ratio_max=2.5 end-to-end
+    trk = PerspectiveCBIoUTracker(
+        PerspectiveTrackerConfig(min_consecutive_frames=1, size_ratio_max=2.5)
+    )
+    t0 = trk.update([_det(100.0, 100.0, 140.0, 160.0, conf=0.9)], 0, 0, (1280, 720))
+    assert len(t0) == 1
+    tid0 = t0[0].track_id
+    # 3x wide detection (120px vs 40px) must not match tid0
+    t1 = trk.update([_det(100.0, 100.0, 220.0, 160.0, conf=0.9)], 1, 33, (1280, 720))
+    assert all(st.track_id != tid0 for st in t1)
 
 
 def test_stage2_high_conf_fast_motion_recovery_and_direction_gate_vs_braking() -> None:
@@ -113,11 +127,11 @@ def test_perspective_tracker_frame_wh_none_fallback_and_factory() -> None:
 
 
 def test_nsa_kalman_clamps_small_boxes() -> None:
-    kf = ScaleProportionalKalman()
-    mean, cov = kf.initiate(np.array([50.0, 50.0, 0.2, 0.5]))
-    assert mean[2] >= 1.0 and mean[3] >= 1.0
-    m_p, _ = kf.predict(mean, cov, is_lost=True)
-    assert m_p[2] >= 1.0 and m_p[3] >= 1.0
+    cfg = KalmanConfig(min_box_size=1.0, nsa_mode="inv_conf_var")
+    state = initiate_kalman((49.9, 49.75, 50.1, 50.25), cfg)
+    assert state.mean[2] >= 1.0 and state.mean[3] >= 1.0
+    pred = predict_kalman(state, cfg, is_lost=True)
+    assert pred.mean[2] >= 1.0 and pred.mean[3] >= 1.0
 
 
 def test_perspective_tracker_blocks_nested_duplicate_spawn() -> None:
@@ -129,44 +143,39 @@ def test_perspective_tracker_blocks_nested_duplicate_spawn() -> None:
     assert len(out) == 1
 
 
-def test_kalman_batch_matches_scalar_predict_and_update_exact_parity() -> None:
-    kf = ScaleProportionalKalman()
-    raw_zs = [
-        np.array([120.0, 220.0, 48.0, 82.0]),
-        np.array([640.0, 380.0, 140.0, 95.0]),
-        np.array([980.0, 110.0, 1.1, 1.2]),
-        np.array([310.0, 500.0, 32.0, 44.0]),
-    ]
-    means_list: list[np.ndarray] = []
-    covs_list: list[np.ndarray] = []
-    for idx, z in enumerate(raw_zs):
-        m, c = kf.initiate(z)
-        m[4:] = np.array([2.5 - idx, -1.2 + 0.5 * idx, -1.8, -0.4])
-        means_list.append(m)
-        covs_list.append(c)
-
-    lost = np.array([False, True, True, False], dtype=bool)
-    p_m_b, p_c_b = kf.predict_batch(np.stack(means_list), np.stack(covs_list), lost)
-    for idx, (m, c, is_l) in enumerate(zip(means_list, covs_list, lost.tolist(), strict=True)):
-        p_m_s, p_c_s = kf.predict(m, c, is_lost=is_l)
-        assert np.allclose(p_m_b[idx], p_m_s, atol=1e-11, rtol=1e-11)
-        assert np.allclose(p_c_b[idx], p_c_s, atol=1e-11, rtol=1e-11)
-
-    meas = np.array(
-        [
-            [123.0, 219.0, 49.0, 81.0],
-            [642.0, 381.0, 138.0, 96.0],
-            [979.0, 111.0, 1.0, 1.0],
-            [312.0, 498.0, 33.0, 45.0],
-        ],
-        dtype=np.float64,
+def test_sdk_kalman_nsa_scaling_and_warp_state() -> None:
+    cfg = KalmanConfig(
+        use_nsa_kalman=True,
+        nsa_alpha_min=0.15,
+        nsa_alpha_max=4.0,
+        nsa_mode="inv_conf_var",
+        min_box_size=1.0,
+        init_pos_uses_qp=True,
     )
-    confs = np.array([0.92, 0.35, 0.65, 0.12], dtype=np.float64)
-    u_m_b, u_c_b = kf.update_batch(p_m_b, p_c_b, meas, confs)
-    for idx in range(len(raw_zs)):
-        u_m_s, u_c_s = kf.update(p_m_b[idx], p_c_b[idx], meas[idx], conf=float(confs[idx]))
-        assert np.allclose(u_m_b[idx], u_m_s, atol=1e-11, rtol=1e-11)
-        assert np.allclose(u_c_b[idx], u_c_s, atol=1e-11, rtol=1e-11)
+    st_hi = initiate_kalman((100.0, 200.0, 160.0, 280.0), cfg)
+    st_lo = initiate_kalman((100.0, 200.0, 160.0, 280.0), cfg)
+    p_hi = predict_kalman(st_hi, cfg, is_lost=False)
+    p_lo = predict_kalman(st_lo, cfg, is_lost=False)
+
+    u_hi = update_kalman(p_hi, (104.0, 202.0, 164.0, 282.0), conf=0.95, cfg=cfg)
+    u_lo = update_kalman(p_lo, (104.0, 202.0, 164.0, 282.0), conf=0.20, cfg=cfg)
+    # High confidence pulls state closer to measurement and yields smaller posterior variance
+    assert abs(float(u_hi.mean[0]) - 134.0) < abs(float(u_lo.mean[0]) - 134.0)
+    assert float(u_hi.cov[0, 0]) < float(u_lo.cov[0, 0])
+
+    # Identity affine warp leaves state unchanged; translation shifts (xc, yc)
+    ident = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    m_id, c_id = warp_kalman_state(u_hi.mean, u_hi.cov, ident, min_box_size=1.0)
+    np.testing.assert_allclose(m_id, u_hi.mean, atol=1e-12)
+    np.testing.assert_allclose(c_id, u_hi.cov, atol=1e-12)
+
+    shift = np.array([[1.0, 0.0, 12.5], [0.0, 1.0, -4.0]], dtype=np.float64)
+    m_sh, c_sh = warp_kalman_state(u_hi.mean, u_hi.cov, shift, min_box_size=1.0)
+    assert float(m_sh[0]) == pytest.approx(float(u_hi.mean[0]) + 12.5)
+    assert float(m_sh[1]) == pytest.approx(float(u_hi.mean[1]) - 4.0)
+    np.testing.assert_allclose(c_sh, c_sh.T, atol=1e-12)
+    x1, y1, x2, y2 = state_to_xyxy(m_sh, min_box_size=1.0)
+    assert x2 > x1 and y2 > y1
 
 
 def test_rust_perspective_tracker_exact_parity_with_python() -> None:

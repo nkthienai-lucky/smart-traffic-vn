@@ -81,6 +81,7 @@ class CameraProjector:
         homography_3x3: list[list[float]] | np.ndarray,
         *,
         image_wh: tuple[int, int] = (1920, 1080),
+        reference_wh: tuple[int, int] | None = None,
         max_meters_per_pixel: float = 0.35,
     ) -> None:
         h = np.asarray(homography_3x3, dtype=np.float64)
@@ -89,6 +90,16 @@ class CameraProjector:
 
         # Canonicalize H ~ -H over foreground grid in lower half of frame.
         w_img, h_img = float(image_wh[0]), float(image_wh[1])
+        ref_w, ref_h = (
+            (float(reference_wh[0]), float(reference_wh[1]))
+            if reference_wh is not None
+            else (w_img, h_img)
+        )
+        if w_img <= 0.0 or h_img <= 0.0 or ref_w <= 0.0 or ref_h <= 0.0:
+            raise AppError(
+                ErrorCode.CV_MTMC_001,
+                "CameraProjector image_wh and reference_wh must be positive",
+            )
         xs = np.linspace(0.2 * w_img, 0.8 * w_img, 4)
         ys = np.linspace(0.45 * h_img, 0.92 * h_img, 4)
         gx, gy = np.meshgrid(xs, ys)
@@ -98,6 +109,8 @@ class CameraProjector:
 
         self._h = h
         self._max_mpp = float(max_meters_per_pixel)
+        self._scale_to_ref_x = w_img / ref_w
+        self._scale_to_ref_y = h_img / ref_h
 
     def local_meters_per_pixel(self, u: float, v: float) -> float | None:
         w_p = self._h[2, 0] * u + self._h[2, 1] * v + self._h[2, 2]
@@ -122,7 +135,10 @@ class CameraProjector:
         if not math.isfinite(w_p) or w_p <= _MIN_DEPTH_EPS:
             return None
         mpp = self.local_meters_per_pixel(u, v)
-        if mpp is None or mpp > self._max_mpp:
+        if mpp is None:
+            return None
+        mpp_ref = mpp * min(self._scale_to_ref_x, self._scale_to_ref_y)
+        if mpp_ref > self._max_mpp:
             return None
         xm = float((self._h[0, 0] * u + self._h[0, 1] * v + self._h[0, 2]) / w_p)
         ym = float((self._h[1, 0] * u + self._h[1, 1] * v + self._h[1, 2]) / w_p)
@@ -181,9 +197,21 @@ class SpatioTemporalGraph:
         projectors: dict[str, CameraProjector] = {}
         for cam_id, cdata in cams_raw.items():
             if isinstance(cdata, dict) and "homography_3x3" in cdata:
+                ref_w = cdata.get("reference_width")
+                ref_h = cdata.get("reference_height")
+                ref_wh = (
+                    (int(ref_w), int(ref_h)) if ref_w is not None and ref_h is not None else None
+                )
+                cam_wh_raw = cdata.get("image_wh")
+                cam_wh = (
+                    (int(cam_wh_raw[0]), int(cam_wh_raw[1]))
+                    if isinstance(cam_wh_raw, (list, tuple)) and len(cam_wh_raw) == 2
+                    else image_wh
+                )
                 projectors[str(cam_id)] = CameraProjector(
                     cdata["homography_3x3"],
-                    image_wh=image_wh,
+                    image_wh=cam_wh,
+                    reference_wh=ref_wh,
                     max_meters_per_pixel=max_meters_per_pixel,
                 )
 

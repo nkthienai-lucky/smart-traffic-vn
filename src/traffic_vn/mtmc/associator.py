@@ -592,9 +592,24 @@ def _compute_masked_jaccard(
             v_qe[i] = np.mean(v[nbrs], axis=0) if nbrs else v[i]
         v = v_qe
 
-    # Vectorized Jaccard distance D_J(i, j) = 1 - sum(min(V_i, V_j)) / sum(max(V_i, V_j))
-    min_sum = np.minimum(v[:, None, :], v[None, :, :]).sum(axis=2)
-    max_sum = np.maximum(v[:, None, :], v[None, :, :]).sum(axis=2)
+    # Sparse/row-blocked Jaccard distance D_J(i, j) = 1 - sum(min(V_i, V_j)) / sum(max(V_i, V_j))
+    # Since V >= 0, sum(max(V_i, V_j)) = sum(V_i) + sum(V_j) - sum(min(V_i, V_j)), avoiding O(N^3).
+    row_sums = v.sum(axis=1)
+    min_sum = np.zeros((n, n), dtype=np.float64)
+    col_block = 256
+    for i in range(n):
+        cols_i = np.flatnonzero(v[i] > 0.0)
+        if cols_i.size == 0:
+            continue
+        vi_nz = v[i, cols_i]
+        acc = np.zeros(n - i, dtype=np.float64)
+        for start in range(0, cols_i.size, col_block):
+            c_blk = cols_i[start : start + col_block]
+            v_blk = vi_nz[start : start + col_block]
+            acc += np.minimum(v[i:, c_blk], v_blk[None, :]).sum(axis=1)
+        min_sum[i, i:] = acc
+        min_sum[i:, i] = acc
+    max_sum = row_sums[:, None] + row_sums[None, :] - min_sum
     jaccard = 1.0 - (min_sum / np.maximum(1e-12, max_sum))
 
     norm_orig = orig_dist / max(1e-6, float(np.max(np.where(cannot_link, 0.0, orig_dist))) or 1.0)
