@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Trạng thái Milestone (`M0–M22`)
+## 1. Trạng thái Milestone (`M0–M23`)
 
 | Milestone | Phạm vi chính | Trạng thái | Điều kiện hoàn thành (Exit Gate) |
 |---|---|---|---|
@@ -33,7 +33,8 @@
 | **M19 (`CityFlow S02` Real GPS Topology & World Overlap)** | Tính khoảng cách thực giữa 4 camera `c006..c009` (`17.89–36.63 m`) từ `calibration.txt`, bơm `world_samples` vùng gần (`y2 >= 0.42 H`) + `overlap_pairs` vào `Online/Offline MTMC` (`d_max_nominal_m=14 m`) | **Done** | PR `#24` (`aaef0be`); cải thiện ổn định **Online MTMC** trên cả 3 model (`v3` unfiltered `HOTA 0.2099 -> 0.2106, IDSW 292 -> 286`; `v3` moving `4.0 m` **`IDF1 0.2841 -> 0.2856`**, **`HOTA 0.2331 -> 0.2339`**, **`AssA 0.2691 -> 0.2711`**, `IDSW 277 -> 271`) ([m19_cityflow_s02_world_overlap_mtmc.json](./eval/results/m19_cityflow_s02_world_overlap_mtmc.json)) |
 | **M20 (`SDK v0.2.1` Sync)** | Nâng cấp pin `cv-edge-sdk` từ `v0.1.0` (`ba592bc`) lên **`v0.2.1`** (`a9a130eb` — AVX2+FMA / GIL-release Rust PyO3 & lazy `LiveFrameHub`), đồng bộ `uv.lock`, `.github/workflows/ci.yml` (`CV_EDGE_SDK_REF`) & `docs/02-ARCHITECTURE.md` | **Done** | PR `#25` (`938c94a`); `./ops/verify.sh` PASS (`204 passed`), `StreamingVectorGallery(use_rust=True).uses_rust == True` |
 | **M21 (`Container Hygiene & Live E2E`)** | Thêm `.dockerignore` (nén context build `>13.4 GB -> 3.03 MB`), build & test live HTTP container `Dockerfile.cpu` (`uid=10001`), và chạy live 4-cam GPU E2E với cấu hình promote `yolo11n_vn_v4` + `OSNet v3` | **Done** | PR `#26` (`7f8bbae`); Container HTTP `200` (`/health`, `/ready`, `/metrics`), 4-cam GPU **`70.14` agg FPS** (`128` tracks, `9` plates, `2,900.3 MiB` VRAM, `0` lỗi async LPR) |
-| **M22 (`SDK Prom Builder` + `S02` Dual Motion Filter & TTA)** | Áp dụng `PrometheusMetricsBuilder` (`cv-edge-sdk v0.2.1`) tại `/metrics`; thêm dual filter `4.0 m + 60 px` (`min GT = 63.1 px`), `hflip TTA`, và ablation ngưỡng `tau_visual` cho `OSNet v3` trên CityFlow `S02` | **Done** | Giữ nguyên `IDR` (`0.5142->0.5179`) đồng thời giảm tracklet rác `488 -> 474`: **`Online IDF1=0.2968`**, **`HOTA=0.2381–0.2388`**, **`Offline IDF1=0.2910 / HOTA=0.2169`** (giữ nguyên `tau_visual=0.19` vì `0.28` quá lỏng) ([m22_cityflow_s02_dual_filter_tta_ablation.json](./eval/results/m22_cityflow_s02_dual_filter_tta_ablation.json)) |
+| **M22 (`SDK Prom Builder` + `S02` Dual Motion Filter & TTA)** | Áp dụng `PrometheusMetricsBuilder` (`cv-edge-sdk v0.2.1`) tại `/metrics`; thêm dual filter `4.0 m + 60 px` (`min GT = 63.1 px`), `hflip TTA`, và ablation ngưỡng `tau_visual` cho `OSNet v3` trên CityFlow `S02` | **Done** | PR `#27` (`69a7c84`); `205 passed`; giữ nguyên `IDR` (`0.5142->0.5179`) đồng thời giảm tracklet rác `488 -> 474`: **`Online IDF1=0.2968`**, **`HOTA=0.2381–0.2388`**, **`Offline IDF1=0.2910 / HOTA=0.2169`** (giữ nguyên `tau_visual=0.19` vì `0.28` quá lỏng) ([m22_cityflow_s02_dual_filter_tta_ablation.json](./eval/results/m22_cityflow_s02_dual_filter_tta_ablation.json)) |
+| **M23 (`Demo Showcase & Portfolio Release`)** | Chụp ảnh 4-Cam Live MTMC 2×2 HUD Showcase (`docs/assets/multicam_4cam_hud_showcase.jpg`), nhúng vào `README.md` kèm hướng dẫn chạy nhanh Production Docker & Multi-Cam GPU, đồng bộ `AI-Engineer-CV-Roadmap` | **Done** | `./ops/verify.sh` PASS; `4×1280×720` live snapshot (`66.04` agg FPS w/ HUD, `110` global tracks, `7` confirmed plates, `3,731.4 MiB` peak VRAM) ([multicam_4cam_hud_showcase.jpg](./docs/assets/multicam_4cam_hud_showcase.jpg)) |
 
 ---
 
