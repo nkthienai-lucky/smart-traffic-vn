@@ -499,7 +499,7 @@ def _make_mjpeg_stream(
     max_frames: int | None,
     *,
     request: Request,
-    poll_interval_sec: float = 0.03,
+    poll_interval_sec: float = 0.005,
     shutdown_event: asyncio.Event | None = None,
     on_close: Callable[[], None] | None = None,
 ) -> StreamingResponse:

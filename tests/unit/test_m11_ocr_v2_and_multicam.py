@@ -16,7 +16,11 @@ from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
 from traffic_vn.lpr.grammar import VN_OCR_ALPHABET, is_valid_vn_plate
 from traffic_vn.lpr.voting import TemporalPlateVoter
 from traffic_vn.reid.embedder import NanoReIDEmbedder
-from traffic_vn.runtime.multicam import MultiCamEdgeOrchestrator, MultiCamFrameHub
+from traffic_vn.runtime.multicam import (
+    MultiCamEdgeOrchestrator,
+    MultiCamFrameHub,
+    load_multicam_profile,
+)
 from traffic_vn.runtime.storage import SQLiteEventStore
 from traffic_vn.schemas import (
     CameraStreamSpec,
@@ -432,4 +436,31 @@ def test_multicam_orchestrator_and_api_routes(tmp_path: Path) -> None:
     assert orch_async._hud_thread is None
     aseq, ajpg = async_hub.get_grid_hub().wait_for_jpeg(0, timeout_sec=0.5)
     assert aseq >= 1 and ajpg is not None and len(ajpg) > 100
+
+    # Verify async_reid=True + edge_multicam_gpu_realtime.yaml contract
+    rt_cfg = load_multicam_profile("configs/edge_multicam_gpu_realtime.yaml")
+    assert rt_cfg.target_width == 832 and rt_cfg.target_height == 480
+    assert rt_cfg.detect_stride == 3 and rt_cfg.enable_lpr is False
+    async_reid_profile = profile.model_copy(
+        update={"enable_lpr": False, "async_lpr": False, "reid_sync_interval_frames": 2}
+    )
+    orch_reid = MultiCamEdgeOrchestrator(
+        async_reid_profile,
+        frame_wh_by_cam={"cam_a": (832, 480), "cam_b": (832, 480)},
+        fps_by_cam={"cam_a": 30.0, "cam_b": 30.0},
+        store=store,
+        encode_hud_jpeg=False,
+        async_reid=True,
+        detector=det,
+        reid_embedder=reid,
+    )
+    small_a = cv2.resize(frame_a, (832, 480))
+    small_b = cv2.resize(frame_b, (832, 480))
+    for fi in range(6):
+        orch_reid.process_batch(
+            {"cam_a": (small_a, fi, fi * 33), "cam_b": (small_b, fi, 1000 + fi * 33)}
+        )
+    summary_reid = orch_reid.close()
+    assert orch_reid._reid_thread is None
+    assert summary_reid["total_global_tracks"] >= 1
     store.close()

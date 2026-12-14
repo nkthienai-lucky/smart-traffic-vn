@@ -169,6 +169,7 @@ class FFmpegVideoSource:
         target_height: int | None = None,
         cam_id: str = "cam0",
         use_nvdec: bool = True,
+        cuda_scale: bool = False,
         ffmpeg_bin: str = "ffmpeg",
         extra_input_args: tuple[str, ...] = (),
         max_reconnects: int = 3,
@@ -179,6 +180,7 @@ class FFmpegVideoSource:
         self._safe_uri = scrub_secrets(self._uri)
         self._cam_id = cam_id
         self._use_nvdec = use_nvdec
+        self._cuda_scale = bool(cuda_scale)
         self._ffmpeg_bin = ffmpeg_bin
         self._extra_input_args = extra_input_args
         self._max_reconnects = max_reconnects
@@ -194,6 +196,7 @@ class FFmpegVideoSource:
 
         if (
             use_nvdec
+            and not self._cuda_scale
             and not extra_input_args
             and not self._is_live
             and max_reconnects == 3
@@ -258,17 +261,27 @@ class FFmpegVideoSource:
             cmd.extend(["-rtsp_transport", "tcp"])
         if self._use_nvdec:
             cmd.extend(["-hwaccel", "cuda"])
+            if self._cuda_scale and self._needs_resize:
+                cmd.extend(["-hwaccel_output_format", "cuda"])
         cmd.extend(self._extra_input_args)
         cmd.extend(["-i", self._uri])
         if self._needs_resize:
-            cmd.extend(["-vf", f"scale={self._width}:{self._height}"])
+            if self._use_nvdec and self._cuda_scale:
+                cmd.extend(
+                    [
+                        "-vf",
+                        f"scale_cuda={self._width}:{self._height}:format=nv12:interp_algo=bilinear,hwdownload,format=nv12",
+                    ]
+                )
+            else:
+                cmd.extend(["-vf", f"scale={self._width}:{self._height}"])
         cmd.extend(["-f", "rawvideo", "-pix_fmt", "bgr24", "-"])
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            bufsize=0,
+            bufsize=max(1024 * 1024, self._width * self._height * 3),
         )
         self._stderr_lines.clear()
         if proc.stderr is not None:
@@ -386,10 +399,8 @@ class FFmpegVideoSource:
                     break
 
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape((self._height, self._width, 3))
-                # Copy owns memory independently of pipe chunk buffer for safe downstream reuse.
-                frame_owned = np.ascontiguousarray(frame)
                 ts_ms = round(frame_idx * 1000.0 / max(1.0, self._fps))
-                yield VideoFrame(frame_idx=frame_idx, ts_ms=ts_ms, frame_bgr=frame_owned)
+                yield VideoFrame(frame_idx=frame_idx, ts_ms=ts_ms, frame_bgr=frame)
                 frame_idx += 1
         finally:
             self.close()
@@ -421,6 +432,7 @@ def create_video_source(
     target_width: int | None = None,
     target_height: int | None = None,
     cam_id: str = "cam0",
+    cuda_scale: bool = False,
     logger: StructuredLogger | None = None,
 ) -> OpenCvVideoSource | FFmpegVideoSource:
     """Factory creating either FFmpeg NVDEC or OpenCV CPU video source."""
@@ -431,6 +443,7 @@ def create_video_source(
             target_height=target_height,
             cam_id=cam_id,
             use_nvdec=True,
+            cuda_scale=cuda_scale,
             logger=logger,
         )
     return OpenCvVideoSource(

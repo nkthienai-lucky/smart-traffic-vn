@@ -157,22 +157,25 @@ def draw_hud_overlay(
     did_detect: bool,
     show_plates: bool = False,
     global_ids: Mapping[int, str] | None = None,
+    max_width: int = 1280,
 ) -> np.ndarray:
-    """Render readable headless HUD overlay (downscaled to 1280px max width) without imshow."""
+    """Render readable headless HUD overlay (downscaled to max_width px) without imshow."""
     orig_h, orig_w = frame_bgr.shape[:2]
-    if orig_w > 1280:
-        scale = 1280.0 / float(orig_w)
+    target_max_w = max(64, int(max_width))
+    if orig_w > target_max_w:
+        scale = float(target_max_w) / float(orig_w)
         out_h = max(2, int(round(orig_h * scale)))
-        canvas = cv2.resize(frame_bgr, (1280, out_h), interpolation=cv2.INTER_LINEAR)
+        canvas = cv2.resize(frame_bgr, (target_max_w, out_h), interpolation=cv2.INTER_LINEAR)
     else:
         scale = 1.0
         canvas = frame_bgr.copy()
 
     h, w = canvas.shape[:2]
-    font_scale = max(0.44, min(0.68, w / 1920.0 * 0.65))
+    font_scale = max(0.36 if w < 640 else 0.44, min(0.68, w / 1920.0 * 0.65))
+    banner_h = 28 if w < 640 else 40
     violated_tracks = _extract_confirmed_violations(analytics)
     occupied: list[tuple[int, int, int, int]] | None = (
-        [(8, 8, min(w - 8, 700), 40)] if len(tracks) <= 35 else None
+        [(8, 8, min(w - 8, 700), banner_h)] if len(tracks) <= 35 else None
     )
 
     for line in camera_cfg.counting_lines:
@@ -252,15 +255,17 @@ def draw_hud_overlay(
         f"{camera_cfg.camera_id} | {fps:.1f} FPS | det={'ON' if did_detect else 'SKIP'} | "
         f"trk={len(tracks)} | flow={flow_sum} | vio={len(violated_tracks)}"
     )
-    cv2.rectangle(canvas, (8, 8), (min(w - 8, 700), 40), (15, 20, 32), -1)
+    banner_y = 22 if w < 640 else 30
+    banner_thick = 1 if w < 640 else 2
+    cv2.rectangle(canvas, (8, 8), (min(w - 8, 700), banner_h), (15, 20, 32), -1)
     cv2.putText(
         canvas,
         banner,
-        (16, 30),
+        (14, banner_y),
         cv2.FONT_HERSHEY_SIMPLEX,
         min(0.62, font_scale * 1.1),
         (245, 248, 255),
-        2,
+        banner_thick,
         cv2.LINE_AA,
     )
     return canvas
@@ -279,6 +284,7 @@ def encode_hud_jpeg(
     global_ids: Mapping[int, str] | None = None,
     encode_jpeg: bool = True,
     jpeg_quality: int = 68,
+    max_width: int = 1280,
 ) -> tuple[np.ndarray, bytes | None]:
     """Render HUD overlay and optionally encode it as JPEG bytes."""
     canvas = draw_hud_overlay(
@@ -291,6 +297,7 @@ def encode_hud_jpeg(
         did_detect=did_detect,
         show_plates=show_plates,
         global_ids=global_ids,
+        max_width=max_width,
     )
     if not encode_jpeg:
         return (canvas, None)

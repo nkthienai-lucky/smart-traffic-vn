@@ -515,14 +515,25 @@ class OnlineMtmcAssociator:
             return cur
 
         links: list[GlobalTrackLink] = []
+        batch_newly_finalized: list[TrackletObservation] = []
+        win_ms = int(self._cfg.window_sec * 1000.0)
         for idx, obs in enumerate(observations):
             raw_existing = self._uid_to_gid.get(obs.uid)
             existing_gid = _resolve_gid(raw_existing) if raw_existing is not None else None
             match = assigned.get(idx)
-            if match is None and existing_gid is None:
+            if match is None and existing_gid is None and batch_newly_finalized:
                 norm_plate_in, is_conf_in = per_obs_plates[idx]
+                allowed_classes = _compatible_classes(obs.class_name)
+                min_t_ms = max(0, obs.t_start_ms - win_ms)
+                max_t_ms = obs.t_end_ms + win_ms
                 best_intra: tuple[str, float, float, float, str] | None = None
-                for cand in self._collect_candidates(obs):
+                for cand in batch_newly_finalized:
+                    if cand.uid == obs.uid:
+                        continue
+                    if normalize_canonical_class_name(cand.class_name) not in allowed_classes:
+                        continue
+                    if cand.t_end_ms < min_t_ms or cand.t_start_ms > max_t_ms:
+                        continue
                     cgid = self._uid_to_gid.get(cand.uid)
                     if cgid is None or self._has_same_cam_overlap(cgid, obs):
                         continue
@@ -562,6 +573,7 @@ class OnlineMtmcAssociator:
             links.append(
                 self._finalize_link(obs, gid=gid, tier=tier, cost=cost, sim=sim, st_pen=st_pen)
             )
+            batch_newly_finalized.append(obs)
         self._batch_seq += 1
         if self._auto_rerank_interval > 0 and self._batch_seq % self._auto_rerank_interval == 0:
             merged_pairs = self.rerank_recent_window(

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Run Multi-Camera Batched GPU MTMC Pipeline + Live Grid Dashboard (http://127.0.0.1:8000/)
-PROFILE_CFG="${1:-configs/edge_multicam_gpu.yaml}"
+PROFILE_CFG="${1:-configs/edge_multicam_gpu_realtime.yaml}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 
@@ -23,7 +23,7 @@ profile_cfg, host, port_str = sys.argv[1:4]
 port = int(port_str)
 cfg = load_multicam_profile(profile_cfg)
 store = SQLiteEventStore(cfg.db_path)
-multi_hub = MultiCamFrameHub([s.camera_id for s in cfg.streams])
+multi_hub = MultiCamFrameHub([s.camera_id for s in cfg.streams], grid_wh=(960, 540))
 app = create_app(store, multi_hub=multi_hub)
 
 t = threading.Thread(
@@ -39,9 +39,11 @@ try:
             store=store,
             multi_hub=multi_hub,
             encode_hud_jpeg=True,
-            hud_publish_stride=2,
-            async_hud=True,
+            hud_publish_stride=1,
+            async_hud=False,
+            async_reid=True,
             skip_hud_when_idle=True,
+            prefetch_ingest=True,
             loop_sources=True,
         ),
         flush=True,
