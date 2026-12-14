@@ -2,7 +2,7 @@
 
 **All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal Voting, Homography Speed & Data-Centric CV**
 
-> **Trạng thái:** **`M0–M11 Complete`** (`All-Nano Edge Cascade, NanoPlateCRNNv2 OCR, OpenVINO 480×832 CPU Tuning, Rust PyO3 Tracker & Live 4-Cam MTMC Orchestrator/Dashboard`; `123` unit/property tests + `6` integration tests + `qa_gate` PASS)  
+> **Trạng thái:** **`M0–M17 Complete`** (`All-Nano Edge Cascade, YOLO11n_vn_v4 Gold-Val, NanoPlateCRNNv2/v3, OSNet-AIN v2 VeRi-776 + CityFlow S02 Benchmarks, FastAPI /ready /metrics & Hardened CPU/GPU Docker Stack`; chi tiết số đo & Git SHA xem [`STATUS.md`](./STATUS.md))  
 > Dự án thứ hai (**Project 2**) trong không gian [`AI-Engineer-CV`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap), triển khai theo mô hình **Independent Polyrepo** nằm ngang hàng với [`edge-mtmc-tracker`](https://github.com/nkthienai-lucky/edge-mtmc-tracker) (`M0–M7 Complete`).
 
 **`smart-traffic-vn`** giải quyết trực diện các bài toán đặc thù của **giao thông đường phố Việt Nam** trên phần cứng **Edge giới hạn tài nguyên**:
@@ -103,11 +103,19 @@ uv sync --python 3.12 --extra gpu
 .venv/bin/python -m eval.bench_m11_wave3
 ./ops/run_multicam_demo.sh configs/edge_multicam_gpu.yaml
 # Live Multi-Cam routes: /api/v1/cameras, /api/v1/grid.mjpeg, /api/v1/cameras/{cam_id}/stream.mjpeg, /api/v1/calibration/validate
+
+# M15–M16: Benchmark Re-ID & MTMC thực tế (VeRi-776 & CityFlow S02)
+.venv/bin/python -m eval.bench_veri776_reid
+.venv/bin/python -m eval.bench_cityflow_mtmc
+
+# M17 (Wave 4): Containerized CPU/GPU API + MediaMTX + Prometheus/Grafana Observability
+GF_ADMIN_PASSWORD=change-me docker compose --profile cpu --profile observability -f ops/docker-compose.yml config
+# FastAPI probes & metrics: GET /health (liveness), GET /ready (503 on shutdown/WAL error), GET /metrics (Prometheus)
 ```
 
 ---
 
-## Tóm tắt Kết quả Thực đo (`M1–M11`)
+## Tóm tắt Kết quả Thực đo (`M1–M17`)
 
 | Phân hệ / Milestone | Chỉ số cốt lõi (Số đo thực trên phần cứng đích) | Báo cáo đối chứng |
 |---|---|---|
@@ -122,6 +130,10 @@ uv sync --python 3.12 --extra gpu
 | **M9 (`Wave 1` All-Nano Re-ID & LPR-Fused MTMC)** | `OSNetAinDualPart` (`1.16M` ONNX params, `val_rank1=0.9500`); Rust Gallery `12.32× @ 1k` & `20.35× @ 10k`; Synthehicle Offline `IDF1=0.4487 / HOTA=0.3707` & Online `IDF1=0.3708 / HOTA=0.3348`; VN Handover Recall `0.8889 -> 0.9722` & `0/5` clone false merges | [M9_reid_train_and_parity.json](./eval/results/M9_reid_train_and_parity.json) · [M9_reid_mtmc_benchmark.json](./eval/results/M9_reid_mtmc_benchmark.json) |
 | **M10 (`Wave 2` `YOLO11n_vn_v3` Dual-Teacher WBF)** | `eval_010_070` TRT `mAP50: 0.5977 -> 0.6220`, `runtime_020_045` `0.5507 -> 0.5817`, 4-gate parity `all_passed=true`; VisDrone `HOTA=38.30%`; `4-Stream B=4` `99.22` agg FPS (`4–6` plates/stream); CPU `165.06 FPS` | [M10_v3_detector_benchmark.json](./eval/results/M10_v3_detector_benchmark.json) · [M10_v3_detector_parity.json](./eval/results/M10_v3_detector_parity.json) |
 | **M11 (`Wave 3` `NanoPlateCRNNv2`, `OV 480×832` & Live 4-Cam MTMC)** | OCR v2 (`1.92M`): Static `0.6811 -> 0.7152`, `H>=20 0.7482 -> 0.7796`, `±25° 0.5800 -> 0.6360` (`TRT IEEE FP32` `all_passed=true`); OV `480×832` `bicycle AP50 0.0297 -> 0.1561` & `63.19–107.09 FPS`; 4-Cam Live MTMC **`93.99` agg FPS** (`152` global tracks, `8` plates, `2,892.3 MiB` VRAM, Dashboard 2×2 grid + Calibration API) | [M11_ocr_v2_ablation.json](./eval/results/M11_ocr_v2_ablation.json) · [M11_ocr_v2_parity.json](./eval/results/M11_ocr_v2_parity.json) · [M11_cpu_and_ov_tuning.json](./eval/results/M11_cpu_and_ov_tuning.json) · [M11_multicam_live_e2e.json](./eval/results/M11_multicam_live_e2e.json) |
+| **M12–M14 (`Waves 1–3c` Security, `YOLO11n_vn_v4` Gold-Val, `OSNet v2`)** | Gold-Val `YOLO11n_vn_v4` `TRT FP16 mAP50=0.6232`, `-83.1%` nested `motorbike`; `OSNet-AIN v2` margin `0.2947 -> 0.6821` (`2.31×`); `6`-pt homography `4/4` cams; promoted `v4` + `OSNet v2` | [m14_v4_gold_val_ablation.json](./eval/results/m14_v4_gold_val_ablation.json) · [m14_v4_export_and_promotion.json](./eval/results/m14_v4_export_and_promotion.json) |
+| **M15 (`VeRi-776` 19-Cam Re-ID)** | `OSNet-AIN v2` zero-shot `Rank-1: 0.3385 -> 0.3629`, `margin: 0.1138 -> 0.2184` (`1.92×`); `TRT FP16`: `1.74–1.86 ms/crop` | [m15_veri776_real_reid_benchmark.json](./eval/results/m15_veri776_real_reid_benchmark.json) |
+| **M16 (`CityFlow S02` 4-Cam MTMC)** | `OSNet-AIN v2` Online MTMC `IDF1: 0.1549 -> 0.2383` (`+8.34 pt`), `HOTA: 0.1246 -> 0.2025` (`+7.79 pt`), `AssA: 0.0956 -> 0.2502` (`2.62×`) | [m16_cityflow_s02_mtmc_benchmark.json](./eval/results/m16_cityflow_s02_mtmc_benchmark.json) |
+| **M17 (`Wave 4` Packaging & Observability)** | Explicit per-stage precision (`ocr_backend: trt_fp32`), `_BaseSdkVectorGallery`, FastAPI `lifespan`, `/ready`, Prometheus `/metrics`, `API Key` HUD, CPU/GPU Dockerfiles + hardened Compose | [STATUS.md](./STATUS.md) · [ops/docker-compose.yml](./ops/docker-compose.yml) |
 
 ---
 

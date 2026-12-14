@@ -1,5 +1,6 @@
 profile_name: edge_nano_gpu
 backend: trt_fp16
+ocr_backend: trt_fp32
 ingest_kind: nvdec
 target_width: null
 target_height: null

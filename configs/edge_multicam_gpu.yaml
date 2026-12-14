@@ -8,6 +8,7 @@ enable_lpr: true
 async_lpr: true
 enable_reid_mtmc: true
 reid_sync_interval_frames: 15
+ocr_backend: trt_fp32
 reid_backend: trt_fp16
 vehicle_model_path: models/trt/yolo11n_vn_v4.fp16.engine
 lpd_model_path: models/trt/lpd_pose_4corner.fp16.engine

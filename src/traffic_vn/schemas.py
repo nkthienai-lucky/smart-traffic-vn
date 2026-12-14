@@ -657,7 +657,14 @@ class AnalyticsFrameResult(_StrictModel):
     active_fsm_states: dict[str, ViolationFsmState]
 
 
-EdgeRuntimeBackend = Literal["onnx_cuda", "onnx_cpu", "trt_fp16", "trt_int8", "openvino_cpu"]
+EdgeRuntimeBackend = Literal[
+    "onnx_cuda",
+    "onnx_cpu",
+    "trt_fp16",
+    "trt_fp32",
+    "trt_int8",
+    "openvino_cpu",
+]
 VideoIngestKind = Literal["opencv", "nvdec"]
 
 
@@ -678,6 +685,9 @@ class EdgeProfileConfig(_StrictModel):
 
     profile_name: str = Field(min_length=1)
     backend: EdgeRuntimeBackend
+    vehicle_backend: EdgeRuntimeBackend | None = None
+    lpd_backend: EdgeRuntimeBackend | None = None
+    ocr_backend: EdgeRuntimeBackend | None = None
     ingest_kind: VideoIngestKind = "opencv"
     target_width: PositiveInt | None = None
     target_height: PositiveInt | None = None
@@ -889,6 +899,9 @@ class MultiCamProfileConfig(_StrictModel):
     async_lpr: bool = True
     enable_reid_mtmc: bool = True
     reid_sync_interval_frames: PositiveInt = 15
+    vehicle_backend: EdgeRuntimeBackend | None = None
+    lpd_backend: EdgeRuntimeBackend | None = None
+    ocr_backend: EdgeRuntimeBackend | None = None
     reid_backend: EdgeRuntimeBackend | None = None
     vehicle_model_path: str = Field(min_length=1)
     lpd_model_path: str = Field(min_length=1)
