@@ -421,3 +421,7 @@ def test_dockerfiles_compose_and_prometheus_packaging() -> None:
     assert "gpu" in services["api-gpu"]["profiles"]
     assert "observability" in services["prometheus"]["profiles"]
     assert "observability" in services["grafana"]["profiles"]
+
+    dockerignore = (repo_root / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    for excluded in (".venv/", "data/", "models/", "runs/"):
+        assert excluded in dockerignore
