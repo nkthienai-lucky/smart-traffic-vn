@@ -17,7 +17,7 @@ from traffic_vn.analytics.homography import load_camera_config
 from traffic_vn.analytics.pipeline import TrafficAnalyticsEngine
 from traffic_vn.api.app import create_app
 from traffic_vn.mtmc.gallery import PythonVectorGallery, StreamingVectorGallery
-from traffic_vn.runtime.backends import create_tensor_runner, load_edge_profile
+from traffic_vn.runtime.backends import _TRT_BACKENDS, create_tensor_runner, load_edge_profile
 from traffic_vn.runtime.ingest import OpenCvVideoSource
 from traffic_vn.runtime.multicam import (
     MultiCamFrameHub,
@@ -210,7 +210,7 @@ def test_gallery_shared_base_operations() -> None:
         assert len(plate_hits) == 1 and plate_hits[0][0].global_id == "g1"
 
 
-def test_production_configs_and_explicit_stage_backends() -> None:
+def test_production_configs_and_explicit_stage_backends(monkeypatch: pytest.MonkeyPatch) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     gpu_cfg = load_edge_profile(repo_root / "configs/edge_nano_gpu.yaml")
     cpu_cfg = load_edge_profile(repo_root / "configs/edge_nano_cpu.yaml")
@@ -229,9 +229,18 @@ def test_production_configs_and_explicit_stage_backends() -> None:
     assert "osnet_ain_x0_5_vn_v2" in mc_cfg.reid_model_path
     assert len(mc_cfg.streams) == 4
 
-    with pytest.raises(Exception) as exc_info:
-        create_tensor_runner(repo_root / "models/does_not_exist.engine", "trt_fp32")
-    assert "not found" in str(exc_info.value).lower()
+    assert "trt_fp32" in _TRT_BACKENDS
+
+    class _FakeTrtMod:
+        @staticmethod
+        def TrtTensorRunner(model_path: Path | str, *, hard_cap: int = 3_000_000) -> Any:
+            return _FakeVehicleRunner()
+
+    import sys
+
+    monkeypatch.setitem(sys.modules, "traffic_vn.runtime.trt_backend", _FakeTrtMod)
+    runner = create_tensor_runner(repo_root / "models/fake.fp32.engine", "trt_fp32")
+    assert runner.backend_name == "fake_cpu"
 
 
 def test_export_nano_helpers(tmp_path: Path) -> None:
