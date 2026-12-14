@@ -2,7 +2,7 @@
 
 **All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal Voting, Homography Speed & Data-Centric CV**
 
-> **Trạng thái:** **`M0–M22 Complete`** (`All-Nano Edge Cascade, YOLO11n_vn_v4 Gold-Val, OSNet-AIN v3 Multi-Cam Re-ID, VeRi-776 & CityFlow S02 Dual-Filtered TTA MTMC, cv-edge-sdk v0.2.1, FastAPI /ready /metrics & Verified CPU/GPU Docker Stack`; chi tiết số đo & Git SHA xem [`STATUS.md`](./STATUS.md))  
+> **Trạng thái:** **`M0–M23 Complete`** (`All-Nano Edge Cascade, YOLO11n_vn_v4 Gold-Val, OSNet-AIN v3 Multi-Cam Re-ID, VeRi-776 & CityFlow S02 Dual-Filtered TTA MTMC, cv-edge-sdk v0.2.1, FastAPI /ready /metrics, Verified CPU/GPU Docker Stack & 4-Cam Live Showcase`; chi tiết số đo & Git SHA xem [`STATUS.md`](./STATUS.md))  
 > Dự án thứ hai (**Project 2**) trong không gian [`AI-Engineer-CV`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap), triển khai theo mô hình **Independent Polyrepo** nằm ngang hàng với [`edge-mtmc-tracker`](https://github.com/nkthienai-lucky/edge-mtmc-tracker) (`M0–M7 Complete`).
 
 **`smart-traffic-vn`** giải quyết trực diện các bài toán đặc thù của **giao thông đường phố Việt Nam** trên phần cứng **Edge giới hạn tài nguyên**:
@@ -11,6 +11,22 @@
 3. **LPR 4 góc + Biển số 1 dòng / 2 dòng (`LpD` / `LpV`) + Temporal Voting:** Dự đoán 4 điểm góc biển số để nắn phẳng phối cảnh (*Perspective Rectification*), đọc bằng OCR Nano siêu nhẹ và tổng hợp đa khung hình có trọng số chất lượng kèm kiểm tra ngữ pháp biển số Việt Nam.
 4. **Đo tốc độ Homography & Chống báo động giả:** Quy chiếu điểm chân xe xuống mặt đường thực tế, lọc nhiễu vùng xa, đếm lưu lượng đa làn và phát hiện vi phạm.
 5. **Data-Centric Active Learning & Proxy Metrics:** Khai thác các ca khó từ video thực tế không có nhãn GT đầy đủ, kiểm soát chặt *zero session/frame leakage*.
+
+---
+
+## Demo Showcase & Production Quickstart
+
+![4-Cam Live MTMC HUD Showcase](./docs/assets/multicam_4cam_hud_showcase.jpg)
+
+> **Live 4-Camera GPU Run (`configs/edge_multicam_gpu.yaml`):** `4×1280×720` (`YOLO11n_vn_v4` + `OSNet-AIN v3` + `cv-edge-sdk v0.2.1`), `66.04` agg FPS (with HUD snapshot rendering; `70.14` agg FPS headless over `480` frames), `110` global MTMC tracks (`G-*`), speed estimation, tripwire counts (`IN/OUT`), and temporal-voted VN plate overlays (`3,731.4 MiB` peak VRAM).
+
+```bash
+# 1. Live 4-Cam GPU MTMC Showcase (save 2x2 HUD snapshot)
+./ops/run_multicam_demo.sh configs/edge_multicam_gpu.yaml --max-batches 75 --snapshot-path docs/assets/multicam_4cam_hud_showcase.jpg
+
+# 2. Production Docker Compose Stack (FastAPI /health /ready /metrics + Prometheus & Grafana)
+GF_ADMIN_PASSWORD=change-me docker compose --profile cpu --profile observability -f ops/docker-compose.yml up -d
+```
 
 ---
 
