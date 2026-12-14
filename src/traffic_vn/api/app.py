@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, 
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
+from cv_edge_sdk.observability.prometheus import PrometheusMetricsBuilder
 from fastapi import FastAPI, Path, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -710,40 +711,21 @@ def create_app(
         except (sqlite3.Error, AppError):
             up_val = 0
 
-        lines = [
-            "# HELP traffic_vn_up Service SQLite WAL availability (1=up, 0=degraded).",
-            "# TYPE traffic_vn_up gauge",
-            f"traffic_vn_up {up_val}",
-            "# HELP traffic_vn_active_mjpeg_streams Active MJPEG client streams.",
-            "# TYPE traffic_vn_active_mjpeg_streams gauge",
-            f"traffic_vn_active_mjpeg_streams {cur_mjpeg}",
-            "# HELP traffic_vn_active_ws_connections Active WebSocket live clients.",
-            "# TYPE traffic_vn_active_ws_connections gauge",
-            f"traffic_vn_active_ws_connections {cur_ws}",
-            "# HELP traffic_vn_latest_fps Latest recorded pipeline effective FPS.",
-            "# TYPE traffic_vn_latest_fps gauge",
-            f"traffic_vn_latest_fps {latest_fps:.4f}",
-            "# HELP traffic_vn_vram_mb Latest recorded peak GPU VRAM usage (MiB).",
-            "# TYPE traffic_vn_vram_mb gauge",
-            f"traffic_vn_vram_mb {vram_mb:.4f}",
-            "# HELP traffic_vn_rss_mb Latest recorded peak process RSS usage (MiB).",
-            "# TYPE traffic_vn_rss_mb gauge",
-            f"traffic_vn_rss_mb {rss_mb:.4f}",
-            "# HELP traffic_vn_flow_total Recorded vehicle flow events in SQLite WAL.",
-            "# TYPE traffic_vn_flow_total gauge",
-            f"traffic_vn_flow_total {flow_total}",
-            "# HELP traffic_vn_plates_total Recorded confirmed license plates in SQLite WAL.",
-            "# TYPE traffic_vn_plates_total gauge",
-            f"traffic_vn_plates_total {plates_total}",
-            "# HELP traffic_vn_violations_total Recorded traffic violations in SQLite WAL.",
-            "# TYPE traffic_vn_violations_total gauge",
-            f"traffic_vn_violations_total {violations_total}",
-            "# HELP traffic_vn_global_tracks_total Recorded MTMC global tracks in SQLite WAL.",
-            "# TYPE traffic_vn_global_tracks_total gauge",
-            f"traffic_vn_global_tracks_total {global_tracks_total}",
-        ]
+        prom = (
+            PrometheusMetricsBuilder()
+            .add_gauge("traffic_vn_up", up_val)
+            .add_gauge("traffic_vn_active_mjpeg_streams", cur_mjpeg)
+            .add_gauge("traffic_vn_active_ws_connections", cur_ws)
+            .add_gauge("traffic_vn_latest_fps", latest_fps)
+            .add_gauge("traffic_vn_vram_mb", vram_mb)
+            .add_gauge("traffic_vn_rss_mb", rss_mb)
+            .add_gauge("traffic_vn_flow_total", flow_total)
+            .add_gauge("traffic_vn_plates_total", plates_total)
+            .add_gauge("traffic_vn_violations_total", violations_total)
+            .add_gauge("traffic_vn_global_tracks_total", global_tracks_total)
+        )
         return Response(
-            content="\n".join(lines) + "\n",
+            content=prom.render(),
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 

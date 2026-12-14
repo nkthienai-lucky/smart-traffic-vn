@@ -2,7 +2,7 @@
 
 **All-Nano Edge Vietnamese Traffic Analytics, 4-Corner LPR Temporal Voting, Homography Speed & Data-Centric CV**
 
-> **Trạng thái:** **`M0–M20 Complete`** (`All-Nano Edge Cascade, YOLO11n_vn_v4 Gold-Val, OSNet-AIN v3 Multi-Cam Re-ID, VeRi-776 & CityFlow S02 GPS World-Overlap MTMC, cv-edge-sdk v0.2.1, FastAPI /ready /metrics & Hardened Docker Stack`; chi tiết số đo & Git SHA xem [`STATUS.md`](./STATUS.md))  
+> **Trạng thái:** **`M0–M22 Complete`** (`All-Nano Edge Cascade, YOLO11n_vn_v4 Gold-Val, OSNet-AIN v3 Multi-Cam Re-ID, VeRi-776 & CityFlow S02 Dual-Filtered TTA MTMC, cv-edge-sdk v0.2.1, FastAPI /ready /metrics & Verified CPU/GPU Docker Stack`; chi tiết số đo & Git SHA xem [`STATUS.md`](./STATUS.md))  
 > Dự án thứ hai (**Project 2**) trong không gian [`AI-Engineer-CV`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap), triển khai theo mô hình **Independent Polyrepo** nằm ngang hàng với [`edge-mtmc-tracker`](https://github.com/nkthienai-lucky/edge-mtmc-tracker) (`M0–M7 Complete`).
 
 **`smart-traffic-vn`** giải quyết trực diện các bài toán đặc thù của **giao thông đường phố Việt Nam** trên phần cứng **Edge giới hạn tài nguyên**:
@@ -115,7 +115,7 @@ GF_ADMIN_PASSWORD=change-me docker compose --profile cpu --profile observability
 
 ---
 
-## Tóm tắt Kết quả Thực đo (`M1–M19`)
+## Tóm tắt Kết quả Thực đo (`M1–M22`)
 
 | Phân hệ / Milestone | Chỉ số cốt lõi (Số đo thực trên phần cứng đích) | Báo cáo đối chứng |
 |---|---|---|
@@ -134,7 +134,7 @@ GF_ADMIN_PASSWORD=change-me docker compose --profile cpu --profile observability
 | **M15 (`VeRi-776` 19-Cam Re-ID)** | `OSNet-AIN v2` zero-shot `Rank-1: 0.3385 -> 0.3629`, `margin: 0.1138 -> 0.2184` (`1.92×`); `TRT FP16`: `1.74–1.86 ms/crop` | [m15_veri776_real_reid_benchmark.json](./eval/results/m15_veri776_real_reid_benchmark.json) |
 | **M16 (`CityFlow S02` 4-Cam MTMC)** | `OSNet-AIN v2` Online MTMC `IDF1: 0.1549 -> 0.2383` (`+8.34 pt`), `HOTA: 0.1246 -> 0.2025` (`+7.79 pt`), `AssA: 0.0956 -> 0.2502` (`2.62×`) | [m16_cityflow_s02_mtmc_benchmark.json](./eval/results/m16_cityflow_s02_mtmc_benchmark.json) |
 | **M17 (`Wave 4` Packaging & Observability)** | Explicit per-stage precision (`ocr_backend: trt_fp32`), `_BaseSdkVectorGallery`, FastAPI `lifespan`, `/ready`, Prometheus `/metrics`, `API Key` HUD, CPU/GPU Dockerfiles + hardened Compose | [STATUS.md](./STATUS.md) · [ops/docker-compose.yml](./ops/docker-compose.yml) |
-| **M18–M19 (`OSNet-AIN v3` + CityFlow `S02` World-Overlap MTMC)** | Joint `VeRi-776/image_train` + VN unleaked (`1.16M` ONNX): VN Val `Rank-1 0.7955 -> 0.8409`, VeRi-776 **`Rank-1 0.3629 -> 0.6925` (`mAP 0.1054 -> 0.3721`)**, CityFlow `S02` GPS distance (`17.9–36.6 m`) + world-overlap + `4.0 m` filter **`Online IDF1=0.2856 / HOTA=0.2339 / AssA=0.2711`** | [m18_osnet_v3_veri776_benchmark.json](./eval/results/m18_osnet_v3_veri776_benchmark.json) · [m19_cityflow_s02_world_overlap_mtmc.json](./eval/results/m19_cityflow_s02_world_overlap_mtmc.json) |
+| **M18–M22 (`OSNet-AIN v3` + `CityFlow S02` MTMC + Live Containers)** | Joint `VeRi-776/image_train` + VN (`1.16M`): VN Val `0.8409`, VeRi-776 **`Rank-1 0.6925` (`mAP 0.3721`)**, CityFlow `S02` Dual `4.0m+60px` + `hflip TTA` **`Online IDF1=0.2968 / HOTA=0.2381`**, **`Offline IDF1=0.2910`**, 4-Cam GPU E2E **`70.14` agg FPS**, Docker CPU container verified | [m18_osnet_v3_veri776_benchmark.json](./eval/results/m18_osnet_v3_veri776_benchmark.json) · [m22_cityflow_s02_dual_filter_tta_ablation.json](./eval/results/m22_cityflow_s02_dual_filter_tta_ablation.json) |
 
 ---
 

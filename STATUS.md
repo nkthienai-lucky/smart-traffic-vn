@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Trạng thái Milestone (`M0–M20`)
+## 1. Trạng thái Milestone (`M0–M22`)
 
 | Milestone | Phạm vi chính | Trạng thái | Điều kiện hoàn thành (Exit Gate) |
 |---|---|---|---|
@@ -31,7 +31,9 @@
 | **M17 (`Wave 4`, `Closes #10`)** | Explicit per-stage precision (`ocr_backend: trt_fp32`), `_BaseSdkVectorGallery`, FastAPI `lifespan` + `/ready` + Prometheus `/metrics` + `API Key` HUD, CPU/GPU Dockerfiles + hardened Compose (`mediamtx`/`prometheus`/`grafana`), full `CV_*` runbooks & synthetic E2E unit tests | **Done** | PR `#22` merged @ `964f7e0`; `./ops/verify.sh` PASS (`164` files formatted, `mypy --strict 123` files clean, **`201 passed`** in `12.13s`), `docker compose config` PASS ([docker-compose.yml](./ops/docker-compose.yml), [test_m17_wave4_packaging_and_api.py](./tests/unit/test_m17_wave4_packaging_and_api.py)) |
 | **M18 (`OSNet-AIN v3` + CityFlow `S02` Homography)** | Train joint `OSNet-AIN x0.5 v3` (`VeRi-776/image_train` `20` cams + `VN` unleaked tracklets, zero leakage), nâng cấp `eval/bench_cityflow_mtmc.py` đọc `calibration.txt` Homography `3×3` + lọc xe tĩnh `4.0 m`, benchmark đối đầu `v2` vs `v3` trên **VN Val + VeRi-776 + CityFlow `S02`** & promote | **Done** | PR `#23` (`0eb528a`); `VN cross-session val_rank1: 0.7955 -> 0.8409`, **`VeRi-776 Rank-1 0.3629 -> 0.6925` (`mAP 0.1054 -> 0.3721`)**, `CityFlow S02` (`4.0 m`): **`Offline IDF1=0.2885 / Online HOTA=0.2326`**; promoted vào [edge_multicam_gpu.yaml](./configs/edge_multicam_gpu.yaml) ([m18_osnet_v3_train_and_parity.json](./eval/results/m18_osnet_v3_train_and_parity.json), [m18_osnet_v3_veri776_benchmark.json](./eval/results/m18_osnet_v3_veri776_benchmark.json), [m18_cityflow_s02_v3_and_calib_benchmark.json](./eval/results/m18_cityflow_s02_v3_and_calib_benchmark.json)) |
 | **M19 (`CityFlow S02` Real GPS Topology & World Overlap)** | Tính khoảng cách thực giữa 4 camera `c006..c009` (`17.89–36.63 m`) từ `calibration.txt`, bơm `world_samples` vùng gần (`y2 >= 0.42 H`) + `overlap_pairs` vào `Online/Offline MTMC` (`d_max_nominal_m=14 m`) | **Done** | PR `#24` (`aaef0be`); cải thiện ổn định **Online MTMC** trên cả 3 model (`v3` unfiltered `HOTA 0.2099 -> 0.2106, IDSW 292 -> 286`; `v3` moving `4.0 m` **`IDF1 0.2841 -> 0.2856`**, **`HOTA 0.2331 -> 0.2339`**, **`AssA 0.2691 -> 0.2711`**, `IDSW 277 -> 271`) ([m19_cityflow_s02_world_overlap_mtmc.json](./eval/results/m19_cityflow_s02_world_overlap_mtmc.json)) |
-| **M20 (`SDK v0.2.1` Sync)** | Nâng cấp pin `cv-edge-sdk` từ `v0.1.0` (`ba592bc`) lên **`v0.2.1`** (`a9a130eb` — AVX2+FMA / GIL-release Rust PyO3 & lazy `LiveFrameHub`), đồng bộ `uv.lock`, `.github/workflows/ci.yml` (`CV_EDGE_SDK_REF`) & `docs/02-ARCHITECTURE.md` | **Done** | `./ops/verify.sh` PASS (`164` files formatted, `mypy --strict 123` files clean, **`204 passed`** in `11.18s`), `StreamingVectorGallery(use_rust=True).uses_rust == True` |
+| **M20 (`SDK v0.2.1` Sync)** | Nâng cấp pin `cv-edge-sdk` từ `v0.1.0` (`ba592bc`) lên **`v0.2.1`** (`a9a130eb` — AVX2+FMA / GIL-release Rust PyO3 & lazy `LiveFrameHub`), đồng bộ `uv.lock`, `.github/workflows/ci.yml` (`CV_EDGE_SDK_REF`) & `docs/02-ARCHITECTURE.md` | **Done** | PR `#25` (`938c94a`); `./ops/verify.sh` PASS (`204 passed`), `StreamingVectorGallery(use_rust=True).uses_rust == True` |
+| **M21 (`Container Hygiene & Live E2E`)** | Thêm `.dockerignore` (nén context build `>13.4 GB -> 3.03 MB`), build & test live HTTP container `Dockerfile.cpu` (`uid=10001`), và chạy live 4-cam GPU E2E với cấu hình promote `yolo11n_vn_v4` + `OSNet v3` | **Done** | PR `#26` (`7f8bbae`); Container HTTP `200` (`/health`, `/ready`, `/metrics`), 4-cam GPU **`70.14` agg FPS** (`128` tracks, `9` plates, `2,900.3 MiB` VRAM, `0` lỗi async LPR) |
+| **M22 (`SDK Prom Builder` + `S02` Dual Motion Filter & TTA)** | Áp dụng `PrometheusMetricsBuilder` (`cv-edge-sdk v0.2.1`) tại `/metrics`; thêm dual filter `4.0 m + 60 px` (`min GT = 63.1 px`), `hflip TTA`, và ablation ngưỡng `tau_visual` cho `OSNet v3` trên CityFlow `S02` | **Done** | Giữ nguyên `IDR` (`0.5142->0.5179`) đồng thời giảm tracklet rác `488 -> 474`: **`Online IDF1=0.2968`**, **`HOTA=0.2381–0.2388`**, **`Offline IDF1=0.2910 / HOTA=0.2169`** (giữ nguyên `tau_visual=0.19` vì `0.28` quá lỏng) ([m22_cityflow_s02_dual_filter_tta_ablation.json](./eval/results/m22_cityflow_s02_dual_filter_tta_ablation.json)) |
 
 ---
 
@@ -300,3 +302,16 @@
 | **Calibrated World Overlap** (`unfiltered 568` trk) | `Online` / `Offline` | **`0.2423`** / **`0.2403`** | **`0.2106`** / `0.1927` | **`0.2706`** / `0.2267` | **`286`** / **`264`** |
 | Moving Filter (`>= 4.0 m`, `488` trk, `no world overlap`) | `Online` / `Offline` | `0.2841` / **`0.2832`** | `0.2331` / **`0.2131`** | `0.2691` / **`0.2256`** | `277` / `249` |
 | **Calibrated World Overlap + Moving (`4.0 m`, `488` trk)** | `Online` / `Offline` | **`0.2856`** / `0.2763` | **`0.2339`** / `0.2107` | **`0.2711`** / `0.2205` | **`271`** / `249` |
+
+### 2.26. M21–M22 — Live Container & 4-Cam E2E Verification + `S02` Dual Filter & HFlip TTA (`7f8bbae`)
+
+- **Container Build & Live HTTP Verification (`M21`):** Thêm [.dockerignore](./.dockerignore) thu gọn build context từ `>13.4 GB` xuống `3.03 MB`; build `ops/Dockerfile.cpu` (`~673 MiB`, non-root `uid=10001`) kiểm chứng trực tiếp `/health` (`db_mode: wal`), `/ready` (`status: ready`), `/metrics` (`traffic_vn_up 1`), và chạy live 4-cam GPU ([edge_multicam_gpu.yaml](./configs/edge_multicam_gpu.yaml): `yolo11n_vn_v4` + `OSNet-AIN v3` + `cv-edge-sdk v0.2.1`, `120` batches / `480` frames): **`70.14` agg FPS** (`17.54 FPS/stream`), `128` global tracks, `9` confirmed plates, `0` anomalies, `2,900.3 MiB` VRAM.
+- **`PrometheusMetricsBuilder` (`src/traffic_vn/api/app.py`):** Thay chuỗi format thủ công ở `/metrics` bằng `cv_edge_sdk.observability.prometheus.PrometheusMetricsBuilder` (bảo toàn tên & format `10` gauge).
+- **CityFlow `S02` Dual Motion Filter (`4.0 m + 60 px`), `hflip TTA` & Threshold Ablation (`m22_cityflow_s02_dual_filter_tta_ablation.json`):** Phân tích `442` tracklet GT di chuyển trên `S02` cho thấy dịch chuyển ảnh tối thiểu `min_px = 63.1 px` (`p50 = 732.2 px`); lọc `>= 60 px` kết hợp `>= 4.0 m` loại thêm `14` tracklet tĩnh vùng xa (`488 -> 474`) mà **không mất `IDR` (`0.5142 -> 0.5179`)**:
+
+| Cấu hình (`OSNet-AIN v3 TRT FP16`, `S02` `frame_step=2`) | `Tracklets` | `Online` (`IDF1` / `HOTA` / `AssA` / `IDSW`) | `Offline HAC` (`IDF1` / `HOTA` / `AssA` / `IDSW`) | Ghi chú |
+|---|---|---|---|---|
+| World Overlap + Moving `4.0 m` | `488` | `0.2856` / `0.2339` / **`0.2711`** / `271` | `0.2763` / `0.2107` / `0.2205` / `249` | M19 baseline |
+| **Dual Filter (`4.0 m + 60 px`, `tau=0.19`)** | **`474`** | `0.2947` / **`0.2388`** / **`0.2711`** / `270` | `0.2868` / `0.2162` / `0.2227` / `248` | **`+0.91 pt` Online IDF1**, giữ nguyên `IDR=0.5142` |
+| **Dual Filter (`4.0 m + 60 px`) + `hflip TTA`** | **`474`** | **`0.2968`** / `0.2381` / `0.2693` / `265` | **`0.2910`** / **`0.2169`** / **`0.2238`** / `246` | Đỉnh cao **`IDF1`** (`Online 0.2968`, `Offline 0.2910`) & **`IDR=0.5179`** |
+| Ablation ngưỡng nới lỏng (`tau=0.28`, `dist=0.58`) | `474` | `0.2685` / `0.2090` / `0.2081` / **`229`** | `0.2864` / `0.2120` / `0.2139` / **`241`** | Giảm `IDSW` nhưng ghép dư khiến `IDF1` tụt -> giữ mặc định `tau_visual=0.19` |
