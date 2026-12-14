@@ -1,0 +1,111 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "04ca81e",
+  "created_at_iso": "2026-12-14T09:56:18.240912Z",
+  "hardware": "NVIDIA GeForce RTX 5060 (sm_120) + Intel Core i7-10700",
+  "gold_val": {
+    "path": "data/prepared/vn_vehicle_gold_val",
+    "val_images": 191,
+    "total_boxes": 8862,
+    "changed_files_vs_silver": 152
+  },
+  "v4_dataset_cleanup": {
+    "vn_train_files_cleaned": 1124,
+    "vn_train_nested_boxes_removed": 2121,
+    "removed_motorbike": 2111
+  },
+  "models": {
+    "yolo11n_vn_v3": {
+      "onnx_path": "models/yolo11n_vn_v3.onnx",
+      "onnx_size_mb": 10.5692,
+      "eval_010_070": {
+        "mAP50": 0.6177,
+        "mAP50_95": 0.4478,
+        "mAP50_motorbike": 0.7711,
+        "per_class_ap50": {
+          "motorbike": 0.7711,
+          "car": 0.7615,
+          "bus": 0.6748,
+          "truck": 0.5405,
+          "bicycle": 0.1504,
+          "person": 0.808
+        }
+      },
+      "runtime_020_045": {
+        "mAP50": 0.4698,
+        "mAP50_95": 0.3482,
+        "mAP50_motorbike": 0.737,
+        "per_class_ap50": {
+          "motorbike": 0.737,
+          "car": 0.6737,
+          "bus": 0.6251,
+          "truck": 0.5223,
+          "bicycle": 0.1504,
+          "person": 0.11
+        }
+      },
+      "nested_moto_runtime_020_045": {
+        "total_motorbike_preds": 4179,
+        "nested_motorbike_preds": 148,
+        "affected_frames": 73
+      }
+    },
+    "yolo11n_vn_v4": {
+      "onnx_path": "models/yolo11n_vn_v4.onnx",
+      "onnx_size_mb": 11.0885,
+      "eval_010_070": {
+        "mAP50": 0.5808,
+        "mAP50_95": 0.4112,
+        "mAP50_motorbike": 0.7766,
+        "per_class_ap50": {
+          "motorbike": 0.7766,
+          "car": 0.7289,
+          "bus": 0.6283,
+          "truck": 0.3989,
+          "bicycle": 0.1557,
+          "person": 0.7967
+        }
+      },
+      "runtime_020_045": {
+        "mAP50": 0.4274,
+        "mAP50_95": 0.3097,
+        "mAP50_motorbike": 0.7266,
+        "per_class_ap50": {
+          "motorbike": 0.7266,
+          "car": 0.6421,
+          "bus": 0.5644,
+          "truck": 0.3532,
+          "bicycle": 0.1337,
+          "person": 0.1445
+        }
+      },
+      "nested_moto_runtime_020_045": {
+        "total_motorbike_preds": 3996,
+        "nested_motorbike_preds": 110,
+        "affected_frames": 69
+      }
+    }
+  },
+  "v4_pt_vs_onnx_parity_50f": {
+    "cuda": {
+      "total_ref": 1941,
+      "total_cand": 1940,
+      "matched": 1940,
+      "matched_recall": 0.9994848016486347,
+      "matched_precision": 1.0,
+      "class_agreement": 1.0,
+      "mean_matched_iou": 0.9996776568472171,
+      "passed": true
+    },
+    "cpu": {
+      "total_ref": 1941,
+      "total_cand": 1941,
+      "matched": 1939,
+      "matched_recall": 0.9989696032972695,
+      "matched_precision": 0.9989696032972695,
+      "class_agreement": 1.0,
+      "mean_matched_iou": 0.9992681372647924,
+      "passed": true
+    }
+  }
+}
