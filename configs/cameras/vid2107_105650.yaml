@@ -17,6 +17,10 @@ correspondences:
     world_m: [0.0, 24.0]
   - image_norm: [0.665, 0.20]
     world_m: [13.0, 24.0]
+  - image_norm: [0.3866, 0.4850]
+    world_m: [4.55, 8.4]
+  - image_norm: [0.5468, 0.2992]
+    world_m: [8.45, 16.8]
 
 speed_roi_norm:
   - [0.06, 0.84]

@@ -95,7 +95,14 @@ def safe_extract_zip(
 
     try:
         staged_files: list[tuple[Path, Path]] = []
-        with zipfile.ZipFile(zip_path, "r") as zf:
+        try:
+            zf_cm = zipfile.ZipFile(zip_path, "r")
+        except zipfile.BadZipFile as exc:
+            raise AppError(
+                ErrorCode.CV_INGEST_001,
+                f"Corrupt ZIP archive {zip_path}: {exc}",
+            ) from exc
+        with zf_cm as zf:
             members = zf.infolist()
             file_members = [m for m in members if not m.is_dir()]
             if len(file_members) > max_files or len(members) > max_files:
