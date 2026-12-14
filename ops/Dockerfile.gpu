@@ -1,0 +1,58 @@
+# syntax=docker/dockerfile:1
+
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        python3.12 \
+        python3.12-venv \
+        python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3.12 -m pip install --break-system-packages --no-cache-dir uv==0.6.14
+
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+COPY src ./src
+RUN uv sync --python python3.12 --locked --no-dev --extra gpu
+
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
+    PATH="/app/.venv/bin:${PATH}" \
+    TRAFFIC_VN_HOST=0.0.0.0 \
+    TRAFFIC_VN_PORT=8000 \
+    TRAFFIC_VN_DB_PATH=/app/runs/edge_events.sqlite
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        libglib2.0-0 \
+        libgomp1 \
+        python3.12 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 appgroup \
+    && useradd --uid 10001 --gid appgroup --create-home --shell /usr/sbin/nologin appuser
+
+WORKDIR /app
+COPY --from=builder --chown=appuser:appgroup /app/.venv /app/.venv
+COPY --chown=appuser:appgroup src ./src
+COPY --chown=appuser:appgroup configs ./configs
+COPY --chown=appuser:appgroup ops ./ops
+RUN mkdir -p /app/runs /app/models && chown -R appuser:appgroup /app/runs /app/models
+
+USER appuser
+EXPOSE 8000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+
+CMD ["python", "-m", "traffic_vn.api"]

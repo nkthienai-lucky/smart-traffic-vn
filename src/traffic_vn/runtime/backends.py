@@ -22,7 +22,7 @@ from traffic_vn.detectors.budget import check_nano_budget, count_onnx_params
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.schemas import EdgeProfileConfig, EdgeRuntimeBackend
 
-_TRT_BACKENDS = frozenset({"trt_fp16", "trt_int8"})
+_TRT_BACKENDS = frozenset({"trt_fp16", "trt_fp32", "trt_int8"})
 OvInferencePrecision = Literal["f32", "bf16", "f16"]
 _VALID_OV_PRECISIONS: tuple[str, ...] = ("f32", "bf16", "f16")
 

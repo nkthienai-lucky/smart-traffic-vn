@@ -304,7 +304,9 @@ class MultiCamEdgeOrchestrator:
             self.detector = detector
         else:
             veh_runner = create_tensor_runner(
-                profile.vehicle_model_path, profile.backend, hard_cap=3_000_000
+                profile.vehicle_model_path,
+                profile.vehicle_backend or profile.backend,
+                hard_cap=3_000_000,
             )
             self.detector = OnnxNanoDetector(
                 runner=veh_runner,
@@ -323,10 +325,14 @@ class MultiCamEdgeOrchestrator:
         self._shared_ocr: OnnxPlateOcr | None = None
         if profile.enable_lpr:
             lpd_r = lpd_runner or create_tensor_runner(
-                profile.lpd_model_path, profile.backend, hard_cap=3_000_000
+                profile.lpd_model_path,
+                profile.lpd_backend or profile.backend,
+                hard_cap=3_000_000,
             )
             ocr_r = ocr_runner or create_tensor_runner(
-                profile.ocr_model_path, profile.backend, hard_cap=2_000_000
+                profile.ocr_model_path,
+                profile.ocr_backend or profile.backend,
+                hard_cap=2_000_000,
             )
             self._shared_lpd = OnnxLpdPoseDetector(
                 runner=_LockedTensorRunner(lpd_r),

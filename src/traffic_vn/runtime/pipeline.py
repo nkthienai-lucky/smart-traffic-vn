@@ -491,9 +491,18 @@ class EdgeTrafficPipeline:
         self,
     ) -> dict[Literal["vehicle", "lpd", "ocr"], tuple[str, EdgeRuntimeBackend]]:
         stages: dict[Literal["vehicle", "lpd", "ocr"], tuple[str, EdgeRuntimeBackend]] = {
-            "vehicle": (self._profile.vehicle_model_path, self._profile.backend),
-            "lpd": (self._profile.lpd_model_path, self._profile.backend),
-            "ocr": (self._profile.ocr_model_path, self._profile.backend),
+            "vehicle": (
+                self._profile.vehicle_model_path,
+                self._profile.vehicle_backend or self._profile.backend,
+            ),
+            "lpd": (
+                self._profile.lpd_model_path,
+                self._profile.lpd_backend or self._profile.backend,
+            ),
+            "ocr": (
+                self._profile.ocr_model_path,
+                self._profile.ocr_backend or self._profile.backend,
+            ),
         }
         if self._profile.backend != "trt_int8" or not self._profile.precision_gate_report_path:
             return stages

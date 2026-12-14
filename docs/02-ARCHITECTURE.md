@@ -122,10 +122,9 @@ smart-traffic-vn/
 
 ---
 
-## 5. Khả năng tái sử dụng cho `cv-edge-sdk` (Shared Phase sau Project 2)
+## 5. Kiến trúc As-Built `M7–M17` & Tích hợp `cv-edge-sdk`
 
-Theo `AI-Engineer-CV-Roadmap/CONVENTIONS.md`, sau khi hoàn thành `smart-traffic-vn`, các thành phần trùng lặp thật sự giữa **Project 1 (`edge-mtmc-tracker`)** và **Project 2 (`smart-traffic-vn`)** sẽ được trích xuất thành thư viện Python nhẹ `cv-edge-sdk`:
-1. `BaseDetector` & `RuntimeBackend` (`ONNX`, `TensorRT`, `OpenVINO`).
-2. `C-BIoU + NSA Kalman` *(nâng cấp thêm `PerspectiveScaleHook` và `AdaptiveStride` từ Project 2)*.
-3. `cv_logging` (chuẩn mã lỗi `CV_*`, JSON log 1 dòng, rate-limiting `10s`, credential scrubbing).
-4. `MotionGate` & `FFmpegNVDECSource`.
+Repository đã nâng cấp vượt cấu trúc `M1–M6` ban đầu với các mô-đun vận hành thực tế sau:
+1. **Shared `cv-edge-sdk` Core (`ba592bc`):** Tracking (`Rust` PyO3 `PerspectiveCBIoUTracker`), `VectorGallery` (`StreamingVectorGallery` qua `_BaseSdkVectorGallery`), structured logging/registry (`P2_ERROR_REGISTRY`), precision gate (`evaluate_precision_gate`), và `FFmpegNvdecSource`/`OpenCvVideoSource` đều kế thừa từ `cv-edge-sdk`; `smart-traffic-vn` giữ lớp adapter mỏng (`runtime/backends.py`, `runtime/trt_backend.py`) để không làm vỡ pin dependency.
+2. **All-Nano Multi-Cam MTMC (`src/traffic_vn/mtmc/`, `src/traffic_vn/reid/`, `src/traffic_vn/runtime/multicam.py`):** Bổ sung `OSNet-AIN x0.5` (`1.16M` ONNX params), `AsyncLprWorker`, batched `B=4` TRT inference, `MultiCamEdgeOrchestrator`, và LPR-Fused + Clone-Guard cross-camera association.
+3. **Production Observability & Containers (`ops/Dockerfile.{cpu,gpu}`, `ops/docker-compose.yml`, `ops/prometheus.yml`, `src/traffic_vn/api/`):** FastAPI `lifespan` shutdown (`shutdown_event`), tách biệt `/health` (liveness) vs `/ready` (WAL + pipeline readiness, HTTP `503` khi shutdown/lỗi DB), `/metrics` chuẩn Prometheus (`text/plain; version=0.0.4`), xác thực `TRAFFIC_VN_API_KEY` cho REST/WS/`.mjpeg`, và Docker Compose hardening (`mediamtx` ghim `@sha256:`, `read_only: true`, `no-new-privileges:true`, profiles `cpu`/`gpu`/`observability`).

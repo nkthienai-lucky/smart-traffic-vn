@@ -10,6 +10,7 @@ import sqlite3
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Path, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -118,6 +119,9 @@ _DASHBOARD_HTML = """<!doctype html>
     <select id="cam-select" title="Camera / Mosaic">
       <option value="grid">Grid / Default</option>
     </select>
+    <button id="btn-api-key" type="button" title="Đặt X-API-Key khi bật TRAFFIC_VN_API_KEY">
+      API Key
+    </button>
     <button id="btn-panels" type="button">Panels</button>
   </div>
   <div class="kpis">
@@ -152,7 +156,7 @@ _DASHBOARD_HTML = """<!doctype html>
 </header>
 <div class="workspace">
   <main>
-    <img id="hud" src="/api/v1/grid.mjpeg" alt="Live HUD frame waiting..." />
+    <img id="hud" alt="Live HUD frame waiting..." />
   </main>
   <aside id="drawer">
     <div class="tabs">
@@ -168,6 +172,33 @@ _DASHBOARD_HTML = """<!doctype html>
 let activeTab = 'plates';
 let drawerOpen = false;
 let lastVramMb = 0;
+const API_KEY_STORAGE = 'traffic_vn_api_key';
+
+function getApiKey() {
+  try {
+    return sessionStorage.getItem(API_KEY_STORAGE) || '';
+  } catch (e) {
+    return '';
+  }
+}
+
+function apiFetch(url) {
+  const key = getApiKey();
+  const headers = key ? { 'X-API-Key': key } : {};
+  return fetch(url, { headers });
+}
+
+function withApiKeyQuery(url) {
+  const key = getApiKey();
+  if (!key) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return url + sep + 'api_key=' + encodeURIComponent(key);
+}
+
+function updateApiKeyBtn() {
+  const btn = document.getElementById('btn-api-key');
+  if (btn) btn.classList.toggle('active', Boolean(getApiKey()));
+}
 
 function sumFlowTotals(totals) {
   let total = 0;
@@ -201,7 +232,7 @@ function applyTelemetry(t) {
 
 async function initCameras() {
   try {
-    const data = await fetch('/api/v1/cameras').then(r => r.json());
+    const data = await apiFetch('/api/v1/cameras').then(r => r.json());
     const sel = document.getElementById('cam-select');
     sel.innerHTML = '';
     if (data.mode === 'multi' && (data.cameras || []).length > 0) {
@@ -215,13 +246,13 @@ async function initCameras() {
         opt.textContent = cid;
         sel.appendChild(opt);
       }
-      document.getElementById('hud').src = '/api/v1/grid.mjpeg';
+      document.getElementById('hud').src = withApiKeyQuery('/api/v1/grid.mjpeg');
     } else {
       const opt = document.createElement('option');
       opt.value = 'single';
       opt.textContent = (data.cameras && data.cameras[0]) || 'cam0';
       sel.appendChild(opt);
-      document.getElementById('hud').src = '/api/v1/stream.mjpeg';
+      document.getElementById('hud').src = withApiKeyQuery('/api/v1/stream.mjpeg');
     }
   } catch (e) {}
 }
@@ -229,9 +260,23 @@ async function initCameras() {
 document.getElementById('cam-select').addEventListener('change', (ev) => {
   const val = ev.target.value;
   const img = document.getElementById('hud');
-  if (val === 'grid') img.src = '/api/v1/grid.mjpeg';
-  else if (val === 'single') img.src = '/api/v1/stream.mjpeg';
-  else img.src = '/api/v1/cameras/' + encodeURIComponent(val) + '/stream.mjpeg';
+  if (val === 'grid') img.src = withApiKeyQuery('/api/v1/grid.mjpeg');
+  else if (val === 'single') img.src = withApiKeyQuery('/api/v1/stream.mjpeg');
+  else img.src = withApiKeyQuery('/api/v1/cameras/' + encodeURIComponent(val) + '/stream.mjpeg');
+});
+
+document.getElementById('btn-api-key').addEventListener('click', () => {
+  const next = window.prompt('Nhập TRAFFIC_VN_API_KEY (để trống để xoá):', getApiKey());
+  if (next === null) return;
+  try {
+    const clean = next.trim();
+    if (clean) sessionStorage.setItem(API_KEY_STORAGE, clean);
+    else sessionStorage.removeItem(API_KEY_STORAGE);
+  } catch (e) {}
+  updateApiKeyBtn();
+  initCameras();
+  refreshTables();
+  connectLiveWs();
 });
 
 document.getElementById('btn-panels').addEventListener('click', () => {
@@ -297,12 +342,12 @@ function renderDrawer(plates, globals, anomalies, violations) {
 async function refreshTables() {
   try {
     const [tel, fl, plt, glb, anom, vio] = await Promise.all([
-      fetch('/api/v1/telemetry?limit=1').then(r => r.json()),
-      fetch('/api/v1/flow?limit=20').then(r => r.json()),
-      fetch('/api/v1/plates?limit=50').then(r => r.json()),
-      fetch('/api/v1/global-tracks?limit=50').then(r => r.json()),
-      fetch('/api/v1/plate-anomalies?limit=50').then(r => r.json()),
-      fetch('/api/v1/violations?limit=50').then(r => r.json()),
+      apiFetch('/api/v1/telemetry?limit=1').then(r => r.json()),
+      apiFetch('/api/v1/flow?limit=20').then(r => r.json()),
+      apiFetch('/api/v1/plates?limit=50').then(r => r.json()),
+      apiFetch('/api/v1/global-tracks?limit=50').then(r => r.json()),
+      apiFetch('/api/v1/plate-anomalies?limit=50').then(r => r.json()),
+      apiFetch('/api/v1/violations?limit=50').then(r => r.json()),
     ]);
     if (tel.items && tel.items.length > 0) applyTelemetry(tel.items[0]);
     document.getElementById('k-flw').textContent = sumFlowTotals(fl.totals);
@@ -313,20 +358,29 @@ async function refreshTables() {
   } catch (e) {}
 }
 
+let activeWs = null;
+function connectLiveWs() {
+  try {
+    if (activeWs) activeWs.close();
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = withApiKeyQuery(`${proto}//${location.host}/ws/live?include_frame=0`);
+    const ws = new WebSocket(wsUrl);
+    activeWs = ws;
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.telemetry) applyTelemetry(msg.telemetry);
+      if (msg.flow_totals) {
+        document.getElementById('k-flw').textContent = sumFlowTotals(msg.flow_totals);
+      }
+    };
+  } catch (e) {}
+}
+
+updateApiKeyBtn();
 initCameras();
 setInterval(refreshTables, 1500);
 refreshTables();
-try {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/ws/live?include_frame=0`);
-  ws.onmessage = (ev) => {
-    const msg = JSON.parse(ev.data);
-    if (msg.telemetry) applyTelemetry(msg.telemetry);
-    if (msg.flow_totals) {
-      document.getElementById('k-flw').textContent = sumFlowTotals(msg.flow_totals);
-    }
-  };
-} catch (e) {}
+connectLiveWs();
 </script>
 </body>
 </html>
@@ -397,9 +451,15 @@ class _SecurityAndAuthMiddleware:
                 k.decode("latin-1").lower(): v.decode("latin-1")
                 for k, v in scope.get("headers", ())
             }
+            qs = parse_qs(bytes(scope.get("query_string", b"")).decode("latin-1"))
+            query_key_list = qs.get("api_key", [])
+            query_api_key = (
+                query_key_list[0] if (query_key_list and path.endswith(".mjpeg")) else None
+            )
             candidate = _extract_api_key(
                 raw_headers.get("authorization"),
                 raw_headers.get("x-api-key"),
+                query_api_key=query_api_key,
             )
             if not _is_valid_api_key(candidate, self._api_key):
                 resp = JSONResponse(
@@ -439,6 +499,7 @@ def _make_mjpeg_stream(
     *,
     request: Request,
     poll_interval_sec: float = 0.03,
+    shutdown_event: asyncio.Event | None = None,
     on_close: Callable[[], None] | None = None,
 ) -> StreamingResponse:
     async def _mjpeg_gen() -> AsyncIterator[bytes]:
@@ -446,7 +507,9 @@ def _make_mjpeg_stream(
             last_seq = 0
             sent = 0
             while max_frames is None or sent < max_frames:
-                if await request.is_disconnected():
+                if (shutdown_event is not None and shutdown_event.is_set()) or (
+                    await request.is_disconnected()
+                ):
                     break
                 get_if_newer = getattr(frame_hub, "get_jpeg_if_newer", None)
                 raw_res: tuple[int, bytes | None] = (
@@ -505,8 +568,17 @@ def create_app(
     active_mjpeg_clients = 0
     ws_lock = threading.Lock()
     active_ws_clients = 0
+    shutdown_event = asyncio.Event()
 
-    app = FastAPI(title="smart-traffic-vn Edge API", version="0.2.0")
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            shutdown_event.set()
+
+    app = FastAPI(title="smart-traffic-vn Edge API", version="0.2.0", lifespan=_lifespan)
+    app.state.shutdown_event = shutdown_event
 
     app.add_middleware(_SecurityAndAuthMiddleware, api_key=resolved_api_key)
 
@@ -554,6 +626,7 @@ def create_app(
                 target_hub,
                 max_frames,
                 request=request,
+                shutdown_event=shutdown_event,
                 on_close=_release_once,
             )
         except Exception:
@@ -579,13 +652,100 @@ def create_app(
         return HTMLResponse(content=_DASHBOARD_HTML)
 
     @app.get("/health", response_model=None)
-    def health() -> dict[str, Any] | JSONResponse:
+    def health() -> dict[str, Any]:
         try:
             mode = store.query_journal_mode()
             counts = store.row_counts()
             return {"status": "ok", "db_mode": mode, "camera_id": camera_id, "rows": counts}
+        except (sqlite3.Error, AppError):
+            return {"status": "ok", "db_mode": "unavailable", "camera_id": camera_id, "rows": {}}
+
+    @app.get("/ready", response_model=None)
+    def ready() -> dict[str, Any] | JSONResponse:
+        if shutdown_event.is_set():
+            return JSONResponse(
+                status_code=503,
+                content={"status": "shutting_down", "camera_id": camera_id},
+            )
+        try:
+            mode = store.query_journal_mode()
+            counts = store.row_counts()
+            latest_tel = store.query_telemetry(limit=1)
+            return {
+                "status": "ready",
+                "db_mode": mode,
+                "has_telemetry": len(latest_tel) > 0,
+                "camera_id": camera_id,
+                "rows": counts,
+            }
         except (sqlite3.Error, AppError) as exc:
             return _db_error_response(exc)
+
+    @app.get("/metrics")
+    def metrics() -> Response:
+        with mjpeg_lock:
+            cur_mjpeg = active_mjpeg_clients
+        with ws_lock:
+            cur_ws = active_ws_clients
+
+        latest_fps = 0.0
+        vram_mb = 0.0
+        rss_mb = 0.0
+        flow_total = 0
+        plates_total = 0
+        violations_total = 0
+        global_tracks_total = 0
+        up_val = 1
+
+        try:
+            tel = store.query_telemetry(limit=1)
+            if tel:
+                latest_fps = float(tel[0].get("effective_fps", 0.0) or 0.0)
+                vram_mb = float(tel[0].get("peak_vram_mb", 0.0) or 0.0)
+                rss_mb = float(tel[0].get("peak_rss_mb", 0.0) or 0.0)
+            flow_total = _count_table(store, "flow_events")
+            plates_total = _count_table(store, "confirmed_plates")
+            violations_total = _count_table(store, "violations")
+            global_tracks_total = _count_table(store, "global_tracks")
+        except (sqlite3.Error, AppError):
+            up_val = 0
+
+        lines = [
+            "# HELP traffic_vn_up Service SQLite WAL availability (1=up, 0=degraded).",
+            "# TYPE traffic_vn_up gauge",
+            f"traffic_vn_up {up_val}",
+            "# HELP traffic_vn_active_mjpeg_streams Active MJPEG client streams.",
+            "# TYPE traffic_vn_active_mjpeg_streams gauge",
+            f"traffic_vn_active_mjpeg_streams {cur_mjpeg}",
+            "# HELP traffic_vn_active_ws_connections Active WebSocket live clients.",
+            "# TYPE traffic_vn_active_ws_connections gauge",
+            f"traffic_vn_active_ws_connections {cur_ws}",
+            "# HELP traffic_vn_latest_fps Latest recorded pipeline effective FPS.",
+            "# TYPE traffic_vn_latest_fps gauge",
+            f"traffic_vn_latest_fps {latest_fps:.4f}",
+            "# HELP traffic_vn_vram_mb Latest recorded peak GPU VRAM usage (MiB).",
+            "# TYPE traffic_vn_vram_mb gauge",
+            f"traffic_vn_vram_mb {vram_mb:.4f}",
+            "# HELP traffic_vn_rss_mb Latest recorded peak process RSS usage (MiB).",
+            "# TYPE traffic_vn_rss_mb gauge",
+            f"traffic_vn_rss_mb {rss_mb:.4f}",
+            "# HELP traffic_vn_flow_total Recorded vehicle flow events in SQLite WAL.",
+            "# TYPE traffic_vn_flow_total gauge",
+            f"traffic_vn_flow_total {flow_total}",
+            "# HELP traffic_vn_plates_total Recorded confirmed license plates in SQLite WAL.",
+            "# TYPE traffic_vn_plates_total gauge",
+            f"traffic_vn_plates_total {plates_total}",
+            "# HELP traffic_vn_violations_total Recorded traffic violations in SQLite WAL.",
+            "# TYPE traffic_vn_violations_total gauge",
+            f"traffic_vn_violations_total {violations_total}",
+            "# HELP traffic_vn_global_tracks_total Recorded MTMC global tracks in SQLite WAL.",
+            "# TYPE traffic_vn_global_tracks_total gauge",
+            f"traffic_vn_global_tracks_total {global_tracks_total}",
+        ]
+        return Response(
+            content="\n".join(lines) + "\n",
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     @app.get("/api/v1/cameras")
     def get_cameras() -> dict[str, Any]:
@@ -757,7 +917,7 @@ def create_app(
                 viewer_added = True
             last_seq = -1
             try:
-                while True:
+                while not shutdown_event.is_set():
                     seq, payload = target_hub.snapshot(include_frame=include_frame)
                     if seq > last_seq and payload:
                         last_seq = seq
