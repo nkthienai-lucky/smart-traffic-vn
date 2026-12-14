@@ -1,0 +1,64 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "cdcd671",
+  "created_at_iso": "2026-12-14T10:42:23.558607Z",
+  "hardware": "NVIDIA GeForce RTX 5060 (sm_120) + Intel Core i7-10700",
+  "artifacts": {
+    "onnx": "models/yolo11n_vn_v4.onnx",
+    "onnx_size_mb": 10.4195,
+    "trt_fp16_engine": "models/trt/yolo11n_vn_v4.fp16.engine",
+    "trt_engine_size_mb": 7.1804,
+    "openvino_xml": "models/openvino/yolo11n_vn_v4_480x832.xml",
+    "openvino_bin_size_mb": 10.0057
+  },
+  "parity_50f": {
+    "onnx_cuda_vs_trt_fp16": {
+      "total_ref": 2401,
+      "total_cand": 2407,
+      "matched": 2391,
+      "matched_recall": 0.9958350687213661,
+      "matched_precision": 0.9933527212297466,
+      "class_agreement": 1.0,
+      "mean_matched_iou": 0.9859941762546273,
+      "passed": true
+    },
+    "onnx_cpu_vs_openvino": {
+      "total_ref": 2401,
+      "total_cand": 2401,
+      "matched": 2401,
+      "matched_recall": 1.0,
+      "matched_precision": 1.0,
+      "class_agreement": 1.0,
+      "mean_matched_iou": 0.9999989025889204,
+      "passed": true
+    }
+  },
+  "gold_val_eval_010_070": {
+    "trt_fp16": {
+      "mAP50": 0.6232,
+      "mAP50_95": 0.4493,
+      "mAP50_motorbike": 0.7776,
+      "per_class_ap50": {
+        "motorbike": 0.7776,
+        "car": 0.7595,
+        "bus": 0.669,
+        "truck": 0.547,
+        "bicycle": 0.1761,
+        "person": 0.81
+      }
+    },
+    "openvino_480x832": {
+      "mAP50": 0.623,
+      "mAP50_95": 0.4507,
+      "mAP50_motorbike": 0.7772,
+      "per_class_ap50": {
+        "motorbike": 0.7772,
+        "car": 0.7597,
+        "bus": 0.6692,
+        "truck": 0.5461,
+        "bicycle": 0.1761,
+        "person": 0.8098
+      }
+    }
+  }
+}

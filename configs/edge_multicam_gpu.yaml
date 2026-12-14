@@ -9,10 +9,10 @@ async_lpr: true
 enable_reid_mtmc: true
 reid_sync_interval_frames: 15
 reid_backend: trt_fp16
-vehicle_model_path: models/trt/yolo11n_vn_v3.fp16.engine
+vehicle_model_path: models/trt/yolo11n_vn_v4.fp16.engine
 lpd_model_path: models/trt/lpd_pose_4corner.fp16.engine
 ocr_model_path: models/trt/lpr_ocr_nano_v2.fp32.engine
-reid_model_path: models/trt/osnet_ain_x0_5_vn.fp16.engine
+reid_model_path: models/trt/osnet_ain_x0_5_vn_v2.fp16.engine
 db_path: runs/multicam_gpu_events.db
 telemetry_interval_frames: 15
 streams:
