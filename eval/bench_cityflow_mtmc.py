@@ -151,6 +151,35 @@ def gps_to_local_meters(
     return x_m, y_m
 
 
+def compute_tracklet_pixel_displacement(points_px: Sequence[tuple[float, float]]) -> float:
+    """Compute Euclidean pixel displacement between tracklet start and end anchors."""
+    if len(points_px) < 2:
+        return 0.0
+    x0, y0 = points_px[0]
+    x1, y1 = points_px[-1]
+    return float(math.hypot(float(x1) - float(x0), float(y1) - float(y0)))
+
+
+def embed_keyframes_batch(
+    embedder: Any,
+    crops: Sequence[np.ndarray],
+    *,
+    tta_hflip: bool = False,
+) -> np.ndarray:
+    """Compute Re-ID embeddings with optional horizontal-flip TTA L2-normalized average."""
+    if not crops:
+        return np.empty((0, int(getattr(embedder, "emb_dim", 512))), dtype=np.float32)
+    embs = np.asarray(embedder.predict_batch(crops), dtype=np.float32)
+    if not tta_hflip:
+        return embs
+    flipped = [crop[:, ::-1].copy() for crop in crops]
+    embs_flip = np.asarray(embedder.predict_batch(flipped), dtype=np.float32)
+    avg = 0.5 * (embs + embs_flip)
+    norms = np.linalg.norm(avg, axis=1, keepdims=True)
+    norms = np.where(norms > 1e-12, norms, 1.0)
+    return (avg / norms).astype(np.float32)
+
+
 def _git_sha() -> str:
     try:
         proc = subprocess.run(
@@ -237,6 +266,8 @@ def _eval_reid_candidate(
     | None = None,
     topo: SpatioTemporalGraph,
     mtmc_cfg: MtmcConfig | None = None,
+    offline_dist_threshold: float = 0.52,
+    tta_hflip: bool = False,
     total_obs: int,
     selected_kf: int,
 ) -> dict[str, Any]:
@@ -255,7 +286,7 @@ def _eval_reid_candidate(
         for start in range(0, len(kf_items), 32):
             batch = kf_items[start : start + 32]
             crops = [item[1] for item in batch]
-            embs = embedder.predict_batch(crops)
+            embs = embed_keyframes_batch(embedder, crops, tta_hflip=tta_hflip)
             for (tid, crop, qual, pvis), emb in zip(batch, embs, strict=True):
                 attr = extract_lab_color_descriptor(crop)
                 pooler.add_observation(
@@ -313,7 +344,7 @@ def _eval_reid_candidate(
 
     offline_assoc = OfflineMtmcAssociator(topo, active_cfg)
     t_off0 = time.perf_counter()
-    off_links = offline_assoc.cluster(observations, dist_threshold=0.52)
+    off_links = offline_assoc.cluster(observations, dist_threshold=offline_dist_threshold)
     offline_wall_ms = (time.perf_counter() - t_off0) * 1000.0
     offline_uid_to_gid = {
         f"{lk.camera_id}:{lk.track_id}": int(lk.global_id.split("-")[1]) for lk in off_links
@@ -404,6 +435,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Compare baseline topology vs GPS-calibrated world overlap geometry.",
     )
     parser.add_argument(
+        "--min-pixel-disp-px",
+        type=float,
+        default=0.0,
+        help="Optional minimum image-space pixel displacement to filter static parked cars.",
+    )
+    parser.add_argument(
+        "--reid-tta-hflip",
+        action="store_true",
+        help="Enable horizontal-flip TTA averaging for Re-ID keyframe crops.",
+    )
+    parser.add_argument(
+        "--ablate-v3-tuning",
+        action="store_true",
+        help="Run dual motion filter (4.0m + 60px), TTA hflip, and v3 threshold ablation.",
+    )
+    parser.add_argument(
         "--out-json",
         type=Path,
         default=Path("eval/results/m16_cityflow_s02_mtmc_benchmark.json"),
@@ -439,6 +486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     trk_keyframes: dict[str, dict[int, list[tuple[np.ndarray, float, tuple[float, float]]]]] = {}
     trk_world_samples: dict[str, dict[int, list[tuple[int, tuple[float, float]]]]] = {}
     trk_disp_m: dict[str, dict[int, float]] = {}
+    trk_disp_px: dict[str, dict[int, float]] = {}
     total_obs = 0
     selected_kf = 0
 
@@ -464,6 +512,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cam_kf: dict[int, list[tuple[np.ndarray, float, tuple[float, float]]]] = defaultdict(list)
         cam_ws: dict[int, list[tuple[int, tuple[float, float]]]] = defaultdict(list)
         cam_anchors_m: dict[int, tuple[tuple[float, float], tuple[float, float]]] = {}
+        cam_anchors_px: dict[int, list[tuple[float, float]]] = defaultdict(list)
         h_cam = cam_homographies[cam]
         max_seen_fid = 0
 
@@ -508,6 +557,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     cam_cls[tid] = CANONICAL_CLASSES[int(tr.class_id)]
                     lat_i, lon_i = project_pixel_to_gps(h_cam, (0.5 * (x1 + x2), y2))
                     xy_m = gps_to_local_meters(lat_i, lon_i, ref_lat=ref_lat, ref_lon=ref_lon)
+                    cam_anchors_px[tid].append((0.5 * (x1 + x2), y2))
                     if tid not in cam_anchors_m:
                         cam_anchors_m[tid] = (xy_m, xy_m)
                     else:
@@ -537,6 +587,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         trk_world_samples[cam] = cam_ws
         trk_disp_m[cam] = {
             tid: math.hypot(p1[0] - p0[0], p1[1] - p0[1]) for tid, (p0, p1) in cam_anchors_m.items()
+        }
+        trk_disp_px[cam] = {
+            tid: compute_tracklet_pixel_displacement(pts) for tid, pts in cam_anchors_px.items()
         }
 
     det_trk_wall_ms = (time.perf_counter() - t_det0) * 1000.0
@@ -582,9 +635,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     def _run_for_min_disp(
         min_disp: float,
         *,
+        min_disp_px: float = 0.0,
         use_overlap: bool = False,
+        tta_hflip: bool = False,
+        tau_visual: float | None = None,
+        offline_dist_threshold: float = 0.52,
     ) -> dict[str, Any]:
-        if min_disp <= 0.0:
+        if min_disp <= 0.0 and min_disp_px <= 0.0:
             f_raw = raw_per_cam
             f_times = trk_times
             f_cls = trk_cls
@@ -592,7 +649,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             f_ws = trk_world_samples
         else:
             keep_tids = {
-                c: {tid for tid, d in trk_disp_m[c].items() if d >= min_disp} for c in _S02_CAMS
+                c: {
+                    tid
+                    for tid, d_m in trk_disp_m[c].items()
+                    if (min_disp <= 0.0 or d_m >= min_disp)
+                    and (min_disp_px <= 0.0 or trk_disp_px[c].get(tid, 0.0) >= min_disp_px)
+                }
+                for c in _S02_CAMS
             }
             f_raw = {c: [b for b in raw_per_cam[c] if b[1] in keep_tids[c]] for c in _S02_CAMS}
             f_times = {
@@ -609,8 +672,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 c: {t: v for t, v in trk_world_samples[c].items() if t in keep_tids[c]}
                 for c in _S02_CAMS
             }
-        active_topo = topo_overlap if use_overlap else topo_base
         active_cfg = overlap_cfg if use_overlap else MtmcConfig()
+        if tau_visual is not None:
+            active_cfg = active_cfg.model_copy(update={"tau_visual": float(tau_visual)})
+        active_topo = (
+            _build_intersection_topology(
+                _S02_CAMS,
+                cam_homographies=cam_homographies,
+                ref_gps=(ref_lat, ref_lon),
+                mtmc_cfg=active_cfg,
+                enable_world_overlap=use_overlap,
+            )
+            if tau_visual is not None
+            else (topo_overlap if use_overlap else topo_base)
+        )
         out_map: dict[str, Any] = {}
         for label, path in candidate_specs:
             out_map[label] = _eval_reid_candidate(
@@ -627,30 +702,67 @@ def main(argv: Sequence[str] | None = None) -> int:
                 trk_world_samples=f_ws if use_overlap else None,
                 topo=active_topo,
                 mtmc_cfg=active_cfg,
+                offline_dist_threshold=offline_dist_threshold,
+                tta_hflip=tta_hflip,
                 total_obs=total_obs,
                 selected_kf=selected_kf,
             )
         return out_map
 
-    models_out = _run_for_min_disp(float(args.min_displacement_m), use_overlap=False)
+    models_out = _run_for_min_disp(
+        float(args.min_displacement_m),
+        min_disp_px=float(args.min_pixel_disp_px),
+        use_overlap=False,
+        tta_hflip=bool(args.reid_tta_hflip),
+    )
     moving_filtered_out: dict[str, Any] | None = None
     if args.also_moving_filter_m is not None and float(args.also_moving_filter_m) > 0.0:
         moving_filtered_out = _run_for_min_disp(
             float(args.also_moving_filter_m),
+            min_disp_px=float(args.min_pixel_disp_px),
             use_overlap=False,
+            tta_hflip=bool(args.reid_tta_hflip),
         )
     overlap_unfiltered_out: dict[str, Any] | None = None
     overlap_moving_out: dict[str, Any] | None = None
     if args.enable_world_overlap:
         overlap_unfiltered_out = _run_for_min_disp(
             float(args.min_displacement_m),
+            min_disp_px=float(args.min_pixel_disp_px),
             use_overlap=True,
+            tta_hflip=bool(args.reid_tta_hflip),
         )
         if args.also_moving_filter_m is not None and float(args.also_moving_filter_m) > 0.0:
             overlap_moving_out = _run_for_min_disp(
                 float(args.also_moving_filter_m),
+                min_disp_px=float(args.min_pixel_disp_px),
                 use_overlap=True,
+                tta_hflip=bool(args.reid_tta_hflip),
             )
+    v3_ablation_out: dict[str, Any] | None = None
+    if args.ablate_v3_tuning:
+        v3_ablation_out = {
+            "dual_filter_4m_60px_default": _run_for_min_disp(
+                4.0,
+                min_disp_px=60.0,
+                use_overlap=True,
+                tta_hflip=False,
+            ),
+            "dual_filter_4m_60px_tta_hflip": _run_for_min_disp(
+                4.0,
+                min_disp_px=60.0,
+                use_overlap=True,
+                tta_hflip=True,
+            ),
+            "dual_filter_4m_60px_tta_calibrated_thresholds": _run_for_min_disp(
+                4.0,
+                min_disp_px=60.0,
+                use_overlap=True,
+                tta_hflip=True,
+                tau_visual=0.28,
+                offline_dist_threshold=0.58,
+            ),
+        }
 
     payload: dict[str, Any] = {
         "schema_version": "1.0",
@@ -678,6 +790,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload["models_world_overlap_unfiltered"] = overlap_unfiltered_out
     if overlap_moving_out is not None:
         payload["models_world_overlap_moving_filtered"] = overlap_moving_out
+    if v3_ablation_out is not None:
+        payload["v3_dual_filter_tta_ablation"] = v3_ablation_out
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(payload, indent=2))

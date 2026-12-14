@@ -8,6 +8,8 @@ import numpy as np
 
 from eval.bench_cityflow_mtmc import (
     _build_intersection_topology,
+    compute_tracklet_pixel_displacement,
+    embed_keyframes_batch,
     gps_to_local_meters,
     is_inside_roi,
     load_cityflow_gt,
@@ -115,3 +117,32 @@ def test_build_intersection_topology_with_homographies(tmp_path: Path) -> None:
     assert ("c007", "c006") in topo.overlap_pairs
     dist = topo.transitions[("c006", "c007")].distance_m
     assert 15.0 < dist < 25.0
+
+
+def test_pixel_displacement_and_hflip_tta_average() -> None:
+    assert compute_tracklet_pixel_displacement([]) == 0.0
+    assert compute_tracklet_pixel_displacement([(10.0, 20.0)]) == 0.0
+    assert compute_tracklet_pixel_displacement([(0.0, 0.0), (30.0, 40.0)]) == 50.0
+
+    class _MockEmbedder:
+        emb_dim = 4
+
+        def predict_batch(self, crops: list[np.ndarray]) -> np.ndarray:
+            out = []
+            for c in crops:
+                # Leftmost pixel intensity breaks symmetry so flip returns a distinct vector
+                if float(c[0, 0, 0]) > 0.5:
+                    out.append([1.0, 0.0, 0.0, 0.0])
+                else:
+                    out.append([0.0, 1.0, 0.0, 0.0])
+            return np.asarray(out, dtype=np.float32)
+
+    img = np.zeros((8, 8, 3), dtype=np.uint8)
+    img[:, :4, :] = 200  # asymmetric left vs right
+    no_tta = embed_keyframes_batch(_MockEmbedder(), [img], tta_hflip=False)
+    assert np.allclose(no_tta[0], [1.0, 0.0, 0.0, 0.0], atol=1e-5)
+
+    with_tta = embed_keyframes_batch(_MockEmbedder(), [img], tta_hflip=True)
+    expected = np.array([1.0, 1.0, 0.0, 0.0], dtype=np.float32) / np.sqrt(2.0)
+    assert np.allclose(with_tta[0], expected, atol=1e-5)
+    assert abs(float(np.linalg.norm(with_tta[0])) - 1.0) < 1e-5
