@@ -39,8 +39,30 @@ class LprCascade:
         self._ocr = ocr
         self._logger = logger or get_logger("lpr_cascade")
         self._cam_id = cam_id
-        self._v_cfg = voting_cfg or TemporalVotingConfig()
-        self._trigger = LazyLprTrigger(trigger_cfg)
+        t_cfg = trigger_cfg or LprTriggerConfig()
+        v_cfg = voting_cfg or TemporalVotingConfig()
+        if trigger_cfg is not None and voting_cfg is None:
+            v_cfg = v_cfg.model_copy(update={"max_lpr_attempts": t_cfg.max_lpr_attempts})
+        elif voting_cfg is not None and trigger_cfg is None:
+            t_cfg = t_cfg.model_copy(update={"max_lpr_attempts": v_cfg.max_lpr_attempts})
+        elif t_cfg.max_lpr_attempts != v_cfg.max_lpr_attempts:
+            default_attempts = LprTriggerConfig().max_lpr_attempts
+            if v_cfg.max_lpr_attempts == default_attempts:
+                synced = t_cfg.max_lpr_attempts
+            elif t_cfg.max_lpr_attempts == default_attempts:
+                synced = v_cfg.max_lpr_attempts
+            else:
+                synced = min(t_cfg.max_lpr_attempts, v_cfg.max_lpr_attempts)
+            self._logger.warning(
+                f"Mismatched max_lpr_attempts (trigger={t_cfg.max_lpr_attempts}, "
+                f"voting={v_cfg.max_lpr_attempts}); syncing both to {synced}",
+                cam_id=cam_id,
+            )
+            t_cfg = t_cfg.model_copy(update={"max_lpr_attempts": synced})
+            v_cfg = v_cfg.model_copy(update={"max_lpr_attempts": synced})
+
+        self._v_cfg = v_cfg
+        self._trigger = LazyLprTrigger(t_cfg)
         self._voter = TemporalPlateVoter(self._v_cfg, logger=self._logger)
         self._snapshot_lock = threading.Lock()
         self._locked_tids_snap: frozenset[int] = frozenset()

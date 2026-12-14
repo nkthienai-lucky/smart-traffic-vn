@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from traffic_vn.data_centric.taxonomy import normalize_canonical_class_name
+from traffic_vn.lpr.grammar import normalize_plate_text as normalize_plate_text
 
 _CONFUSION_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"0", "O", "D", "Q"}),
@@ -25,11 +26,6 @@ for _grp in _CONFUSION_GROUPS:
                 _CONFUSION_PAIRS.add((_a, _b))
 
 _FOUR_WHEELER_CLASSES = frozenset({"car", "bus", "truck"})
-
-
-def normalize_plate_text(text: str) -> str:
-    """Normalize VN plate string by stripping separators and uppercasing."""
-    return "".join(ch for ch in text.strip().upper() if ch.isalnum())
 
 
 def vn_ocr_confusion_distance(plate_a: str, plate_b: str) -> float:

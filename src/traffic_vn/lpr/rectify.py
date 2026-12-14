@@ -82,9 +82,12 @@ def find_2line_split_row(
     max_g = float(row_grad.max())
     grad_norm = row_grad / max_g if max_g > 1e-6 else np.zeros(h, dtype=np.float32)
 
-    # Local contrast darkness proxy: bright gaps between top/bottom text rows minimize energy.
-    row_dark = 1.0 - (gray.mean(axis=1).astype(np.float32) / 255.0)
-    energy = 0.70 * grad_norm + 0.30 * row_dark
+    # Polarity-invariant energy: uniform inter-line gaps minimize both gradient and row std
+    # regardless of dark-on-light (white/yellow) or light-on-dark (blue/red) plates.
+    row_std = gray.std(axis=1).astype(np.float32)
+    max_s = float(row_std.max())
+    std_norm = row_std / max_s if max_s > 1e-6 else np.zeros(h, dtype=np.float32)
+    energy = 0.70 * grad_norm + 0.30 * std_norm
 
     lo = max(_MIN_HALF_HEIGHT_PX, int(round(low_frac * h)))
     hi = min(h - _MIN_HALF_HEIGHT_PX, int(round(high_frac * h)))

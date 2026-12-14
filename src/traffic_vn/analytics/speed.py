@@ -132,9 +132,8 @@ class SlidingWindowSpeedEstimator:
                     speed_kmh=None,
                     rejected_reason="implausible_speed",
                 )
-            med_vx = _fast_median_1d(vx[finite_mask])
-            med_vy = _fast_median_1d(vy[finite_mask])
-            median_kmh = math.hypot(med_vx, med_vy) * 3.6
+            speed_mps = np.hypot(vx[finite_mask], vy[finite_mask])
+            median_kmh = _fast_median_1d(speed_mps) * 3.6
         else:
             dt_ms = float(t_arr[-1] - t_arr[0])
             if dt_ms <= 0.0:

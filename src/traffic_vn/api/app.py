@@ -536,6 +536,8 @@ def create_app(
                 )
             active_mjpeg_clients += 1
 
+        if hasattr(target_hub, "add_viewer"):
+            target_hub.add_viewer()
         released = False
 
         def _release_once() -> None:
@@ -544,6 +546,8 @@ def create_app(
                 if not released:
                     released = True
                     active_mjpeg_clients = max(0, active_mjpeg_clients - 1)
+                    if hasattr(target_hub, "remove_viewer"):
+                        target_hub.remove_viewer()
 
         try:
             return _make_mjpeg_stream(
@@ -744,10 +748,14 @@ def create_app(
             await websocket.close(code=1013)
             return
 
+        target_hub = multi_hub.get_grid_hub() if multi_hub is not None else frame_hub
+        viewer_added = False
         try:
             await websocket.accept()
+            if hasattr(target_hub, "add_viewer"):
+                target_hub.add_viewer()
+                viewer_added = True
             last_seq = -1
-            target_hub = multi_hub.get_grid_hub() if multi_hub is not None else frame_hub
             try:
                 while True:
                     seq, payload = target_hub.snapshot(include_frame=include_frame)
@@ -761,11 +769,12 @@ def create_app(
                         if last_seq < 0:
                             last_seq = 0
                             try:
-                                tel_items = store.query_telemetry(limit=1)
+                                tel_items = await asyncio.to_thread(store.query_telemetry, limit=1)
+                                flow_data = await asyncio.to_thread(store.query_flow, limit=10)
                                 init_msg = {
                                     "seq": 0,
                                     "telemetry": tel_items[0] if tel_items else None,
-                                    "flow_totals": store.query_flow(limit=10).get("totals", {}),
+                                    "flow_totals": flow_data.get("totals", {}),
                                     "frame_jpeg_b64": None,
                                 }
                             except (sqlite3.Error, AppError):
@@ -785,6 +794,8 @@ def create_app(
                 with contextlib.suppress(Exception):
                     await websocket.close(code=1000)
         finally:
+            if viewer_added and hasattr(target_hub, "remove_viewer"):
+                target_hub.remove_viewer()
             with ws_lock:
                 active_ws_clients = max(0, active_ws_clients - 1)
 

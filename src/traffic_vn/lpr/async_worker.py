@@ -78,6 +78,9 @@ class AsyncLprWorker:
         with self._cond:
             if self._stopped:
                 return
+            # Coalesce bursts while a full-frame snapshot is already queued for the worker.
+            if self._pending is not None and self._pending[0] is not None:
+                return
             known_ids = set(self._states)
             last_prune = self._last_prune_frame
 
@@ -89,6 +92,9 @@ class AsyncLprWorker:
                 eligible = bool(precheck_fn(tracks, (w, h), frame_idx=frame_idx))
 
         if eligible:
+            with self._cond:
+                if self._stopped or (self._pending is not None and self._pending[0] is not None):
+                    return
             self._enqueue(
                 (frame_bgr.copy(), list(tracks), int(frame_idx)),
                 frame_idx,

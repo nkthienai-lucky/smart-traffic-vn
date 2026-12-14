@@ -103,6 +103,7 @@ def decode_yolo_onnx_output(
     iou_thres: float = 0.70,
     max_det: int = 500,
     class_mode: Literal["auto", "coco", "canonical"] = "auto",
+    agnostic_nms: bool = False,
     logger: StructuredLogger | None = None,
 ) -> list[Detection]:
     """Decode (84, 8400) COCO or (10, 8400) canonical YOLO ONNX output into Detections."""
@@ -148,7 +149,15 @@ def decode_yolo_onnx_output(
     cls_ids = np.argmax(cls_scores, axis=1)
     confs = cls_scores[np.arange(len(preds)), cls_ids]
 
-    keep_mask = confs >= conf_floor
+    with np.errstate(invalid="ignore"):
+        keep_mask = (
+            np.isfinite(confs)
+            & (confs >= conf_floor)
+            & (confs <= 1.0)
+            & np.all(np.isfinite(preds[:, :4]), axis=1)
+            & (preds[:, 2] > 0.0)
+            & (preds[:, 3] > 0.0)
+        )
     if not np.any(keep_mask):
         return []
 
@@ -165,13 +174,21 @@ def decode_yolo_onnx_output(
 
     nms_boxes = np.stack([x1, y1, bw, bh], axis=1).tolist()
     nms_scores = kept_confs.astype(float).tolist()
-    indices_raw = cv2.dnn.NMSBoxesBatched(
-        nms_boxes,
-        nms_scores,
-        kept_cids.astype(int).tolist(),
-        score_threshold=conf_floor,
-        nms_threshold=iou_thres,
-    )
+    if agnostic_nms:
+        indices_raw = cv2.dnn.NMSBoxes(
+            nms_boxes,
+            nms_scores,
+            score_threshold=conf_floor,
+            nms_threshold=iou_thres,
+        )
+    else:
+        indices_raw = cv2.dnn.NMSBoxesBatched(
+            nms_boxes,
+            nms_scores,
+            kept_cids.astype(int).tolist(),
+            score_threshold=conf_floor,
+            nms_threshold=iou_thres,
+        )
     if len(indices_raw) == 0:
         return []
 
@@ -217,6 +234,7 @@ class OnnxNanoDetector:
         iou_thres: float = 0.70,
         max_det: int = 500,
         class_mode: Literal["auto", "coco", "canonical"] = "auto",
+        agnostic_nms: bool = False,
         traffic_postprocess: bool = False,
         suppress_riders: bool = False,
         conf_floor_by_class: Mapping[int, float] | None = None,
@@ -247,6 +265,7 @@ class OnnxNanoDetector:
         self._iou_thres = iou_thres
         self._max_det = max_det
         self._class_mode: Literal["auto", "coco", "canonical"] = class_mode
+        self._agnostic_nms = bool(agnostic_nms)
         self._traffic_postprocess = bool(traffic_postprocess)
         self._suppress_riders = bool(suppress_riders)
         self._logger = logger or get_logger("onnx_nano_detector")
@@ -363,6 +382,7 @@ class OnnxNanoDetector:
         gpu_batch_fn = getattr(self._runner, "infer_batch_bgr_letterbox", None)
         if (
             callable(gpu_batch_fn)
+            and not self._agnostic_nms
             and len(frames_bgr) > 1
             and (static_bs is None or (static_bs > 1 and len(frames_bgr) <= static_bs))
         ):
@@ -408,6 +428,7 @@ class OnnxNanoDetector:
                     iou_thres=self._iou_thres,
                     max_det=self._max_det,
                     class_mode=self._class_mode,
+                    agnostic_nms=self._agnostic_nms,
                     logger=self._logger,
                 )
                 outputs.append(self._filter_and_postprocess(decoded))
@@ -433,6 +454,7 @@ class OnnxNanoDetector:
                 iou_thres=self._iou_thres,
                 max_det=self._max_det,
                 class_mode=self._class_mode,
+                agnostic_nms=self._agnostic_nms,
                 logger=self._logger,
             )
             outputs.append(self._filter_and_postprocess(decoded))

@@ -165,8 +165,10 @@ class LazyQualityGate:
                         hist.last_heading_rad = heading_rad
             hist.prev_center_xy = (cx, cy)
 
-            if hist.keyframes_emitted >= self._cfg.max_keyframes_per_track:
+            soft_cap = 2 * self._cfg.max_keyframes_per_track
+            if hist.keyframes_emitted >= soft_cap:
                 continue
+            over_base_budget = hist.keyframes_emitted >= self._cfg.max_keyframes_per_track
 
             min_area = (
                 self._cfg.min_area_motorbike_px
@@ -197,10 +199,11 @@ class LazyQualityGate:
                 or y2 >= float(fh) - exit_margin_y
             )
 
+            is_exit_roi = near_border and (frame_idx - hist.last_emit_frame) >= 6
             reason: TriggerReason | None = None
             if hist.keyframes_emitted == 0:
                 reason = "TRACK_BIRTH"
-            elif hist.was_occluded:
+            elif not over_base_budget and hist.was_occluded:
                 reason = "OCCLUSION_RECOVERY"
                 hist.was_occluded = False
             elif (
@@ -213,7 +216,7 @@ class LazyQualityGate:
                 >= self._cfg.aspect_ratio_shift
             ):
                 reason = "VIEWPOINT_SHIFT"
-            elif near_border and (frame_idx - hist.last_emit_frame) >= 6:
+            elif is_exit_roi:
                 reason = "EXIT_ROI"
 
             # Cheap geometric quality estimate before touching crop pixels
@@ -246,7 +249,18 @@ class LazyQualityGate:
             s_sharp = min(1.0, lap_var / max(1.0, self._cfg.sharpness_ref))
             quality = min(1.0, max(0.0, geom_q + 0.15 * s_sharp))
 
-            if reason == "QUALITY_REFRESH" and quality <= hist.best_quality + 0.05:
+            if over_base_budget:
+                if (
+                    reason == "VIEWPOINT_SHIFT"
+                    and quality <= hist.best_quality + 0.08
+                    and is_exit_roi
+                ):
+                    reason = "EXIT_ROI"
+                if reason not in {"QUALITY_REFRESH", "VIEWPOINT_SHIFT", "EXIT_ROI"}:
+                    continue
+                if reason != "EXIT_ROI" and quality <= hist.best_quality + 0.08:
+                    continue
+            elif reason == "QUALITY_REFRESH" and quality <= hist.best_quality + 0.05:
                 continue
 
             part_vis = (round(1.0 - upper_occ, 4), round(1.0 - lower_occ, 4))
