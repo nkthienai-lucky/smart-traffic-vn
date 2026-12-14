@@ -6,7 +6,14 @@ from pathlib import Path
 
 import numpy as np
 
-from eval.bench_cityflow_mtmc import is_inside_roi, load_cityflow_gt, parse_cam_timestamps
+from eval.bench_cityflow_mtmc import (
+    gps_to_local_meters,
+    is_inside_roi,
+    load_cityflow_gt,
+    parse_cam_timestamps,
+    parse_cityflow_homography,
+    project_pixel_to_gps,
+)
 
 
 def test_parse_cam_timestamps(tmp_path: Path) -> None:
@@ -47,3 +54,34 @@ def test_is_inside_roi_uses_bottom_center() -> None:
     assert is_inside_roi((10.0, 20.0, 50.0, 80.0), roi) is False
     # None mask permits all boxes
     assert is_inside_roi((10.0, 20.0, 50.0, 80.0), None) is True
+
+
+def test_cityflow_homography_and_gps_to_meters(tmp_path: Path) -> None:
+    calib = tmp_path / "calibration.txt"
+    calib.write_text(
+        "Homography matrix: "
+        "-39.660220243283760 15.592282221103229 3099.834691537730578;"
+        "-1.073038463974085 0.181163893667474 62.034492542754101;"
+        "0.001914912485368 0.011919314669326 1.000000000000000\n"
+        "Reprojection error: 10.25\n",
+        encoding="utf-8",
+    )
+    h_mat = parse_cityflow_homography(calib)
+    assert h_mat.shape == (3, 3)
+
+    lat0, lon0 = project_pixel_to_gps(h_mat, (960.0, 540.0))
+    assert 42.0 < lat0 < 43.0
+    assert -91.5 < lon0 < -90.0
+
+    # Round-trip forward H@[lat, lon, 1] reconstructs (960, 540)
+    px = h_mat @ np.array([lat0, lon0, 1.0], dtype=np.float64)
+    px /= px[2]
+    assert abs(float(px[0]) - 960.0) < 1e-4
+    assert abs(float(px[1]) - 540.0) < 1e-4
+
+    x0, y0 = gps_to_local_meters(lat0, lon0, ref_lat=lat0, ref_lon=lon0)
+    assert abs(x0) < 1e-9 and abs(y0) < 1e-9
+
+    lat1, lon1 = project_pixel_to_gps(h_mat, (1060.0, 620.0))
+    xm, ym = gps_to_local_meters(lat1, lon1, ref_lat=lat0, ref_lon=lon0)
+    assert (xm * xm + ym * ym) > 1.0

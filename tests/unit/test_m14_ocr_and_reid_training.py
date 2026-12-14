@@ -307,3 +307,38 @@ def test_torch_osnet_learnable_gem_tta_and_warning_free_ocr_onnx_export(tmp_path
     ort_logits = sess.run(None, {"images": x_dyn.numpy()})[0]
     assert ort_logits.shape == pt_logits.shape
     assert float(np.max(np.abs(pt_logits - ort_logits))) < 1e-4
+
+
+def test_load_veri776_train_tracks_and_leakage_guard(tmp_path: Path) -> None:
+    import cv2
+
+    from traffic_vn.errors import AppError, ErrorCode
+    from traffic_vn.reid.train_reid import load_veri776_train_tracks
+
+    train_dir = tmp_path / "image_train"
+    query_dir = tmp_path / "image_query"
+    test_dir = tmp_path / "image_test"
+    train_dir.mkdir()
+    query_dir.mkdir()
+    test_dir.mkdir()
+
+    dummy = np.full((32, 32, 3), 128, dtype=np.uint8)
+    for cam, fid in [("c001", "0001"), ("c002", "0002"), ("c003", "0003")]:
+        cv2.imwrite(str(train_dir / f"0007_{cam}_{fid}_0.jpg"), dummy)
+    cv2.imwrite(str(query_dir / "0099_c004_0010_0.jpg"), dummy)
+
+    tracks = load_veri776_train_tracks(
+        train_dir,
+        max_crops_per_id=3,
+        min_crops_per_id=2,
+        verify_test_dirs=(query_dir, test_dir),
+    )
+    assert list(tracks.keys()) == ["veri776|0007"]
+    assert len(tracks["veri776|0007"]) == 3
+    assert tracks["veri776|0007"][0].shape == (256, 192, 3)
+
+    # Putting ID 0099 into train_dir must fail-fast with CV_DATA_001
+    cv2.imwrite(str(train_dir / "0099_c001_0005_0.jpg"), dummy)
+    with pytest.raises(AppError) as exc_info:
+        load_veri776_train_tracks(train_dir, verify_test_dirs=(query_dir, test_dir))
+    assert exc_info.value.code == ErrorCode.CV_DATA_001

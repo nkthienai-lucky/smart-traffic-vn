@@ -226,7 +226,7 @@ def test_production_configs_and_explicit_stage_backends(monkeypatch: pytest.Monk
 
     assert mc_cfg.backend == "trt_fp16"
     assert mc_cfg.ocr_backend == "trt_fp32"
-    assert "osnet_ain_x0_5_vn_v2" in mc_cfg.reid_model_path
+    assert "osnet_ain_x0_5_vn_v3" in mc_cfg.reid_model_path
     assert len(mc_cfg.streams) == 4
 
     assert "trt_fp32" in _TRT_BACKENDS

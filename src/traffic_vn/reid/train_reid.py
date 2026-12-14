@@ -573,6 +573,90 @@ def _eval_reid_rank1_margin(
     return round(rank1, 4), round(margin, 4), collapsed
 
 
+def load_veri776_train_tracks(
+    veri_train_dir: Path,
+    *,
+    max_crops_per_id: int = 32,
+    min_crops_per_id: int = 2,
+    verify_test_dirs: Sequence[Path] | None = None,
+) -> dict[str, list[np.ndarray]]:
+    """Load VeRi-776 train images stratified across cameras with strict test-ID exclusion."""
+    if not veri_train_dir.is_dir():
+        raise AppError(
+            ErrorCode.CV_DATA_001,
+            f"VeRi-776 train directory not found: {veri_train_dir}",
+        )
+
+    def _parse_vid_cam(path: Path) -> tuple[int, str]:
+        parts = path.stem.split("_")
+        if len(parts) < 3 or not parts[1].startswith("c") or not parts[1][1:].isdigit():
+            raise AppError(
+                ErrorCode.CV_DATA_001,
+                f"Invalid VeRi-776 filename format: {path.name}",
+            )
+        return int(parts[0]), parts[1]
+
+    if verify_test_dirs is None:
+        verify_test_dirs = (
+            veri_train_dir.parent / "image_query",
+            veri_train_dir.parent / "image_test",
+        )
+    excluded_vids: set[int] = set()
+    for test_dir in verify_test_dirs:
+        if test_dir.is_dir():
+            for p in test_dir.iterdir():
+                if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                    vid, _cam = _parse_vid_cam(p)
+                    excluded_vids.add(vid)
+
+    by_vid_cam: dict[int, dict[str, list[Path]]] = {}
+    for p in sorted(veri_train_dir.iterdir()):
+        if not (p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}):
+            continue
+        vid, cam = _parse_vid_cam(p)
+        if vid in excluded_vids:
+            raise AppError(
+                ErrorCode.CV_DATA_001,
+                f"VeRi-776 leakage detected: vehicle {vid} present in both train and query/test",
+            )
+        by_vid_cam.setdefault(vid, {}).setdefault(cam, []).append(p)
+
+    tracks: dict[str, list[np.ndarray]] = {}
+    for vid in sorted(by_vid_cam):
+        cam_map = by_vid_cam[vid]
+        cams = sorted(cam_map)
+        picked: list[Path] = []
+        cursor = 0
+        while len(picked) < max_crops_per_id:
+            progressed = False
+            for c in cams:
+                paths = cam_map[c]
+                if cursor < len(paths):
+                    picked.append(paths[cursor])
+                    progressed = True
+                    if len(picked) >= max_crops_per_id:
+                        break
+            if not progressed:
+                break
+            cursor += 1
+        if len(picked) < min_crops_per_id:
+            continue
+        crops: list[np.ndarray] = []
+        for img_path in picked:
+            bgr = cv2.imread(str(img_path))
+            if bgr is not None and bgr.size > 0:
+                crops.append(cv2.resize(bgr, (192, 256), interpolation=cv2.INTER_AREA))
+        if len(crops) >= min_crops_per_id:
+            tracks[f"veri776|{vid:04d}"] = crops
+
+    if not tracks:
+        raise AppError(
+            ErrorCode.CV_DATA_001,
+            f"No eligible VeRi-776 training tracklets loaded from {veri_train_dir}",
+        )
+    return tracks
+
+
 def train_and_export(
     *,
     vehicle_engine: Path = Path("models/trt/yolo11n_vn_v2.fp16.engine"),
@@ -584,6 +668,11 @@ def train_and_export(
     teacher_onnx: Path = _TEACHER_ONNX,
     use_kd: bool = True,
     val_clips: tuple[Path, ...] = _VAL_CLIPS,
+    veri_train_dir: Path | None = None,
+    veri_max_crops_per_id: int = 32,
+    init_pt: Path | None = None,
+    lr: float = 1.2e-3,
+    steps_per_epoch: int | None = None,
     epochs: int = 24,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -607,6 +696,14 @@ def train_and_export(
     raw_train_tracks = _extract_vn_train_tracklets(
         vehicle_engine, cache_path=_CACHE_DIR / "vn_train_tracklets.npz"
     )
+    veri_id_count = 0
+    if veri_train_dir is not None:
+        veri_tracks = load_veri776_train_tracks(
+            veri_train_dir,
+            max_crops_per_id=veri_max_crops_per_id,
+        )
+        veri_id_count = len(veri_tracks)
+        raw_train_tracks = {**raw_train_tracks, **veri_tracks}
     raw_val_tracks = _extract_vn_tracklets(
         vehicle_engine, clips=val_clips, cache_path=_CACHE_DIR / "vn_val_tracklets.npz"
     )
@@ -633,18 +730,37 @@ def train_and_export(
     )
 
     model = OSNetAinDualPart(num_classes=len(train_tids)).to(device)
+    if init_pt is not None:
+        if not init_pt.is_file():
+            raise AppError(ErrorCode.CV_MODEL_001, f"Initial Re-ID checkpoint not found: {init_pt}")
+        ckpt = th.load(init_pt, map_location="cpu", weights_only=True)
+        src_sd = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else ckpt
+        cur_sd = model.state_dict()
+        filtered_sd = {
+            k: v
+            for k, v in src_sd.items()
+            if k in cur_sd and tuple(v.shape) == tuple(cur_sd[k].shape)
+        }
+        model.load_state_dict(filtered_sd, strict=False)
     param_count = count_model_parameters(model)
     assert param_count <= 3_000_000, f"OSNet params {param_count} exceed 3.0M cap"
     kd_proj = nn.Linear(512, 512, bias=False).to(device)
 
     train_params = list(model.parameters()) + (list(kd_proj.parameters()) if use_kd else [])
-    opt = th.optim.AdamW(train_params, lr=1.2e-3, weight_decay=5e-4)
-    sched = th.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=5e-5)
+    opt = th.optim.AdamW(train_params, lr=lr, weight_decay=5e-4)
+    sched = th.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=2e-5)
 
     p_k, k_k = 16, 4
-    steps_per_epoch = max(25, min(50, len(train_tids) // p_k))
+    resolved_steps = (
+        int(steps_per_epoch)
+        if steps_per_epoch is not None
+        else max(25, min(50, len(train_tids) // p_k))
+    )
     mean_t = th.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
     std_t = th.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
+
+    vn_idx_pool = [i for i, t in enumerate(train_tids) if not t.startswith("veri776|")]
+    veri_idx_pool = [i for i, t in enumerate(train_tids) if t.startswith("veri776|")]
 
     # Pre-pack train & RKD crops into contiguous RGB NCHW uint8 buffers (0 per-step transpose)
     tid_ranges: list[list[int]] = []
@@ -663,7 +779,8 @@ def train_and_export(
         else np.empty((0, 3, 256, 192), dtype=np.uint8)
     )
     print(
-        f"[ReID] Preloaded pk={len(pk_rgb_u8)} rkd={len(rkd_rgb_u8)} steps/ep={steps_per_epoch}",
+        f"[ReID] Preloaded pk={len(pk_rgb_u8)} (vn={len(vn_idx_pool)}, veri={len(veri_idx_pool)}) "
+        f"rkd={len(rkd_rgb_u8)} steps/ep={resolved_steps}",
         flush=True,
     )
 
@@ -676,9 +793,14 @@ def train_and_export(
         model.train()
         kd_proj.train()
         ep_loss_sum = th.zeros((), device=device)
-        for _step in range(steps_per_epoch):
+        for _step in range(resolved_steps):
             opt.zero_grad(set_to_none=True)
-            chosen_idx = rng.sample(range(len(train_tids)), min(p_k, len(train_tids)))
+            if vn_idx_pool and veri_idx_pool:
+                n_vn = min(p_k // 2, len(vn_idx_pool))
+                n_vr = min(p_k - n_vn, len(veri_idx_pool))
+                chosen_idx = rng.sample(vn_idx_pool, n_vn) + rng.sample(veri_idx_pool, n_vr)
+            else:
+                chosen_idx = rng.sample(range(len(train_tids)), min(p_k, len(train_tids)))
             pk_indices: list[int] = []
             pk_labels: list[int] = []
             for tid_idx in chosen_idx:
@@ -753,7 +875,7 @@ def train_and_export(
             ep_loss_sum = ep_loss_sum + loss_pk.detach().float() + loss_kd.detach().float()
 
         sched.step()
-        last_loss = float(ep_loss_sum.item()) / float(steps_per_epoch)
+        last_loss = float(ep_loss_sum.item()) / float(resolved_steps)
         ep_sec = time.perf_counter() - t_ep
         if (ep + 1) % 4 == 0 or (ep + 1) == epochs:
             r1, margin, col = _eval_reid_rank1_margin(model, val_tracks, device)
@@ -844,6 +966,8 @@ def train_and_export(
         "onnx_size_mb": round(out_onnx.stat().st_size / (1024.0 * 1024.0), 4),
         "engine_size_mb": round(out_engine.stat().st_size / (1024.0 * 1024.0), 4),
         "train_tracklet_ids": len(train_tids),
+        "vn_train_tracklet_ids": len(vn_idx_pool),
+        "veri_train_tracklet_ids": veri_id_count,
         "val_tracklet_ids": len(val_tids),
         "rkd_crops": int(len(rkd_crops)),
         "final_loss": round(last_loss, 4),
