@@ -165,27 +165,57 @@ def _git_sha() -> str:
         return "unknown"
 
 
-def _build_intersection_topology(cams: Sequence[str]) -> SpatioTemporalGraph:
+def _build_intersection_topology(
+    cams: Sequence[str],
+    *,
+    cam_homographies: Mapping[str, np.ndarray] | None = None,
+    ref_gps: tuple[float, float] | None = None,
+    mtmc_cfg: MtmcConfig | None = None,
+    enable_world_overlap: bool = False,
+) -> SpatioTemporalGraph:
     cam_set = set(cams)
+    cfg = mtmc_cfg or MtmcConfig()
+    centers_m: dict[str, tuple[float, float]] = {}
+    if cam_homographies is not None and cams:
+        if ref_gps is None:
+            ref_gps = project_pixel_to_gps(cam_homographies[cams[0]], (960.0, 540.0))
+        ref_lat, ref_lon = ref_gps
+        for c in cams:
+            if c in cam_homographies:
+                lat, lon = project_pixel_to_gps(cam_homographies[c], (960.0, 540.0))
+                centers_m[c] = gps_to_local_meters(lat, lon, ref_lat=ref_lat, ref_lon=ref_lon)
+
+    overlap_pairs: set[tuple[str, str]] = (
+        {(ca, cb) for ca in cams for cb in cams if ca != cb} if enable_world_overlap else set()
+    )
     transitions: dict[tuple[str, str], TransitionEdge] = {}
     for ca in cams:
         for cb in cams:
             if ca == cb:
                 continue
+            if ca in centers_m and cb in centers_m:
+                pa, pb = centers_m[ca], centers_m[cb]
+                dist_m = round(math.hypot(pa[0] - pb[0], pa[1] - pb[1]), 2)
+                mu_ms = round(max(2_500.0, (dist_m / 10.0) * 1000.0), 1)
+                sigma_ms = round(max(10_000.0, 0.8 * mu_ms + 8_000.0), 1)
+            else:
+                dist_m = 50.0
+                mu_ms = 15_000.0
+                sigma_ms = 20_000.0
             transitions[(ca, cb)] = TransitionEdge(
                 from_cam=ca,
                 to_cam=cb,
                 t_min_ms=0,
                 t_max_ms=120_000,
-                mu_ms=15_000.0,
-                sigma_ms=20_000.0,
-                distance_m=50.0,
+                mu_ms=mu_ms,
+                sigma_ms=sigma_ms,
+                distance_m=dist_m,
             )
     return SpatioTemporalGraph(
         cameras=cam_set,
-        overlap_pairs=set(),
+        overlap_pairs=overlap_pairs,
         transitions=transitions,
-        cfg=MtmcConfig(),
+        cfg=cfg,
     )
 
 
@@ -203,7 +233,10 @@ def _eval_reid_candidate(
     trk_keyframes: Mapping[
         str, Mapping[int, Sequence[tuple[np.ndarray, float, tuple[float, float]]]]
     ],
+    trk_world_samples: Mapping[str, Mapping[int, Sequence[tuple[int, tuple[float, float]]]]]
+    | None = None,
     topo: SpatioTemporalGraph,
+    mtmc_cfg: MtmcConfig | None = None,
     total_obs: int,
     selected_kf: int,
 ) -> dict[str, Any]:
@@ -238,6 +271,13 @@ def _eval_reid_candidate(
                 proto = pooler.get_prototype(tid)
             except KeyError:
                 continue
+            raw_ws = trk_world_samples[cam].get(tid, ()) if trk_world_samples is not None else ()
+            if len(raw_ws) > 24:
+                step_ws = max(1, len(raw_ws) // 24)
+                ws_sub = tuple(raw_ws[::step_ws][:24])
+            else:
+                ws_sub = tuple(raw_ws)
+            world_mid = ws_sub[len(ws_sub) // 2][1] if ws_sub else None
             observations.append(
                 TrackletObservation(
                     uid=f"{cam}:{tid}",
@@ -250,15 +290,17 @@ def _eval_reid_candidate(
                     alt_emb=proto.alt_emb,
                     part_vis=proto.part_vis,
                     attr_hist=proto.attr_hist,
+                    world_xy_m=world_mid,
+                    world_samples=ws_sub,
                     quality=proto.mean_quality,
                 )
             )
     embed_wall_ms = (time.perf_counter() - t_emb0) * 1000.0
 
     observations.sort(key=lambda o: (o.t_end_ms, o.camera_id, o.track_id))
-    mtmc_cfg = MtmcConfig()
+    active_cfg = mtmc_cfg or MtmcConfig()
 
-    online_assoc = OnlineMtmcAssociator(topo, mtmc_cfg)
+    online_assoc = OnlineMtmcAssociator(topo, active_cfg)
     online_uid_to_gid: dict[str, int] = {}
     assoc_lat_ms: list[float] = []
     t_on0 = time.perf_counter()
@@ -269,7 +311,7 @@ def _eval_reid_candidate(
         online_uid_to_gid[obs.uid] = int(lk.global_id.split("-")[1])
     online_wall_ms = (time.perf_counter() - t_on0) * 1000.0
 
-    offline_assoc = OfflineMtmcAssociator(topo, mtmc_cfg)
+    offline_assoc = OfflineMtmcAssociator(topo, active_cfg)
     t_off0 = time.perf_counter()
     off_links = offline_assoc.cluster(observations, dist_threshold=0.52)
     offline_wall_ms = (time.perf_counter() - t_off0) * 1000.0
@@ -357,6 +399,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="If > 0, also run calibrated moving-vehicle filter at this meter threshold.",
     )
     parser.add_argument(
+        "--enable-world-overlap",
+        action="store_true",
+        help="Compare baseline topology vs GPS-calibrated world overlap geometry.",
+    )
+    parser.add_argument(
         "--out-json",
         type=Path,
         default=Path("eval/results/m16_cityflow_s02_mtmc_benchmark.json"),
@@ -390,6 +437,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     trk_times: dict[str, dict[int, tuple[int, int]]] = {}
     trk_cls: dict[str, dict[int, str]] = {}
     trk_keyframes: dict[str, dict[int, list[tuple[np.ndarray, float, tuple[float, float]]]]] = {}
+    trk_world_samples: dict[str, dict[int, list[tuple[int, tuple[float, float]]]]] = {}
     trk_disp_m: dict[str, dict[int, float]] = {}
     total_obs = 0
     selected_kf = 0
@@ -414,6 +462,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cam_times: dict[int, tuple[int, int]] = {}
         cam_cls: dict[int, str] = {}
         cam_kf: dict[int, list[tuple[np.ndarray, float, tuple[float, float]]]] = defaultdict(list)
+        cam_ws: dict[int, list[tuple[int, tuple[float, float]]]] = defaultdict(list)
         cam_anchors_m: dict[int, tuple[tuple[float, float], tuple[float, float]]] = {}
         h_cam = cam_homographies[cam]
         max_seen_fid = 0
@@ -463,6 +512,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         cam_anchors_m[tid] = (xy_m, xy_m)
                     else:
                         cam_anchors_m[tid] = (cam_anchors_m[tid][0], xy_m)
+                    if y2 >= 0.42 * float(src.height):
+                        cam_ws[tid].append((ts_ms, xy_m))
 
                 cands = qgate.select(fr, trks, frame_idx=fi, ts_ms=ts_ms)
                 for c in cands:
@@ -483,12 +534,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         trk_times[cam] = cam_times
         trk_cls[cam] = cam_cls
         trk_keyframes[cam] = cam_kf
+        trk_world_samples[cam] = cam_ws
         trk_disp_m[cam] = {
             tid: math.hypot(p1[0] - p0[0], p1[1] - p0[1]) for tid, (p0, p1) in cam_anchors_m.items()
         }
 
     det_trk_wall_ms = (time.perf_counter() - t_det0) * 1000.0
-    topo = _build_intersection_topology(_S02_CAMS)
+    topo_base = _build_intersection_topology(
+        _S02_CAMS,
+        cam_homographies=cam_homographies,
+        ref_gps=(ref_lat, ref_lon),
+        enable_world_overlap=False,
+    )
+    overlap_cfg = MtmcConfig(
+        d_max_nominal_m={
+            "motorbike": 12.0,
+            "car": 14.0,
+            "bus": 16.0,
+            "truck": 16.0,
+            "bicycle": 12.0,
+            "person": 10.0,
+        },
+        d_max_occluded_m={
+            "motorbike": 16.0,
+            "car": 18.0,
+            "bus": 20.0,
+            "truck": 20.0,
+            "bicycle": 16.0,
+            "person": 14.0,
+        },
+    )
+    topo_overlap = _build_intersection_topology(
+        _S02_CAMS,
+        cam_homographies=cam_homographies,
+        ref_gps=(ref_lat, ref_lon),
+        mtmc_cfg=overlap_cfg,
+        enable_world_overlap=True,
+    )
 
     candidate_specs: list[tuple[str, Path]] = [
         ("osnet_v1_m9_trt_fp16", args.v1_reid_engine),
@@ -497,12 +579,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.v3_reid_engine is not None:
         candidate_specs.append(("osnet_v3_m18_trt_fp16", args.v3_reid_engine))
 
-    def _run_for_min_disp(min_disp: float) -> dict[str, Any]:
+    def _run_for_min_disp(
+        min_disp: float,
+        *,
+        use_overlap: bool = False,
+    ) -> dict[str, Any]:
         if min_disp <= 0.0:
             f_raw = raw_per_cam
             f_times = trk_times
             f_cls = trk_cls
             f_kf = trk_keyframes
+            f_ws = trk_world_samples
         else:
             keep_tids = {
                 c: {tid for tid, d in trk_disp_m[c].items() if d >= min_disp} for c in _S02_CAMS
@@ -518,6 +605,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 c: {t: v for t, v in trk_keyframes[c].items() if t in keep_tids[c]}
                 for c in _S02_CAMS
             }
+            f_ws = {
+                c: {t: v for t, v in trk_world_samples[c].items() if t in keep_tids[c]}
+                for c in _S02_CAMS
+            }
+        active_topo = topo_overlap if use_overlap else topo_base
+        active_cfg = overlap_cfg if use_overlap else MtmcConfig()
         out_map: dict[str, Any] = {}
         for label, path in candidate_specs:
             out_map[label] = _eval_reid_candidate(
@@ -531,16 +624,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                 trk_times=f_times,
                 trk_cls=f_cls,
                 trk_keyframes=f_kf,
-                topo=topo,
+                trk_world_samples=f_ws if use_overlap else None,
+                topo=active_topo,
+                mtmc_cfg=active_cfg,
                 total_obs=total_obs,
                 selected_kf=selected_kf,
             )
         return out_map
 
-    models_out = _run_for_min_disp(float(args.min_displacement_m))
+    models_out = _run_for_min_disp(float(args.min_displacement_m), use_overlap=False)
     moving_filtered_out: dict[str, Any] | None = None
     if args.also_moving_filter_m is not None and float(args.also_moving_filter_m) > 0.0:
-        moving_filtered_out = _run_for_min_disp(float(args.also_moving_filter_m))
+        moving_filtered_out = _run_for_min_disp(
+            float(args.also_moving_filter_m),
+            use_overlap=False,
+        )
+    overlap_unfiltered_out: dict[str, Any] | None = None
+    overlap_moving_out: dict[str, Any] | None = None
+    if args.enable_world_overlap:
+        overlap_unfiltered_out = _run_for_min_disp(
+            float(args.min_displacement_m),
+            use_overlap=True,
+        )
+        if args.also_moving_filter_m is not None and float(args.also_moving_filter_m) > 0.0:
+            overlap_moving_out = _run_for_min_disp(
+                float(args.also_moving_filter_m),
+                use_overlap=True,
+            )
 
     payload: dict[str, Any] = {
         "schema_version": "1.0",
@@ -553,6 +663,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "seq_lengths": seq_lens,
         "gt_boxes_sampled": sum(len(v) for v in gt_per_cam.values()),
         "total_tracklets_unfiltered": sum(len(v) for v in trk_times.values()),
+        "camera_distances_m": {
+            f"{a}->{b}": edge.distance_m
+            for (a, b), edge in sorted(topo_overlap.transitions.items())
+        },
         "vehicle_detector_engine": str(args.vehicle_engine),
         "det_and_track_wall_ms": round(det_trk_wall_ms, 2),
         "models": models_out,
@@ -560,6 +674,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if moving_filtered_out is not None:
         payload["calibrated_moving_filter_m"] = float(args.also_moving_filter_m)
         payload["models_moving_filtered"] = moving_filtered_out
+    if overlap_unfiltered_out is not None:
+        payload["models_world_overlap_unfiltered"] = overlap_unfiltered_out
+    if overlap_moving_out is not None:
+        payload["models_world_overlap_moving_filtered"] = overlap_moving_out
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(payload, indent=2))

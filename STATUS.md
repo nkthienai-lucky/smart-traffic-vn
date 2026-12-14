@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Trạng thái Milestone (`M0–M18`)
+## 1. Trạng thái Milestone (`M0–M19`)
 
 | Milestone | Phạm vi chính | Trạng thái | Điều kiện hoàn thành (Exit Gate) |
 |---|---|---|---|
@@ -29,7 +29,8 @@
 | **M15 (`Real-World Re-ID`)** | Tích hợp & benchmark zero-shot **VeRi-776** (`19` camera thực tế, `1,678` query × `11,579` gallery, `200` xe) qua Kaggle API | **Done** | PR `#20` (`f6f52d5`); `190` passed; `OSNet-AIN v2` tăng `Rank-1: 0.3385 -> 0.3629` (`+2.44 pt`), `mAP: 0.0990 -> 0.1054`, **`margin: 0.1138 -> 0.2184` (`1.92×`)**; `TRT FP16`: `Rank-5=0.4869`, `1.74–1.86 ms/crop` ([bench_veri776_reid.py](./eval/bench_veri776_reid.py), [m15_veri776_real_reid_benchmark.json](./eval/results/m15_veri776_real_reid_benchmark.json)) |
 | **M16 (`Real-World MTMC`)** | Tích hợp & benchmark E2E thực tế **CityFlow `validation/S02`** (`4` camera `c006..c009`, `145/145` xe cross-cam GT, `yolo11n_vn_v4` + `OSNet-AIN v1 vs v2`) | **Done** | `./ops/verify.sh` PASS (`193 passed`); `Online MTMC`: **`OSNet-AIN v2` nâng `IDF1 0.1549 -> 0.2383` (`+8.34 pt`)**, **`HOTA 0.1246 -> 0.2025` (`+7.79 pt`)**, **`AssA 0.0956 -> 0.2502` (`2.62×`)**, `reid_skip=0.9363` ([bench_cityflow_mtmc.py](./eval/bench_cityflow_mtmc.py), [m16_cityflow_s02_mtmc_benchmark.json](./eval/results/m16_cityflow_s02_mtmc_benchmark.json)) |
 | **M17 (`Wave 4`, `Closes #10`)** | Explicit per-stage precision (`ocr_backend: trt_fp32`), `_BaseSdkVectorGallery`, FastAPI `lifespan` + `/ready` + Prometheus `/metrics` + `API Key` HUD, CPU/GPU Dockerfiles + hardened Compose (`mediamtx`/`prometheus`/`grafana`), full `CV_*` runbooks & synthetic E2E unit tests | **Done** | PR `#22` merged @ `964f7e0`; `./ops/verify.sh` PASS (`164` files formatted, `mypy --strict 123` files clean, **`201 passed`** in `12.13s`), `docker compose config` PASS ([docker-compose.yml](./ops/docker-compose.yml), [test_m17_wave4_packaging_and_api.py](./tests/unit/test_m17_wave4_packaging_and_api.py)) |
-| **M18 (`OSNet-AIN v3` + CityFlow `S02` Homography)** | Train joint `OSNet-AIN x0.5 v3` (`VeRi-776/image_train` `20` cams + `VN` unleaked tracklets, zero leakage), nâng cấp `eval/bench_cityflow_mtmc.py` đọc `calibration.txt` Homography `3×3` + lọc xe tĩnh `4.0 m`, benchmark đối đầu `v2` vs `v3` trên **VN Val + VeRi-776 + CityFlow `S02`** & promote | **Done** | `VN cross-session val_rank1: 0.7955 -> 0.8409` (`+4.54 pt`, `margin=0.6897`), **`VeRi-776` (`19` cams): `Rank-1 0.3629 -> 0.6925` (`+32.96 pt`)**, **`mAP 0.1054 -> 0.3721` (`3.53×`)**; **`CityFlow S02` (`4` cams): `Online HOTA 0.2025 -> 0.2095` (`AssA 0.2502 -> 0.2677`)**, **`Offline IDF1 0.2272 -> 0.2485` (`IDSW 271 -> 241`)**; lọc xe tĩnh `4.0 m`: **`Online IDF1=0.2842 / HOTA=0.2326`**, **`Offline IDF1=0.2885`**; promoted vào [edge_multicam_gpu.yaml](./configs/edge_multicam_gpu.yaml) ([m18_osnet_v3_train_and_parity.json](./eval/results/m18_osnet_v3_train_and_parity.json), [m18_osnet_v3_veri776_benchmark.json](./eval/results/m18_osnet_v3_veri776_benchmark.json), [m18_cityflow_s02_v3_and_calib_benchmark.json](./eval/results/m18_cityflow_s02_v3_and_calib_benchmark.json)) |
+| **M18 (`OSNet-AIN v3` + CityFlow `S02` Homography)** | Train joint `OSNet-AIN x0.5 v3` (`VeRi-776/image_train` `20` cams + `VN` unleaked tracklets, zero leakage), nâng cấp `eval/bench_cityflow_mtmc.py` đọc `calibration.txt` Homography `3×3` + lọc xe tĩnh `4.0 m`, benchmark đối đầu `v2` vs `v3` trên **VN Val + VeRi-776 + CityFlow `S02`** & promote | **Done** | PR `#23` (`0eb528a`); `VN cross-session val_rank1: 0.7955 -> 0.8409`, **`VeRi-776 Rank-1 0.3629 -> 0.6925` (`mAP 0.1054 -> 0.3721`)**, `CityFlow S02` (`4.0 m`): **`Offline IDF1=0.2885 / Online HOTA=0.2326`**; promoted vào [edge_multicam_gpu.yaml](./configs/edge_multicam_gpu.yaml) ([m18_osnet_v3_train_and_parity.json](./eval/results/m18_osnet_v3_train_and_parity.json), [m18_osnet_v3_veri776_benchmark.json](./eval/results/m18_osnet_v3_veri776_benchmark.json), [m18_cityflow_s02_v3_and_calib_benchmark.json](./eval/results/m18_cityflow_s02_v3_and_calib_benchmark.json)) |
+| **M19 (`CityFlow S02` Real GPS Topology & World Overlap)** | Tính khoảng cách thực giữa 4 camera `c006..c009` (`17.89–36.63 m`) từ `calibration.txt`, bơm `world_samples` vùng gần (`y2 >= 0.42 H`) + `overlap_pairs` vào `Online/Offline MTMC` (`d_max_nominal_m=14 m`) | **Done** | Cải thiện ổn định **Online MTMC** trên cả 3 model (`v3` unfiltered `HOTA 0.2099 -> 0.2106, IDSW 292 -> 286`; `v3` moving `4.0 m` **`IDF1 0.2841 -> 0.2856`**, **`HOTA 0.2331 -> 0.2339`**, **`AssA 0.2691 -> 0.2711`**, `IDSW 277 -> 271`) ([m19_cityflow_s02_world_overlap_mtmc.json](./eval/results/m19_cityflow_s02_world_overlap_mtmc.json)) |
 
 ---
 
@@ -286,3 +287,15 @@
 | **CityFlow `S02` Calibrated Moving Filter (`>= 4.0 m`, `488` tracklets)** | `Online IDF1=0.2809 / HOTA=0.2249` · `Offline IDF1=0.2741` (`DetA=0.2047`) | **`Online IDF1=0.2842 / HOTA=0.2326 / AssA=0.2680`** · **`Offline IDF1=0.2885 / HOTA=0.2151 / IDSW=238`** | Đọc `calibration.txt` `3×3` GPS Homography loại `80` tracklet xe đỗ tĩnh nhưng giữ nguyên `IDR=0.5118–0.5196` |
 
 - **Promotion Decision:** Đã promote `models/trt/osnet_ain_x0_5_vn_v3.fp16.engine` làm `reid_model_path` mặc định trong [edge_multicam_gpu.yaml](./configs/edge_multicam_gpu.yaml) (giữ nguyên hoàn toàn đường dẫn/trọng số LPR & LPD).
+
+### 2.25. M19 — CityFlow `S02` Real GPS Camera Topology & World-Overlap Geometry (`0eb528a`)
+
+- **Real Camera Geometry (`eval/bench_cityflow_mtmc.py`):** Chuyển ma trận Homography `3×3` của `c006..c009` sang khoảng cách mét thực giữa tâm các camera (`c006↔c007: 18.83 m`, `c006↔c008: 18.07 m`, `c006↔c009: 36.63 m`, `c007↔c008: 17.89 m`, `c007↔c009: 21.22 m`, `c008↔c009: 23.50 m` thay vì `50 m` giả định), lọc `world_samples` vùng gần (`y2 >= 0.42 H`) tránh giãn phối cảnh chân trời và bật `overlap_pairs` với `d_max_nominal_m = 14.0 m` (`car`).
+- **Kết quả đối chiếu Trước / Sau (`eval/results/m19_cityflow_s02_world_overlap_mtmc.json`):**
+
+| Cấu hình (`OSNet-AIN v3 TRT FP16`, `S02` `frame_step=2`) | Mode | IDF1 | HOTA | AssA | IDSW |
+|---|---|---:|---:|---:|---:|
+| Baseline Topology (`no world overlap`, unfiltered `568` trk) | `Online` / `Offline` | `0.2410` / `0.2399` | `0.2099` / **`0.1959`** | `0.2686` / **`0.2343`** | `292` / `268` |
+| **Calibrated World Overlap** (`unfiltered 568` trk) | `Online` / `Offline` | **`0.2423`** / **`0.2403`** | **`0.2106`** / `0.1927` | **`0.2706`** / `0.2267` | **`286`** / **`264`** |
+| Moving Filter (`>= 4.0 m`, `488` trk, `no world overlap`) | `Online` / `Offline` | `0.2841` / **`0.2832`** | `0.2331` / **`0.2131`** | `0.2691` / **`0.2256`** | `277` / `249` |
+| **Calibrated World Overlap + Moving (`4.0 m`, `488` trk)** | `Online` / `Offline` | **`0.2856`** / `0.2763` | **`0.2339`** / `0.2107` | **`0.2711`** / `0.2205` | **`271`** / `249` |

@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from eval.bench_cityflow_mtmc import (
+    _build_intersection_topology,
     gps_to_local_meters,
     is_inside_roi,
     load_cityflow_gt,
@@ -85,3 +86,32 @@ def test_cityflow_homography_and_gps_to_meters(tmp_path: Path) -> None:
     lat1, lon1 = project_pixel_to_gps(h_mat, (1060.0, 620.0))
     xm, ym = gps_to_local_meters(lat1, lon1, ref_lat=lat0, ref_lon=lon0)
     assert (xm * xm + ym * ym) > 1.0
+
+
+def test_build_intersection_topology_with_homographies(tmp_path: Path) -> None:
+    c1 = tmp_path / "c1.txt"
+    c2 = tmp_path / "c2.txt"
+    c1.write_text(
+        "Homography matrix: "
+        "-39.660220243283760 15.592282221103229 3099.834691537730578;"
+        "-1.073038463974085 0.181163893667474 62.034492542754101;"
+        "0.001914912485368 0.011919314669326 1.000000000000000\n",
+        encoding="utf-8",
+    )
+    c2.write_text(
+        "Homography matrix: "
+        "-27.427113961042565 -39.189053665166234 -2389.953892327823723;"
+        "2.476953702287311 2.548626326045717 125.966417265179615;"
+        "-0.017764283728878 0.002702351308935 1.000000000000000\n",
+        encoding="utf-8",
+    )
+    hs = {"c006": parse_cityflow_homography(c1), "c007": parse_cityflow_homography(c2)}
+    topo = _build_intersection_topology(
+        ("c006", "c007"),
+        cam_homographies=hs,
+        enable_world_overlap=True,
+    )
+    assert ("c006", "c007") in topo.overlap_pairs
+    assert ("c007", "c006") in topo.overlap_pairs
+    dist = topo.transitions[("c006", "c007")].distance_m
+    assert 15.0 < dist < 25.0
