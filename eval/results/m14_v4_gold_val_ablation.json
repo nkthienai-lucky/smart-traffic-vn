@@ -1,8 +1,9 @@
 {
   "schema_version": "1.0",
-  "git_sha": "04ca81e",
-  "created_at_iso": "2026-12-14T09:56:18.240912Z",
+  "git_sha": "d830b1c",
+  "created_at_iso": "2026-12-14T10:33:54.081811Z",
   "hardware": "NVIDIA GeForce RTX 5060 (sm_120) + Intel Core i7-10700",
+  "recipe": "v4_stage2_clean (from yolo11n_vn_v3_stage1.pt, imgsz=832, rect=False, copy_paste=0.12, export 480x832)",
   "gold_val": {
     "path": "data/prepared/vn_vehicle_gold_val",
     "val_images": 191,
@@ -10,9 +11,19 @@
     "changed_files_vs_silver": 152
   },
   "v4_dataset_cleanup": {
-    "vn_train_files_cleaned": 1124,
+    "vn_train_nested_files_cleaned": 1124,
     "vn_train_nested_boxes_removed": 2121,
-    "removed_motorbike": 2111
+    "removed_nested_motorbike": 2111,
+    "vn_train_cross_class_files_cleaned": 271,
+    "vn_train_cross_class_boxes_removed": 299,
+    "dropped_cross_class_by_class": {
+      "motorbike": 16,
+      "car": 118,
+      "bus": 26,
+      "truck": 134,
+      "bicycle": 5,
+      "person": 0
+    }
   },
   "models": {
     "yolo11n_vn_v3": {
@@ -44,67 +55,71 @@
           "person": 0.11
         }
       },
-      "nested_moto_runtime_020_045": {
+      "dup_preds_runtime_020_045": {
         "total_motorbike_preds": 4179,
         "nested_motorbike_preds": 148,
-        "affected_frames": 73
+        "nested_affected_frames": 73,
+        "cross_class_vehicle_dup_pairs": 12,
+        "cross_class_affected_frames": 11
       }
     },
     "yolo11n_vn_v4": {
       "onnx_path": "models/yolo11n_vn_v4.onnx",
-      "onnx_size_mb": 11.0885,
+      "onnx_size_mb": 10.4825,
       "eval_010_070": {
-        "mAP50": 0.5808,
-        "mAP50_95": 0.4112,
-        "mAP50_motorbike": 0.7766,
+        "mAP50": 0.623,
+        "mAP50_95": 0.4506,
+        "mAP50_motorbike": 0.7772,
         "per_class_ap50": {
-          "motorbike": 0.7766,
-          "car": 0.7289,
-          "bus": 0.6283,
-          "truck": 0.3989,
-          "bicycle": 0.1557,
-          "person": 0.7967
+          "motorbike": 0.7772,
+          "car": 0.7596,
+          "bus": 0.6691,
+          "truck": 0.5459,
+          "bicycle": 0.1761,
+          "person": 0.8098
         }
       },
       "runtime_020_045": {
-        "mAP50": 0.4274,
-        "mAP50_95": 0.3097,
-        "mAP50_motorbike": 0.7266,
+        "mAP50": 0.4696,
+        "mAP50_95": 0.3492,
+        "mAP50_motorbike": 0.7573,
         "per_class_ap50": {
-          "motorbike": 0.7266,
-          "car": 0.6421,
-          "bus": 0.5644,
-          "truck": 0.3532,
-          "bicycle": 0.1337,
-          "person": 0.1445
+          "motorbike": 0.7573,
+          "car": 0.6819,
+          "bus": 0.601,
+          "truck": 0.5144,
+          "bicycle": 0.1584,
+          "person": 0.1047
         }
       },
-      "nested_moto_runtime_020_045": {
-        "total_motorbike_preds": 3996,
-        "nested_motorbike_preds": 110,
-        "affected_frames": 69
+      "dup_preds_runtime_020_045": {
+        "total_motorbike_preds": 4174,
+        "nested_motorbike_preds": 25,
+        "nested_affected_frames": 23,
+        "cross_class_vehicle_dup_pairs": 11,
+        "cross_class_affected_frames": 10
       }
     }
   },
   "v4_pt_vs_onnx_parity_50f": {
     "cuda": {
-      "total_ref": 1941,
-      "total_cand": 1940,
-      "matched": 1940,
-      "matched_recall": 0.9994848016486347,
+      "total_ref": 2402,
+      "total_cand": 2401,
+      "matched": 2401,
+      "matched_recall": 0.9995836802664446,
       "matched_precision": 1.0,
       "class_agreement": 1.0,
-      "mean_matched_iou": 0.9996776568472171,
+      "mean_matched_iou": 0.9995794826478298,
       "passed": true
     },
     "cpu": {
-      "total_ref": 1941,
-      "total_cand": 1941,
-      "matched": 1939,
-      "matched_recall": 0.9989696032972695,
-      "matched_precision": 0.9989696032972695,
+      "total_ref": 2402,
+      "total_cand": 2401,
+      "matched": 2400,
+      "matched_recall": 0.9991673605328892,
+      "matched_precision": 0.9995835068721366,
       "class_agreement": 1.0,
-      "mean_matched_iou": 0.9992681372647924,
+      "mean_matched_iou": 0.9994871861198921,
       "passed": true
     }
   }
