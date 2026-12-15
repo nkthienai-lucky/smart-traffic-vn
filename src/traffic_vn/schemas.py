@@ -666,7 +666,7 @@ EdgeRuntimeBackend = Literal[
     "trt_int8",
     "openvino_cpu",
 ]
-VideoIngestKind = Literal["opencv", "nvdec"]
+VideoIngestKind = Literal["opencv", "nvdec", "ffmpeg_cpu"]
 
 
 class MotionGateConfig(_StrictModel):
@@ -720,10 +720,12 @@ class EdgeProfileConfig(_StrictModel):
                 or self.target_height < self.motion_gate.downscale_height
             ):
                 raise ValueError("target resolution must be >= motion_gate downscale resolution")
-            if self.ingest_kind == "nvdec" and (
+            if self.ingest_kind in {"nvdec", "ffmpeg_cpu"} and (
                 self.target_width % 2 != 0 or self.target_height % 2 != 0
             ):
-                raise ValueError("nvdec target resolution must use even width and height")
+                raise ValueError(
+                    f"{self.ingest_kind} target resolution must use even width and height"
+                )
         return self
 
 
@@ -896,6 +898,7 @@ class MultiCamProfileConfig(_StrictModel):
     target_width: PositiveInt | None = None
     target_height: PositiveInt | None = None
     detect_stride: PositiveInt = 1
+    motion_gate: MotionGateConfig | None = None
     enable_lpr: bool = True
     async_lpr: bool = True
     enable_reid_mtmc: bool = True
@@ -924,10 +927,10 @@ class MultiCamProfileConfig(_StrictModel):
         if (
             self.target_width is not None
             and self.target_height is not None
-            and self.ingest_kind == "nvdec"
+            and self.ingest_kind in {"nvdec", "ffmpeg_cpu"}
             and (self.target_width % 2 != 0 or self.target_height % 2 != 0)
         ):
-            raise ValueError("nvdec target resolution must use even width and height")
+            raise ValueError(f"{self.ingest_kind} target resolution must use even width and height")
 
         seen_cams: set[str] = set()
         for stream in self.streams:

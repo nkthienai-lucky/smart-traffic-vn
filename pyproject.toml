@@ -60,7 +60,7 @@ conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
 override-dependencies = ["opencv-python; sys_platform == 'never'"]
 
 [tool.uv.sources]
-cv-edge-sdk = { git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git", rev = "1b2463cef0cb6fc1dc8e4c85d5df2aaf67187752" }
+cv-edge-sdk = { git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git", rev = "7bb4607e911b6bf6ec5c329088cae35a4b46d8b6" }
 torch = [{ index = "pytorch-cu128" }]
 torchvision = [{ index = "pytorch-cu128" }]
 trackeval = { git = "https://github.com/JonathonLuiten/TrackEval.git", rev = "12c8791b303e0a0b50f753af204249e622d0281a" }

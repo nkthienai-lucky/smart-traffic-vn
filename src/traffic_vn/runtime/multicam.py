@@ -18,7 +18,7 @@ from typing import Any
 import cv2
 import numpy as np
 import yaml
-from cv_edge_sdk.ingest import GpuMotionGate
+from cv_edge_sdk.ingest import BatchCpuMotionGate, GpuMotionGate
 from cv_edge_sdk.ingest.motion_gate import MotionGateConfig as SdkMotionGateConfig
 from cv_edge_sdk.tracking.tracker import RustMultiCamEngine
 
@@ -419,6 +419,7 @@ class MultiCamEdgeOrchestrator:
         reid_embedder: NanoReIDEmbedder | None = None,
         use_rust_multicam_engine: bool = True,
         use_gpu_motion_gate: bool = False,
+        use_cpu_motion_gate: bool = False,
         logger: StructuredLogger | None = None,
     ) -> None:
         self._profile = profile
@@ -444,9 +445,15 @@ class MultiCamEdgeOrchestrator:
         self._cam_order: list[str] = [s.camera_id for s in profile.streams]
         self._motion_skipped_by_cam: dict[str, int] = {s.camera_id: 0 for s in profile.streams}
         self._gpu_motion_gate: GpuMotionGate | None = None
+        self._cpu_motion_gate: BatchCpuMotionGate | None = None
+        self._precomputed_motion_allow: set[str] | None = None
         mg = getattr(profile, "motion_gate", None)
         mg_enabled = bool(getattr(mg, "enabled", True))
-        if use_gpu_motion_gate and profile.streams and mg_enabled:
+        if (
+            profile.streams
+            and mg_enabled
+            and (use_gpu_motion_gate or use_cpu_motion_gate or mg is not None)
+        ):
             sdk_mg_cfg = (
                 SdkMotionGateConfig(
                     enabled=True,
@@ -456,11 +463,15 @@ class MultiCamEdgeOrchestrator:
                     min_changed_ratio=float(mg.min_changed_ratio),
                     hold_frames=int(mg.hold_frames),
                     max_skip_frames=int(mg.max_skip_frames),
+                    blur_ksize=getattr(mg, "blur_ksize", None),
                 )
                 if mg is not None
                 else SdkMotionGateConfig(enabled=True)
             )
-            self._gpu_motion_gate = GpuMotionGate(len(profile.streams), sdk_mg_cfg)
+            if use_gpu_motion_gate:
+                self._gpu_motion_gate = GpuMotionGate(len(profile.streams), sdk_mg_cfg)
+            elif use_cpu_motion_gate or mg is not None:
+                self._cpu_motion_gate = BatchCpuMotionGate(len(profile.streams), sdk_mg_cfg)
         self._plate_state_lock = threading.Lock()
         self._last_evict_batch: int = 0
         self._cam_detect_phase: dict[str, int] = {
@@ -1226,25 +1237,63 @@ class MultiCamEdgeOrchestrator:
         """Store a CUDA event recorded by NVDEC for the next `process_batch` call."""
         self._pending_ready_event = ready_event
 
+    def set_motion_allow(self, allow: set[str] | None) -> None:
+        """Store pre-evaluated motion-allow camera IDs for the next `process_batch` call."""
+        self._precomputed_motion_allow = allow
+
     def _select_motion_detect_cids(
         self,
         frames_by_cam: Mapping[str, tuple[Any, int, int]],
         ready_event: Any | None,
+        *,
+        precomputed_allow: set[str] | None = None,
     ) -> set[str] | None:
-        """Evaluate GPU motion gate across CUDA stream frames, or None when inactive."""
-        gate = self._gpu_motion_gate
-        if gate is None:
+        """Evaluate GPU or CPU batch motion gate across streams, or None when inactive."""
+        if precomputed_allow is not None:
+            return precomputed_allow
+        gpu_gate = self._gpu_motion_gate
+        if gpu_gate is not None:
+            ordered_frames = [
+                frames_by_cam[cid][0] if cid in frames_by_cam else None for cid in self._cam_order
+            ]
+            if not any(_is_cuda_frame(fr) for fr in ordered_frames):
+                return None
+            decisions = gpu_gate.evaluate_batch(ordered_frames, ready_event=ready_event)
+            return {
+                cid
+                for cid, dec in zip(self._cam_order, decisions, strict=True)
+                if dec.should_run_detector
+            }
+
+        cpu_gate = getattr(self, "_cpu_motion_gate", None)
+        if cpu_gate is None:
             return None
-        ordered_frames = [
+        ordered = [
             frames_by_cam[cid][0] if cid in frames_by_cam else None for cid in self._cam_order
         ]
-        if not any(_is_cuda_frame(fr) for fr in ordered_frames):
+        first_valid = next((fr for fr in ordered if fr is not None), None)
+        if first_valid is None:
+            return set()
+        if _is_cuda_frame(first_valid):
             return None
-        decisions = gate.evaluate_batch(ordered_frames, ready_event=ready_event)
+        missing_idxs = [idx for idx, fr in enumerate(ordered) if fr is None]
+        if getattr(first_valid, "ndim", 0) == 2:
+            fallback_y = np.zeros_like(first_valid)
+            lumas = [
+                fr if (fr is not None and getattr(fr, "ndim", 0) == 2) else fallback_y
+                for fr in ordered
+            ]
+            decisions = cpu_gate.evaluate_batch_luma(lumas)
+        else:
+            fallback_bgr = np.zeros_like(first_valid)
+            bgrs = [fr if fr is not None else fallback_bgr for fr in ordered]
+            decisions = cpu_gate.evaluate_batch(bgrs)
+        for idx in missing_idxs:
+            cpu_gate.reset(idx)
         return {
             cid
-            for cid, dec in zip(self._cam_order, decisions, strict=True)
-            if dec.should_run_detector
+            for cid, fr, dec in zip(self._cam_order, ordered, decisions, strict=True)
+            if fr is not None and dec.should_run_detector
         }
 
     def process_batch(
@@ -1259,6 +1308,8 @@ class MultiCamEdgeOrchestrator:
         self._pending_clip_times = {}
         ready_event = self._pending_ready_event
         self._pending_ready_event = None
+        precomputed_allow = self._precomputed_motion_allow
+        self._precomputed_motion_allow = None
         if not frames_by_cam:
             return {}
         t0 = time.perf_counter()
@@ -1272,21 +1323,27 @@ class MultiCamEdgeOrchestrator:
                 cam_ids=cam_ids,
                 clip_time_by_cam=clip_time_by_cam,
                 ready_event=ready_event,
+                precomputed_allow=precomputed_allow,
                 t0=t0,
             )
 
         stride = max(1, int(self._profile.detect_stride))
-        motion_allow = self._select_motion_detect_cids(frames_by_cam, ready_event)
+        motion_allow = self._select_motion_detect_cids(
+            frames_by_cam, ready_event, precomputed_allow=precomputed_allow
+        )
         det_cam_ids: list[str] = []
         det_frames: list[Any] = []
         motion_skipped_cids: set[str] = set()
         for cid in cam_ids:
             frame_bgr, frame_idx, _ = frames_by_cam[cid]
             phase = self._cam_detect_phase.get(cid, 0) if self._stagger_detect else 0
-            if frame_bgr is not None and (int(frame_idx) + phase) % stride == 0:
-                if motion_allow is None or cid in motion_allow:
-                    det_cam_ids.append(cid)
-                    det_frames.append(frame_bgr)
+            if (int(frame_idx) + phase) % stride == 0 and (
+                frame_bgr is not None or precomputed_allow is not None
+            ):
+                if motion_allow is None or (frame_bgr is not None and cid in motion_allow):
+                    if frame_bgr is not None:
+                        det_cam_ids.append(cid)
+                        det_frames.append(frame_bgr)
                 else:
                     motion_skipped_cids.add(cid)
                     self._motion_skipped_by_cam[cid] = self._motion_skipped_by_cam.get(cid, 0) + 1
@@ -1365,10 +1422,15 @@ class MultiCamEdgeOrchestrator:
                     self._async_workers[cid].submit(cpu_fr, tracks, frame_idx=frame_idx)
                 plate_states = self._async_workers[cid].latest_states()
             elif cid in self._cascades:
-                cpu_fr = _cuda_frame_to_bgr(frame_bgr) if _is_cuda_frame(frame_bgr) else frame_bgr
-                plate_states = self._cascades[cid].process_frame(
-                    cpu_fr, tracks, frame_idx=frame_idx
-                )
+                if frame_bgr is not None:
+                    cpu_fr = (
+                        _cuda_frame_to_bgr(frame_bgr) if _is_cuda_frame(frame_bgr) else frame_bgr
+                    )
+                    plate_states = self._cascades[cid].process_frame(
+                        cpu_fr, tracks, frame_idx=frame_idx
+                    )
+                else:
+                    plate_states = dict(self._latest_plate_states.get(cid, {}))
             else:
                 plate_states = {}
             per_cam_plates[cid] = plate_states
@@ -1649,7 +1711,7 @@ class MultiCamEdgeOrchestrator:
                 else:
                     canvas: np.ndarray | None = None
                     jpg_bytes: bytes | None = None
-                    if need_grid or need_cam_jpg:
+                    if (need_grid or need_cam_jpg) and frame_bgr is not None:
                         hud_max_w = (
                             self._multi_hub.tile_wh[0] if (need_grid and not need_cam_jpg) else 1280
                         )
@@ -1765,10 +1827,13 @@ class MultiCamEdgeOrchestrator:
         cam_ids: list[str],
         clip_time_by_cam: Mapping[str, float] | None,
         ready_event: Any | None,
+        precomputed_allow: set[str] | None = None,
         t0: float,
     ) -> dict[str, tuple[AnalyticsFrameResult, TelemetrySnapshot]]:
         stride = max(1, int(self._profile.detect_stride))
-        motion_allow = self._select_motion_detect_cids(frames_by_cam, ready_event)
+        motion_allow = self._select_motion_detect_cids(
+            frames_by_cam, ready_event, precomputed_allow=precomputed_allow
+        )
         cam_indices: list[int] = []
         frame_indices: list[int] = []
         ts_ms_list: list[int] = []
@@ -1785,8 +1850,14 @@ class MultiCamEdgeOrchestrator:
             ts = int(ts_ms_raw)
             self._last_frame_idx_by_cam[cid] = max(self._last_frame_idx_by_cam.get(cid, 0), fi)
             phase = self._cam_detect_phase.get(cid, 0) if self._stagger_detect else 0
-            eligible_det = frame_bgr is not None and (fi + phase) % stride == 0
-            did_det = eligible_det and (motion_allow is None or cid in motion_allow)
+            eligible_det = (frame_bgr is not None or precomputed_allow is not None) and (
+                fi + phase
+            ) % stride == 0
+            did_det = (
+                eligible_det
+                and frame_bgr is not None
+                and (motion_allow is None or cid in motion_allow)
+            )
             if eligible_det and not did_det:
                 self._motion_skipped_by_cam[cid] = self._motion_skipped_by_cam.get(cid, 0) + 1
             cam_indices.append(self._rust_cam_index[cid])
@@ -2285,8 +2356,10 @@ def run_multicam_edge_pipeline(
     drop_oldest_ingest: bool = False,
     realtime_clock: bool = False,
     shared_nvdec: bool = False,
+    shared_cpu_ffmpeg: bool = False,
     zero_copy_nvdec: bool = False,
     use_gpu_motion_gate: bool = False,
+    use_cpu_motion_gate: bool = False,
     reid_extract_stride: int | None = None,
     stagger_detect: bool = False,
     analytics_on_detect_only: bool = False,
@@ -2298,7 +2371,11 @@ def run_multicam_edge_pipeline(
     logger: StructuredLogger | None = None,
 ) -> dict[str, Any]:
     """Execute MultiCamEdgeOrchestrator across all configured streams simultaneously."""
-    from traffic_vn.runtime.ingest import SharedNvdecMultiSource, create_video_source
+    from traffic_vn.runtime.ingest import (
+        SharedCpuMultiSource,
+        SharedNvdecMultiSource,
+        create_video_source,
+    )
 
     log = logger or get_logger("multicam_runner")
     owns_store = store is None and not disable_local_store
@@ -2354,6 +2431,19 @@ def run_multicam_edge_pipeline(
             )
             wh_by_cam = shared_src.width_by_cam
             fps_by_cam = shared_src.fps_by_cam
+        elif (
+            shared_src is None
+            and not loop_sources
+            and (shared_cpu_ffmpeg or profile.ingest_kind == "ffmpeg_cpu")
+        ):
+            shared_src = SharedCpuMultiSource(
+                [(s.camera_id, s.source_uri) for s in profile.streams],
+                target_width=int(profile.target_width or 640),
+                target_height=int(profile.target_height or 384),
+                logger=log,
+            )
+            wh_by_cam = shared_src.width_by_cam
+            fps_by_cam = shared_src.fps_by_cam
         elif shared_src is None:
             for s in profile.streams:
                 sources[s.camera_id] = create_video_source(
@@ -2402,6 +2492,7 @@ def run_multicam_edge_pipeline(
             overlay_callback=overlay_callback,
             external_mtmc_callback=external_mtmc_callback,
             use_gpu_motion_gate=use_gpu_motion_gate,
+            use_cpu_motion_gate=use_cpu_motion_gate,
             logger=log,
         )
 
@@ -2457,6 +2548,7 @@ def run_multicam_edge_pipeline(
             pace_src_fps = fps_vals[len(fps_vals) // 2] if fps_vals else 30.0
             stride_cfg = max(1, int(profile.detect_stride))
             is_zc_src = bool(getattr(shared_src, "is_cuda_zero_copy", False))
+            is_cpu_shared = isinstance(shared_src, SharedCpuMultiSource)
             skip_unused_clone = (
                 is_zc_src
                 and stride_cfg > 1
@@ -2464,6 +2556,7 @@ def run_multicam_edge_pipeline(
                 and not profile.enable_lpr
                 and not use_gpu_motion_gate
             )
+            lazy_cpu_nv12 = is_cpu_shared and not encode_hud_jpeg and not profile.enable_lpr
             cam_phases = dict(getattr(orch, "_cam_detect_phase", {})) if stagger_detect else {}
             shared_cam_ids = [s.camera_id for s in profile.streams]
 
@@ -2477,23 +2570,53 @@ def run_multicam_edge_pipeline(
                             wait_s = target_w - time.perf_counter()
                             if wait_s > 0.001 and prefetch_stop.wait(timeout=wait_s):
                                 return
-                        if skip_unused_clone:
-                            active_cids = {
-                                cid
-                                for cid in shared_cam_ids
-                                if (b_idx + cam_phases.get(cid, 0)) % stride_cfg == 0
-                            }
-                            res = shared_src.read_batch(clone_cids=active_cids)
+                        motion_allow_tick: set[str] | None = None
+                        if lazy_cpu_nv12:
+                            res_tick = shared_src.read_tick_with_clip()
+                            if res_tick is None:
+                                _put_shared(None)
+                                return
+                            tick, clip_d = res_tick
+                            if orch._cpu_motion_gate is not None:
+                                decs = orch._cpu_motion_gate.evaluate_batch_luma(tick.luma_planes())
+                                motion_allow_tick = {
+                                    cid
+                                    for cid, d in zip(shared_cam_ids, decs, strict=True)
+                                    if d.should_run_detector
+                                }
+                            active_idxs = [
+                                k
+                                for k, cid in enumerate(shared_cam_ids)
+                                if (motion_allow_tick is None or cid in motion_allow_tick)
+                                and (
+                                    stride_cfg == 1
+                                    or (b_idx + cam_phases.get(cid, 0)) % stride_cfg == 0
+                                )
+                            ]
+                            frames_d: dict[str, Any] = {cid: None for cid in shared_cam_ids}
+                            if active_idxs:
+                                active_bgrs = tick.extract_bgr(active_idxs)
+                                for pos, k in enumerate(active_idxs):
+                                    frames_d[shared_cam_ids[k]] = active_bgrs[pos]
+                            ready_ev = None
                         else:
-                            res = shared_src.read_batch()
-                        if res is None:
-                            _put_shared(None)
-                            return
-                        frames_d, clip_d = res
-                        ready_ev = getattr(shared_src, "last_ready_event", None)
+                            if skip_unused_clone:
+                                active_cids = {
+                                    cid
+                                    for cid in shared_cam_ids
+                                    if (b_idx + cam_phases.get(cid, 0)) % stride_cfg == 0
+                                }
+                                res = shared_src.read_batch(clone_cids=active_cids)
+                            else:
+                                res = shared_src.read_batch()
+                            if res is None:
+                                _put_shared(None)
+                                return
+                            frames_d, clip_d = res
+                            ready_ev = getattr(shared_src, "last_ready_event", None)
                         cur_bi = b_idx
                         b_idx += 1
-                        if not _put_shared((frames_d, clip_d, cur_bi, ready_ev)):
+                        if not _put_shared((frames_d, clip_d, cur_bi, ready_ev, motion_allow_tick)):
                             return
                 except Exception:
                     _put_shared(None)
@@ -2512,13 +2635,15 @@ def run_multicam_edge_pipeline(
                         continue
                 if _stopped() or item is None:
                     break
-                frames_dict, shared_clip_t, batch_fi, ready_ev = item
+                frames_dict, shared_clip_t, batch_fi, ready_ev, motion_allow_tick = item
                 ts_ms = (
                     round((time.perf_counter() - t_wall0) * 1000.0)
                     if realtime_clock
                     else round(frame_count * 1000.0 / pace_src_fps)
                 )
                 shared_batch = {cid: (fr, batch_fi, ts_ms) for cid, fr in frames_dict.items()}
+                if motion_allow_tick is not None and hasattr(orch, "set_motion_allow"):
+                    orch.set_motion_allow(motion_allow_tick)
                 if ready_ev is not None and hasattr(orch, "set_ready_event"):
                     orch.set_ready_event(ready_ev)
                 if hasattr(orch, "set_clip_times"):

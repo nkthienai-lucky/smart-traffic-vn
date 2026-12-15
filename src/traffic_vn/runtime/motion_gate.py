@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from cv_edge_sdk.ingest import GpuMotionGate
+from cv_edge_sdk.ingest import BatchCpuMotionGate, GpuMotionGate
 from cv_edge_sdk.ingest.motion_gate import MotionGate as SdkMotionGate
 from cv_edge_sdk.ingest.motion_gate import MotionGateConfig as SdkMotionGateConfig
 
@@ -35,7 +35,7 @@ class MotionGate:
                 min_changed_ratio=float(config.min_changed_ratio),
                 hold_frames=int(config.hold_frames),
                 max_skip_frames=int(config.max_skip_frames),
-                blur_ksize=5,
+                blur_ksize=getattr(config, "blur_ksize", None),
             )
         )
 
@@ -64,4 +64,4 @@ class MotionGate:
         )
 
 
-__all__ = ["GpuMotionGate", "MotionGate", "MotionGateDecision"]
+__all__ = ["BatchCpuMotionGate", "GpuMotionGate", "MotionGate", "MotionGateDecision"]

@@ -8,6 +8,7 @@ import subprocess
 import threading
 from collections import deque
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -15,10 +16,19 @@ from typing import Protocol
 import cv2
 import numpy as np
 from cv_edge_sdk.ingest import (
+    FFmpegCpuSource as SdkFFmpegCpuSource,
+)
+from cv_edge_sdk.ingest import (
     FFmpegNvdecSource as SdkFFmpegNvdecSource,
 )
 from cv_edge_sdk.ingest import (
     OpenCvVideoSource as SdkOpenCvVideoSource,
+)
+from cv_edge_sdk.ingest import (
+    SharedCpuBatchFrame,
+)
+from cv_edge_sdk.ingest import (
+    SharedCpuFFmpegMultiSource as SdkSharedCpuFFmpegMultiSource,
 )
 from cv_edge_sdk.ingest import (
     probe_video_stream as sdk_probe_video_stream,
@@ -332,7 +342,21 @@ class FFmpegVideoSource:
             self._fallback_src = None
 
     @staticmethod
-    def _read_exact(stream: object, n_bytes: int) -> bytes | None:
+    def _read_exact(stream: object, n_bytes: int) -> bytes | bytearray | None:
+        readinto = getattr(stream, "readinto", None)
+        if callable(readinto) and n_bytes > 0:
+            buf = bytearray(n_bytes)
+            mv = memoryview(buf)
+            offset = 0
+            while offset < n_bytes:
+                n = readinto(mv[offset:])
+                if n is None:
+                    continue
+                if not n:
+                    return None
+                offset += int(n)
+            return buf
+
         read_fn = getattr(stream, "read", None)
         if read_fn is None:
             return None
@@ -426,6 +450,80 @@ class FFmpegVideoSource:
         )
 
 
+class FFmpegCpuVideoSource:
+    """Pure-CPU FFmpeg pipe reader backed by cv_edge_sdk.ingest.FFmpegCpuSource."""
+
+    def __init__(
+        self,
+        source_uri: str | Path,
+        *,
+        target_width: int | None = None,
+        target_height: int | None = None,
+        cam_id: str = "cam0",
+        threads: int = 1,
+        max_reconnects: int = 3,
+        backoff_base_sec: float = 0.2,
+        logger: StructuredLogger | None = None,
+    ) -> None:
+        self._uri = str(source_uri)
+        self._logger = logger or get_logger("ffmpeg_cpu_ingest")
+        target_size = _resolve_target_size(self._uri, target_width, target_height)
+        self._sdk = SdkFFmpegCpuSource(
+            self._uri,
+            cam_id=cam_id,
+            target_size=target_size,
+            threads=threads,
+            output_pix_fmt="nv12",
+            sws_flags="fast_bilinear",
+            max_reconnects=max_reconnects,
+            base_backoff_sec=backoff_base_sec,
+            logger=getattr(self._logger, "sdk_logger", None),
+            registry=P2_ERROR_REGISTRY,
+        )
+        try:
+            self._sdk.open()
+        except SdkAppError as exc:
+            raise wrap_sdk_error(exc) from exc
+
+    @property
+    def width(self) -> int:
+        return self._sdk.width
+
+    @property
+    def height(self) -> int:
+        return self._sdk.height
+
+    @property
+    def fps(self) -> float:
+        return self._sdk.fps
+
+    @property
+    def active_kind(self) -> str:
+        return self._sdk.active_kind
+
+    def __enter__(self) -> FFmpegCpuVideoSource:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._sdk.close()
+
+    def __iter__(self) -> Iterator[VideoFrame]:
+        try:
+            for frame in self._sdk:
+                yield VideoFrame(
+                    frame_idx=frame.frame_idx,
+                    ts_ms=frame.ts_ms,
+                    frame_bgr=frame.frame_bgr,
+                )
+        except SdkAppError as exc:
+            raise wrap_sdk_error(exc) from exc
+        finally:
+            self.close()
+
+
 def create_video_source(
     source_uri: str | Path,
     *,
@@ -435,8 +533,8 @@ def create_video_source(
     cam_id: str = "cam0",
     cuda_scale: bool = False,
     logger: StructuredLogger | None = None,
-) -> OpenCvVideoSource | FFmpegVideoSource:
-    """Factory creating either FFmpeg NVDEC or OpenCV CPU video source."""
+) -> OpenCvVideoSource | FFmpegVideoSource | FFmpegCpuVideoSource:
+    """Factory creating FFmpeg NVDEC, FFmpeg CPU, or OpenCV CPU video source."""
     if ingest_kind == "nvdec":
         return FFmpegVideoSource(
             source_uri,
@@ -445,6 +543,14 @@ def create_video_source(
             cam_id=cam_id,
             use_nvdec=True,
             cuda_scale=cuda_scale,
+            logger=logger,
+        )
+    if ingest_kind == "ffmpeg_cpu":
+        return FFmpegCpuVideoSource(
+            source_uri,
+            target_width=target_width,
+            target_height=target_height,
+            cam_id=cam_id,
             logger=logger,
         )
     return OpenCvVideoSource(
@@ -673,3 +779,121 @@ class SharedNvdecMultiSource:
                         proc.kill()
                     with contextlib.suppress(Exception):
                         proc.wait(timeout=1.0)
+
+
+class SharedCpuMultiSource:
+    """Decode N streams via ONE stacked FFmpeg CPU pipe backed by cv-edge-sdk."""
+
+    def __init__(
+        self,
+        streams: Sequence[tuple[str, str | Path]],
+        *,
+        target_width: int = 640,
+        target_height: int = 384,
+        threads_per_input: int = 1,
+        ffmpeg_bin: str = "ffmpeg",
+        skip_frame_noref: bool = False,
+        logger: StructuredLogger | None = None,
+    ) -> None:
+        if not streams:
+            raise ValueError("SharedCpuMultiSource requires at least 1 stream")
+        self._logger = logger or get_logger("ffmpeg_cpu_multi_ingest")
+        self._cam_ids = [str(cid) for cid, _ in streams]
+        self._uris = [str(uri) for _, uri in streams]
+        self._n = len(self._cam_ids)
+        w = max(64, int(target_width) & ~1)
+        h = max(48, int(target_height) & ~1)
+        self._sdk = SdkSharedCpuFFmpegMultiSource(
+            self._uris,
+            target_size=(w, h),
+            ffmpeg_bin=ffmpeg_bin,
+            threads_per_input=threads_per_input,
+            output_pix_fmt="nv12",
+            sws_flags="fast_bilinear",
+            skip_frame_noref=skip_frame_noref,
+            logger=getattr(self._logger, "sdk_logger", None),
+            registry=P2_ERROR_REGISTRY,
+        )
+        try:
+            self._sdk.open()
+        except SdkAppError as exc:
+            raise wrap_sdk_error(exc) from exc
+
+        self._width = self._sdk.width
+        self._height = self._sdk.height
+        self._fps_by_cam: dict[str, float] = {}
+        self._dur_by_cam: dict[str, float] = {}
+        is_live = any(_is_live_stream(u) for u in self._uris)
+
+        def _probe_meta(uri: str) -> tuple[float, float]:
+            cap = cv2.VideoCapture(uri)
+            try:
+                if cap.isOpened():
+                    p_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                    fps = p_fps if 1.0 <= p_fps <= 120.0 else 30.0
+                    dur = 0.0
+                    if not is_live:
+                        p_cnt = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+                        if p_cnt > 1.0 and fps > 0.0:
+                            dur = p_cnt / fps
+                    return fps, dur
+            finally:
+                cap.release()
+            return float(self._sdk.fps), 0.0
+
+        try:
+            with ThreadPoolExecutor(max_workers=min(8, self._n)) as pool:
+                for cid, (fps, dur) in zip(
+                    self._cam_ids, pool.map(_probe_meta, self._uris), strict=True
+                ):
+                    self._fps_by_cam[cid] = fps
+                    self._dur_by_cam[cid] = dur
+        except Exception:
+            self._sdk.close()
+            raise
+
+        self._batch_idx = 0
+        self._bgr_scratch = [
+            np.empty((self._height, self._width, 3), dtype=np.uint8) for _ in range(self._n)
+        ]
+
+    @property
+    def cam_ids(self) -> list[str]:
+        return list(self._cam_ids)
+
+    @property
+    def width_by_cam(self) -> dict[str, tuple[int, int]]:
+        return {cid: (self._width, self._height) for cid in self._cam_ids}
+
+    @property
+    def fps_by_cam(self) -> dict[str, float]:
+        return dict(self._fps_by_cam)
+
+    def read_tick_with_clip(self) -> tuple[SharedCpuBatchFrame, dict[str, float]] | None:
+        """Read zero-copy stacked NV12 tick with per-camera clip timestamps."""
+        tick = self._sdk.read_tick()
+        if tick is None:
+            return None
+        idx = self._batch_idx
+        self._batch_idx += 1
+        clip_t: dict[str, float] = {}
+        for cid in self._cam_ids:
+            fps = max(1.0, self._fps_by_cam[cid])
+            t_raw = float(idx) / fps
+            dur = self._dur_by_cam[cid]
+            clip_t[cid] = (t_raw % dur) if dur > 1e-3 else t_raw
+        return tick, clip_t
+
+    def read_batch(self) -> tuple[dict[str, np.ndarray], dict[str, float]] | None:
+        """Read synchronized BGR batch `(frames_by_cam, clip_t_by_cam)`."""
+        res = self.read_tick_with_clip()
+        if res is None:
+            return None
+        tick, clip_t = res
+        bgrs = tick.extract_bgr(out_buffers=self._bgr_scratch)
+        frames = {cid: bgrs[i].copy() for i, cid in enumerate(self._cam_ids)}
+        return frames, clip_t
+
+    def close(self) -> None:
+        """Close the stacked FFmpeg CPU pipeline."""
+        self._sdk.close()
