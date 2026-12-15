@@ -188,51 +188,90 @@ class NanoReIDEmbedder:
         raw = self._runner.infer(tensor)
         return _l2_normalize_rows(raw)
 
+    def _prepare_cuda_crops_input(self, crops_rgb_cuda: Any, torch_mod: Any) -> Any:
+        dev = crops_rgb_cuda.device
+        cached = self._gpu_norm_cache.get(dev)
+        if cached is None:
+            mean_t = torch_mod.tensor(
+                [0.485, 0.456, 0.406], dtype=torch_mod.float32, device=dev
+            ).view(1, 3, 1, 1)
+            std_t = torch_mod.tensor(
+                [0.229, 0.224, 0.225], dtype=torch_mod.float32, device=dev
+            ).view(1, 3, 1, 1)
+            cached = (mean_t, std_t)
+            self._gpu_norm_cache[dev] = cached
+        mean_t, std_t = cached
+        target_dtype = getattr(self._runner, "_input_dtype", torch_mod.float32)
+        norm_t = ((crops_rgb_cuda.to(dtype=torch_mod.float32) / 255.0) - mean_t) / std_t
+        if norm_t.dtype != target_dtype:
+            norm_t = norm_t.to(dtype=target_dtype)
+        return norm_t
+
+    def _run_cuda_crops_chunks(
+        self,
+        norm_t: Any,
+        infer_fn: Any,
+        torch_mod: Any,
+        *,
+        on_gpu: bool,
+    ) -> Any:
+        m = int(norm_t.shape[0])
+        static_bs = self._runner.input_shape[0]
+        step = int(static_bs) if (static_bs is not None and static_bs > 0) else self._max_batch_size
+
+        def _norm_gpu(raw_t: Any) -> Any:
+            raw_f32 = raw_t.to(dtype=torch_mod.float32)
+            if int(raw_f32.ndim) == 1:
+                raw_f32 = raw_f32.unsqueeze(0)
+            norms = raw_f32.norm(p=2, dim=1, keepdim=True)
+            safe_norms = torch_mod.where(norms > 1e-12, norms, torch_mod.ones_like(norms))
+            return raw_f32 / safe_norms
+
+        if m <= step and (static_bs is None or static_bs <= 0 or m == static_bs):
+            raw = infer_fn(norm_t.contiguous())
+            return _norm_gpu(raw) if on_gpu else _l2_normalize_rows(raw)
+
+        outs: list[Any] = []
+        for i in range(0, m, step):
+            chunk = norm_t[i : i + step].contiguous()
+            cur_n = int(chunk.shape[0])
+            if static_bs is not None and static_bs > 0 and cur_n < static_bs:
+                pad = chunk[-1:].expand(static_bs - cur_n, -1, -1, -1)
+                chunk = torch_mod.cat([chunk, pad], dim=0).contiguous()
+                raw = infer_fn(chunk)[:cur_n]
+            else:
+                raw = infer_fn(chunk)
+            outs.append(_norm_gpu(raw) if on_gpu else _l2_normalize_rows(raw))
+        return torch_mod.cat(outs, dim=0) if on_gpu else np.vstack(outs)
+
     def predict_batch_cuda_crops(self, crops_rgb_cuda: Any) -> np.ndarray:
         """Compute L2-normalized `(M, emb_dim)` embeddings from CUDA `[0..255]` RGB NCHW."""
         cuda_infer_fn = getattr(self._runner, "infer_cuda_tensor", None)
         if not callable(cuda_infer_fn):
             raise RuntimeError("TensorRunner lacks infer_cuda_tensor")
         torch = importlib.import_module("torch")
+        if int(crops_rgb_cuda.shape[0]) == 0:
+            return np.empty((0, self._emb_dim), dtype=np.float32)
+        norm_t = self._prepare_cuda_crops_input(crops_rgb_cuda, torch)
+        return np.asarray(
+            self._run_cuda_crops_chunks(norm_t, cuda_infer_fn, torch, on_gpu=False),
+            dtype=np.float32,
+        )
+
+    def predict_batch_cuda_crops_gpu(self, crops_rgb_cuda: Any) -> Any:
+        """Compute GPU-resident L2-normalized `(M, emb_dim)` float32 tensor without host sync."""
+        torch = importlib.import_module("torch")
         m = int(crops_rgb_cuda.shape[0])
         if m == 0:
-            return np.empty((0, self._emb_dim), dtype=np.float32)
-
-        dev = crops_rgb_cuda.device
-        cached = self._gpu_norm_cache.get(dev)
-        if cached is None:
-            mean_t = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32, device=dev).view(
-                1, 3, 1, 1
+            return torch.empty(
+                (0, self._emb_dim), dtype=torch.float32, device=crops_rgb_cuda.device
             )
-            std_t = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32, device=dev).view(
-                1, 3, 1, 1
-            )
-            cached = (mean_t, std_t)
-            self._gpu_norm_cache[dev] = cached
-        mean_t, std_t = cached
-        target_dtype = getattr(self._runner, "_input_dtype", torch.float32)
-        norm_t = ((crops_rgb_cuda.to(dtype=torch.float32) / 255.0) - mean_t) / std_t
-        if norm_t.dtype != target_dtype:
-            norm_t = norm_t.to(dtype=target_dtype)
-
-        static_bs = self._runner.input_shape[0]
-        step = int(static_bs) if (static_bs is not None and static_bs > 0) else self._max_batch_size
-        if m <= step and (static_bs is None or static_bs <= 0 or m == static_bs):
-            raw = cuda_infer_fn(norm_t.contiguous())
-            return _l2_normalize_rows(raw)
-
-        outs: list[np.ndarray] = []
-        for i in range(0, m, step):
-            chunk = norm_t[i : i + step].contiguous()
-            cur_n = int(chunk.shape[0])
-            if static_bs is not None and static_bs > 0 and cur_n < static_bs:
-                pad = chunk[-1:].expand(static_bs - cur_n, -1, -1, -1)
-                chunk = torch.cat([chunk, pad], dim=0).contiguous()
-                raw = cuda_infer_fn(chunk)[:cur_n]
-            else:
-                raw = cuda_infer_fn(chunk)
-            outs.append(_l2_normalize_rows(raw))
-        return np.vstack(outs)
+        cuda_infer_gpu_fn = getattr(self._runner, "infer_cuda_tensor_gpu", None)
+        if callable(cuda_infer_gpu_fn):
+            norm_t = self._prepare_cuda_crops_input(crops_rgb_cuda, torch)
+            return self._run_cuda_crops_chunks(norm_t, cuda_infer_gpu_fn, torch, on_gpu=True)
+        cpu_embs = self.predict_batch_cuda_crops(crops_rgb_cuda)
+        return torch.from_numpy(cpu_embs).to(device=crops_rgb_cuda.device, dtype=torch.float32)
 
     def predict(self, crop_bgr: np.ndarray) -> np.ndarray:
         """Compute single `(emb_dim,)` L2-normalized embedding."""

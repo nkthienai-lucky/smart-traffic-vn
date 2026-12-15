@@ -10,9 +10,10 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from cv_edge_sdk.observability.errors import AppError as SdkAppError
 from cv_edge_sdk.runtime import SQLiteWalConnection
 
-from traffic_vn.errors import AppError, ErrorCode
+from traffic_vn.errors import AppError, ErrorCode, wrap_sdk_error
 from traffic_vn.schemas import (
     FlowCountEvent,
     GlobalTrackLink,
@@ -172,6 +173,10 @@ class SQLiteEventStore:
             busy_timeout_ms=5000,
             synchronous="NORMAL",
             foreign_keys=False,
+            temp_store="MEMORY",
+            mmap_size_bytes=67_108_864,
+            cache_size_kib=16_384,
+            wal_autocheckpoint=1000,
             row_factory=sqlite3.Row,
         )
         self._lock = self._db.lock
@@ -222,6 +227,17 @@ class SQLiteEventStore:
             self._ensure_open()
             row = self._read_conn.execute("PRAGMA journal_mode;").fetchone()
             return str(row[0]) if row else "unknown"
+
+    def checkpoint(
+        self, mode: Literal["PASSIVE", "FULL", "RESTART", "TRUNCATE"] = "PASSIVE"
+    ) -> tuple[int, int, int]:
+        """Trigger a SQLite WAL checkpoint returning (busy, log_frames, checkpointed)."""
+        with self._lock:
+            self._ensure_open()
+            try:
+                return self._db.checkpoint(mode)
+            except SdkAppError as exc:
+                raise wrap_sdk_error(exc) from exc
 
     def record_flow_events(self, events: Sequence[FlowCountEvent]) -> None:
         """Persist new directional line-crossing events idempotently."""
