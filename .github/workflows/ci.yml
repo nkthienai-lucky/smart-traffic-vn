@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CV_EDGE_SDK_REF: 1b2463cef0cb6fc1dc8e4c85d5df2aaf67187752
+  CV_EDGE_SDK_REF: 7bb4607e911b6bf6ec5c329088cae35a4b46d8b6
 
 jobs:
   verify:
