@@ -333,3 +333,12 @@
 
 - **Kiểm chứng Live Dashboard (`4×8` ShardedLiveCoordinator):** `/health` `200 OK` (`db_mode=wal`, `confirmed_plates=0`), `/ws/live` đạt `30.3 Hz` (`34.10 KB/msg`, `32` cams, `803` tracks, `195` stamped `G-...` IDs), live `nvidia-smi` `3,026 MiB` VRAM, SQLite `global_tracks=959`, `tracklet_links=2107`, `cross_cam_G_ids=479`.
 
+### 2.28. `cv-edge-sdk v0.3.0` GPU Zero-Copy Retrofit, Đóng Issue #30 & `MediaMTX` RTSP Live Soak
+
+- **SDK Extraction (`cv-edge-sdk v0.3.0`, tag `v0.3.0` / `113ca68`):** Di trú toàn bộ `nv12_triton` (`cv_edge_sdk.inference.nv12_triton`), `ZeroCopyNvdecMultiSource` (`cv_edge_sdk.ingest.nvdec_zero_copy` — fix per-cam EOS cho Issue #30), `extract_reid_batch_gpu` (`cv_edge_sdk.reid.gpu_zero_copy`), và CUDA Graphs / zero-copy TRT vào [cv-edge-sdk](https://github.com/nkthienai-lucky/cv-edge-sdk/releases/tag/v0.3.0); rút [nv12_triton.py](./src/traffic_vn/runtime/nv12_triton.py), [nvdec_zero_copy.py](./src/traffic_vn/runtime/nvdec_zero_copy.py) và [gpu_zero_copy.py](./src/traffic_vn/reid/gpu_zero_copy.py) về thin SDK re-exports, bổ sung `TrackState.hits` (`rows_to_track_states` / overlay parity cho Issue #30), và sửa `build_shared_nvdec_command` dùng `-rtsp_transport tcp` (không dùng `-stream_loop -1`) cho luồng `rtsp://`.
+- **MediaMTX RTSP TCP Live Soak `60s` (`eval/bench_rtsp_mediamtx_soak.py` -> [rtsp_mediamtx_soak_rtx5060.json](./eval/results/rtsp_mediamtx_soak_rtx5060.json)):** Phát `8` luồng RTSP TCP thật (`rtsp://127.0.0.1:8554/cam_01..08`, `-re -stream_loop -1 -c copy`) qua `MediaMTX v1.11.3`, xử lý song song qua `ShardedLiveCoordinator` (`2×4` shards, `ingest_kind=nvdec`, `trt_fp16`, `enable_reid_mtmc=true`, `enable_lpr=false`) trong `60.0s` (`warmup=12.0s`, `25` steady samples):
+  - **Throughput & Độ trễ:** **`230.5` agg FPS** (`28.81 FPS/cam`), `p95 = 36.8 ms`, trung bình **`188.4`** active tracks đồng thời.
+  - **Ổn định bộ nhớ & kết nối:** `peak_vram = 1,375.0 MiB` (`early=1,375.0 -> late=1,375.0`, **`vram_drift = 0.0 MiB`**), `peak_rss = 3,078.84 MiB`, `publisher_exits_unexpected = 0`.
+  - **SQLite WAL Persistence:** `telemetry_snapshots=49`, `flow_events=125`, `violations=9`, `confirmed_plates=0`, `global_tracks=560`, `tracklet_links=902`, `plate_anomalies=0`.
+
+

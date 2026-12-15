@@ -1016,3 +1016,91 @@ def test_trt_tensor_runner_lock_shape_check_fp16_oom_and_close(
         assert exc_closed.value.code == ErrorCode.CV_MODEL_002
     finally:
         sys.modules.pop("traffic_vn.runtime.trt_backend", None)
+
+
+def test_track_state_hits_overlay_parity(tmp_path: Path) -> None:
+    """Verify Issue #30 Part 2: overlay callback treats raw_opt and tracks_opt hits identically."""
+    from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
+    from traffic_vn.runtime.multicam import MultiCamEdgeOrchestrator
+    from traffic_vn.schemas import TrackState
+    from traffic_vn.tracking.perspective_tracker import PerspectiveCBIoUTracker
+
+    rows = [
+        (7, (10.0, 20.0, 50.0, 60.0), 0.9, 1, 12, 0, 4),
+        (8, (15.0, 25.0, 55.0, 65.0), 0.25, 0, 5, 0, 1),  # age=5>=2, hits=1<2, conf=0.25<0.30
+    ]
+    states = PerspectiveCBIoUTracker.rows_to_track_states(rows, frame_idx=10, ts_ms=333)
+    assert len(states) == 2
+    assert states[0].age_frames == 12 and states[0].hits == 4
+    assert states[1].age_frames == 5 and states[1].hits == 1
+
+    legacy_rows = [(8, (15.0, 25.0, 55.0, 65.0), 0.8, 0, 5, 0)]
+    legacy_states = PerspectiveCBIoUTracker.rows_to_track_states(
+        legacy_rows, frame_idx=10, ts_ms=333
+    )
+    assert legacy_states[0].hits is None
+
+    # Exercise MultiCamEdgeOrchestrator overlay filter on raw_opt vs tracks_opt with same track:
+    det = OnnxNanoDetector(runner=_ToggleCarDetRunner(), imgsz=(480, 832), class_mode="canonical")
+    ov_captured: list[dict[str, Any]] = []
+    prof = MultiCamProfileConfig(
+        profile_name="hits_parity",
+        backend="onnx_cpu",
+        ingest_kind="opencv",
+        detect_stride=2,
+        enable_lpr=False,
+        enable_reid_mtmc=False,
+        vehicle_model_path="v.onnx",
+        lpd_model_path="l.onnx",
+        ocr_model_path="o.onnx",
+        reid_model_path="r.onnx",
+        db_path=str(tmp_path / "p.db"),
+        streams=[
+            CameraStreamSpec(camera_id="cam_a", source_uri="a.mp4", camera_config_path=_CAM_A_YAML)
+        ],
+    )
+    orch = MultiCamEdgeOrchestrator(
+        prof,
+        frame_wh_by_cam={"cam_a": (1280, 720)},
+        fps_by_cam={"cam_a": 30.0},
+        detector=det,
+        encode_hud_jpeg=False,
+        async_hud=False,
+        analytics_on_detect_only=True,
+        use_rust_multicam_engine=False,
+        overlay_callback=ov_captured.append,
+    )
+    try:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        # Frame 0 (tracks_opt): track 7 kept, track 8 filtered (hits=1 < 2, conf=0.25)
+        orch._trackers["cam_a"].update = lambda *a, **kw: states  # type: ignore[method-assign]
+        orch.process_batch({"cam_a": (frame, 0, 0)})
+        tracks_kept = [t[0] for t in ov_captured[-1]["cameras"]["cam_a"]["tracks"]]
+        assert tracks_kept == [7]
+
+        # Frame 1 (detect=False -> raw_opt): exact same filtering parity on predict_only_raw
+        orch._trackers["cam_a"].predict_only_raw = lambda *a, **kw: rows  # type: ignore[method-assign]
+        orch.process_batch({"cam_a": (frame, 1, 33)})
+        raw_kept = [t[0] for t in ov_captured[-1]["cameras"]["cam_a"]["tracks"]]
+        assert raw_kept == [7] == tracks_kept
+
+        # Frame 2 (detect=True, legacy TrackState hits=None): falls back to age_frames=5 >= 2
+        legacy_fallback = [
+            TrackState(
+                track_id=8,
+                frame_idx=2,
+                ts_ms=66,
+                xyxy=(15.0, 25.0, 55.0, 65.0),
+                conf=0.25,
+                class_id=0,
+                age_frames=5,
+                time_since_update=0,
+                hits=None,
+            )
+        ]
+        orch._trackers["cam_a"].update = lambda *a, **kw: legacy_fallback  # type: ignore[method-assign]
+        orch.process_batch({"cam_a": (frame, 2, 66)})
+        fallback_kept = [t[0] for t in ov_captured[-1]["cameras"]["cam_a"]["tracks"]]
+        assert fallback_kept == [8]
+    finally:
+        orch.close()

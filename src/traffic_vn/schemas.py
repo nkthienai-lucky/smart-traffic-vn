@@ -77,6 +77,7 @@ class TrackState(_StrictModel):
     class_id: CanonicalClassId
     age_frames: NonNegativeInt
     time_since_update: NonNegativeInt
+    hits: NonNegativeInt | None = None
 
     @model_validator(mode="after")
     def _check_geometry(self) -> TrackState:

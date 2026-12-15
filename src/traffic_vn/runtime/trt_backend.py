@@ -805,7 +805,7 @@ class TrtTensorRunner:
                     if ready_event is not None:
                         self._stream.wait_event(ready_event)
                     if nv12_tensors and not all_nv12:
-                        from traffic_vn.runtime.nv12_triton import nv12_to_rgb_chw
+                        from cv_edge_sdk.inference.nv12_triton import nv12_to_rgb_chw
 
                         chw_tensors = [
                             nv12_to_rgb_chw(t, scale=1.0, dtype=torch.uint8)
@@ -853,7 +853,7 @@ class TrtTensorRunner:
                             else:
                                 in_buf, out_buf = buf_pair
                         if all_nv12:
-                            from traffic_vn.runtime.nv12_triton import nv12_batch_to_rgb_scaled
+                            from cv_edge_sdk.inference.nv12_triton import nv12_batch_to_rgb_scaled
 
                             nv12_batch_to_rgb_scaled(nv12_tensors, in_buf, scale=1.0 / 255.0)
                         else:
@@ -863,7 +863,7 @@ class TrtTensorRunner:
                         trt_in = in_buf
                     else:
                         if all_nv12:
-                            from traffic_vn.runtime.nv12_triton import nv12_to_rgb_chw
+                            from cv_edge_sdk.inference.nv12_triton import nv12_to_rgb_chw
 
                             chw_tensors = [
                                 nv12_to_rgb_chw(t, scale=1.0, dtype=self._input_dtype)
@@ -916,7 +916,7 @@ class TrtTensorRunner:
                             for b_i, (t_chw, (oh, ow), (_, nw, nh, left, top)) in enumerate(
                                 zip(chw_tensors, hw_list, metas, strict=True)
                             ):
-                                tf = t_chw.to(dtype=self._input_dtype).mul_(1.0 / 255.0)
+                                tf = t_chw.to(dtype=self._input_dtype) * (1.0 / 255.0)
                                 if (oh, ow) != (nh, nw):
                                     import torch.nn.functional as F
 

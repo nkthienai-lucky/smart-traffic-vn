@@ -126,6 +126,7 @@ class _ReidBatchJob:
     per_cam_analytics: dict[str, AnalyticsFrameResult]
     did_detect_by_cam: dict[str, bool]
     batch_num: int
+    ready_event: Any | None = None
 
 
 class _LockedTensorRunner:
@@ -919,6 +920,7 @@ class MultiCamEdgeOrchestrator:
         did_detect_by_cam: Mapping[str, bool],
         *,
         batch_num: int,
+        ready_event: Any | None = None,
     ) -> None:
         """Update per-track observations, run batched Re-ID embeddings, and sync MTMC."""
         reid_crop_jobs: list[tuple[str, int, np.ndarray, float, tuple[float, float]]] = []
@@ -1074,6 +1076,7 @@ class MultiCamEdgeOrchestrator:
                 ts_ms_by_cam=gpu_ts_by_cam,
                 input_hw=self._profile.reid.input_hw,
                 max_crops=self._max_reid_crops,
+                ready_event=ready_event,
             )
             for cid, cand, emb, attr in gpu_results:
                 self._poolers[cid].add_observation_fast(
@@ -1181,6 +1184,7 @@ class MultiCamEdgeOrchestrator:
                     job.per_cam_analytics,
                     job.did_detect_by_cam,
                     batch_num=job.batch_num,
+                    ready_event=job.ready_event,
                 )
             except Exception as exc:
                 self._logger.warning("ReID worker error", context={"error": str(exc)})
@@ -1401,6 +1405,7 @@ class MultiCamEdgeOrchestrator:
                     per_cam_analytics={c: per_cam_analytics[c] for c in per_cam_tracks},
                     did_detect_by_cam=dict(did_detect_by_cam),
                     batch_num=batch_num,
+                    ready_event=ready_event,
                 )
                 with self._reid_lock:
                     self._pending_reid_job = reid_job
@@ -1413,6 +1418,7 @@ class MultiCamEdgeOrchestrator:
                 per_cam_analytics,
                 did_detect_by_cam,
                 batch_num=batch_num,
+                ready_event=ready_event,
             )
 
         now_wall = time.perf_counter()
@@ -1446,7 +1452,10 @@ class MultiCamEdgeOrchestrator:
                 ov_tracks: list[list[Any]] = []
                 cam_kin = self._prev_track_kinematics.setdefault(cid, {})
                 if raw_opt is not None and tracks_opt is None:
-                    iter_items: Any = ((r[0], r[3], r[1], r[5], r[2], r[6]) for r in raw_opt)
+                    iter_items: Any = (
+                        (r[0], r[3], r[1], r[5], r[2], (r[6] if len(r) > 6 else r[4]))
+                        for r in raw_opt
+                    )
                 else:
                     iter_items = (
                         (
@@ -1455,7 +1464,7 @@ class MultiCamEdgeOrchestrator:
                             tr.xyxy,
                             tr.time_since_update,
                             tr.conf,
-                            tr.age_frames,
+                            (tr.hits if tr.hits is not None else tr.age_frames),
                         )
                         for tr in (tracks_opt or ())
                     )
@@ -1935,6 +1944,7 @@ class MultiCamEdgeOrchestrator:
                     per_cam_analytics={c: per_cam_analytics[c] for c in per_cam_tracks},
                     did_detect_by_cam=dict(did_detect_by_cam),
                     batch_num=batch_num,
+                    ready_event=ready_event,
                 )
                 with self._reid_lock:
                     self._pending_reid_job = reid_job
@@ -1947,6 +1957,7 @@ class MultiCamEdgeOrchestrator:
                     per_cam_analytics,
                     did_detect_by_cam,
                     batch_num=batch_num,
+                    ready_event=ready_event,
                 )
 
         now_wall = time.perf_counter()
@@ -2198,7 +2209,7 @@ def run_multicam_edge_pipeline(
                         target_width=int(profile.target_width or 832),
                         target_height=int(profile.target_height or 480),
                         loop_sources=loop_sources,
-                        logger=log,
+                        logger=getattr(log, "sdk_logger", None),
                     )
                     wh_by_cam = shared_src.width_by_cam
                     fps_by_cam = shared_src.fps_by_cam
