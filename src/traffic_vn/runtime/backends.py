@@ -9,13 +9,19 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import cv2
 import numpy as np
 import yaml
-from cv_edge_sdk.inference.openvino import _get_ov_core as _sdk_get_ov_core
+from cv_edge_sdk.inference.openvino import (
+    OpenVinoTensorRunner as _SdkOpenVinoTensorRunner,
+)
+from cv_edge_sdk.inference.openvino import (
+    _get_ov_core as _sdk_get_ov_core,
+)
 from cv_edge_sdk.inference.runner import (
     normalize_tensor_shape as normalize_tensor_shape,
 )
 from cv_edge_sdk.inference.runner import (
     read_sidecar_meta,
 )
+from cv_edge_sdk.observability.errors import AppError as _SdkAppError
 from pydantic import ValidationError
 
 from traffic_vn.detectors.budget import check_nano_budget, count_onnx_params
@@ -24,7 +30,26 @@ from traffic_vn.schemas import EdgeProfileConfig, EdgeRuntimeBackend
 
 _TRT_BACKENDS = frozenset({"trt_fp16", "trt_fp32", "trt_int8"})
 OvInferencePrecision = Literal["f32", "bf16", "f16"]
+OvPerformanceHint = Literal["LATENCY", "THROUGHPUT"]
 _VALID_OV_PRECISIONS: tuple[str, ...] = ("f32", "bf16", "f16")
+
+
+def _convert_sdk_error(
+    exc: _SdkAppError, *, default_code: ErrorCode = ErrorCode.CV_MODEL_002
+) -> AppError:
+    """Map an SDK AppError to smart-traffic-vn's ErrorCode-typed AppError."""
+    code_map = {
+        "CV_MODEL_001": ErrorCode.CV_MODEL_001,
+        "CV_MODEL_002": ErrorCode.CV_MODEL_002,
+        "CV_MODEL_005": ErrorCode.CV_MODEL_005,
+    }
+    raw_code = exc.code.value if hasattr(exc.code, "value") else str(exc.code)
+    msg = str(getattr(exc, "message", str(exc)))
+    return AppError(
+        code_map.get(str(raw_code), default_code),
+        msg,
+        details=dict(exc.details) if isinstance(exc.details, dict) else None,
+    )
 
 
 def _get_ov_core() -> Any:
@@ -98,6 +123,8 @@ class OnnxTensorRunner:
         *,
         providers: Sequence[str] | None = None,
         hard_cap: int = 3_000_000,
+        intra_op_num_threads: int | None = None,
+        inter_op_num_threads: int | None = None,
     ) -> None:
         from traffic_vn.detectors.onnx_adapter import create_onnx_session
 
@@ -111,7 +138,12 @@ class OnnxTensorRunner:
         self._param_count = count_onnx_params(path)
         check_nano_budget(self._param_count, path, hard_cap=hard_cap)
 
-        self._session = create_onnx_session(path, providers=providers)
+        self._session = create_onnx_session(
+            path,
+            providers=providers,
+            intra_op_num_threads=intra_op_num_threads,
+            inter_op_num_threads=inter_op_num_threads,
+        )
         self._active_provider = self._session.get_providers()[0]
         inp = self._session.get_inputs()[0]
         out = self._session.get_outputs()[0]
@@ -158,7 +190,7 @@ class OnnxTensorRunner:
 
 
 class OpenVinoTensorRunner:
-    """TensorRunner backed by OpenVINO Runtime (supports .xml IR or .onnx on CPU/NPU)."""
+    """TensorRunner delegating to `cv_edge_sdk.inference.openvino.OpenVinoTensorRunner`."""
 
     def __init__(
         self,
@@ -167,13 +199,13 @@ class OpenVinoTensorRunner:
         device_name: str = "CPU",
         hard_cap: int = 3_000_000,
         inference_precision: OvInferencePrecision | None = None,
+        performance_hint: OvPerformanceHint | None = "THROUGHPUT",
+        num_streams: int | str | None = None,
+        num_threads: int | None = None,
+        enable_hyper_threading: bool | None = None,
+        lazy_base_compile: bool = True,
     ) -> None:
-        """Compile `model_path` on `device_name`.
-
-        `inference_precision` maps to OpenVINO's `INFERENCE_PRECISION_HINT`. When None, the
-        plugin default applies: bf16 on x86 CPUs with AVX512-BF16/AMX, f16 on ARM, f32
-        elsewhere. Pass "f32" where parity with an fp32 reference is required.
-        """
+        """Compile or configure OpenVINO model on `device_name` via cv-edge-sdk."""
         if inference_precision is not None and inference_precision not in _VALID_OV_PRECISIONS:
             raise AppError(
                 ErrorCode.CV_MODEL_001,
@@ -182,69 +214,67 @@ class OpenVinoTensorRunner:
                 details={"inference_precision": inference_precision},
             )
         path = Path(model_path)
-        self._precision_cfg: dict[str, str] = (
-            {"INFERENCE_PRECISION_HINT": inference_precision}
-            if inference_precision is not None
-            else {}
-        )
-        if not path.is_file():
-            raise AppError(
-                ErrorCode.CV_MODEL_001,
-                f"OpenVINO model not found: {path}",
-                details={"model_path": str(path)},
-            )
-        if path.suffix.lower() == ".onnx":
-            self._param_count: int | None = count_onnx_params(path)
-            check_nano_budget(self._param_count, path, hard_cap=hard_cap)
-        else:
-            self._param_count = _read_meta_param_count(path)
-            if self._param_count is not None and self._param_count > hard_cap:
-                raise AppError(
-                    ErrorCode.CV_MODEL_005,
-                    f"OpenVINO model {path} params {self._param_count} exceed {hard_cap}",
-                )
-
+        self._model_path = path
+        self._device_name = device_name
+        cache_dir = Path("models/openvino/.ov_cache").resolve()
         try:
-            core = _get_ov_core()
-            model = core.read_model(str(path))
-            try:
-                compiled = core.compile_model(
-                    model, device_name, {"PERFORMANCE_HINT": "LATENCY", **self._precision_cfg}
-                )
-            except Exception:
-                compiled = core.compile_model(model, device_name, self._precision_cfg)
+            self._sdk = _SdkOpenVinoTensorRunner(
+                path,
+                device=device_name,
+                param_cap=hard_cap,
+                max_onnx_mb=12.5,
+                cache_dir=cache_dir,
+                inference_precision=inference_precision,
+                performance_hint=performance_hint,
+                num_streams=num_streams,
+                num_threads=num_threads,
+                enable_hyper_threading=enable_hyper_threading,
+                lazy_base_compile=lazy_base_compile,
+            )
+        except _SdkAppError as exc:
+            raise _convert_sdk_error(exc, default_code=ErrorCode.CV_MODEL_001) from exc
         except Exception as exc:
             raise AppError(
                 ErrorCode.CV_MODEL_001,
-                f"Failed to compile OpenVINO model {path} on {device_name}: {exc}",
+                f"Failed to configure OpenVINO model {path} on {device_name}: {exc}",
                 details={"model_path": str(path), "device": device_name},
             ) from exc
-
-        self._model_path = path
-        self._device_name = device_name
-        self._compiled = compiled
-        self._request = compiled.create_infer_request()
-        self._bgr_request: Any | None = None
-        self._bgr_canvas: np.ndarray | None = None
-        self._bgr_key: tuple[int, ...] | None = None
-
-        in_port = compiled.input(0)
-        out_port = compiled.output(0)
-        self._input_name = str(in_port.get_any_name())
-        self._output_name = str(out_port.get_any_name())
-        self._input_shape = self._ov_partial_to_tuple(in_port.get_partial_shape())
-        self._output_shape = self._ov_partial_to_tuple(out_port.get_partial_shape())
+        sdk_model = getattr(self._sdk, "_model", None)
+        if sdk_model is not None:
+            in_ps = sdk_model.inputs[0].partial_shape
+            out_ps = sdk_model.outputs[0].partial_shape
+            self._cached_input_shape: tuple[int | None, ...] = self._ov_partial_to_tuple(in_ps)
+            self._cached_output_shape: tuple[int | None, ...] = self._ov_partial_to_tuple(out_ps)
+        else:
+            self._cached_input_shape = tuple(self._sdk.input_shape)
+            self._cached_output_shape = tuple(self._sdk.output_shape)
 
     @staticmethod
     def _ov_partial_to_tuple(pshape: Any) -> tuple[int | None, ...]:
         dims: list[int | None] = []
         for dim in pshape:
-            if dim.is_static:
+            if getattr(dim, "is_static", False):
                 val = int(dim.get_length())
                 dims.append(val if val > 0 else None)
+            elif isinstance(dim, int) and not isinstance(dim, bool):
+                dims.append(dim if dim > 0 else None)
             else:
                 dims.append(None)
         return tuple(dims)
+
+    def _call_sdk(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except _SdkAppError as exc:
+            raise _convert_sdk_error(exc) from exc
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError(
+                ErrorCode.CV_MODEL_002,
+                f"OpenVINO operation failed: {exc}",
+                details={"backend": self.backend_name},
+            ) from exc
 
     @property
     def backend_name(self) -> str:
@@ -253,69 +283,55 @@ class OpenVinoTensorRunner:
     @property
     def inference_precision(self) -> str:
         """Effective inference precision of the compiled model (e.g. "f32", "bf16")."""
-        return str(self._compiled.get_property("INFERENCE_PRECISION_HINT").get_type_name())
+        try:
+            return self._sdk.inference_precision
+        except _SdkAppError as exc:
+            raise _convert_sdk_error(exc, default_code=ErrorCode.CV_MODEL_001) from exc
+        except Exception as exc:
+            raise AppError(
+                ErrorCode.CV_MODEL_002,
+                f"OpenVINO inference_precision query failed: {exc}",
+                details={"backend": self.backend_name},
+            ) from exc
 
     @property
     def input_name(self) -> str:
-        return self._input_name
+        return self._sdk.input_name
 
     @property
     def output_name(self) -> str:
-        return self._output_name
+        return self._sdk.output_name
 
     @property
     def input_shape(self) -> tuple[int | None, ...]:
-        return self._input_shape
+        return self._cached_input_shape
 
     @property
     def output_shape(self) -> tuple[int | None, ...]:
-        return self._output_shape
+        return self._cached_output_shape
 
     @property
     def param_count(self) -> int | None:
-        return self._param_count
+        return self._sdk.param_count
 
     def infer(self, batch: np.ndarray) -> np.ndarray:
         arr = np.ascontiguousarray(batch, dtype=np.float32)
-        for idx, exp in enumerate(self._input_shape):
+        for idx, exp in enumerate(self.input_shape):
             if exp is not None and (idx >= arr.ndim or arr.shape[idx] != exp):
                 raise AppError(
                     ErrorCode.CV_MODEL_002,
-                    f"Input shape {arr.shape} mismatches OpenVINO expected {self._input_shape}",
+                    f"Input shape {arr.shape} mismatches OpenVINO expected {self.input_shape}",
                 )
         try:
-            self._request.infer({self._input_name: arr})
-            out = self._request.get_output_tensor(0).data
-            return np.asarray(out, dtype=np.float32).copy()
-        except AppError:
-            raise
+            return self._sdk.infer(arr, check_finite=False)
+        except _SdkAppError as exc:
+            raise _convert_sdk_error(exc) from exc
         except Exception as exc:
             raise AppError(
                 ErrorCode.CV_MODEL_002,
                 f"OpenVINO inference failed: {exc}",
                 details={"backend": self.backend_name},
             ) from exc
-
-    def _ensure_bgr_request(self) -> Any:
-        if self._bgr_request is not None:
-            return self._bgr_request
-        import openvino as ov
-
-        core = _get_ov_core()
-        model = core.read_model(str(self._model_path))
-        ppp = ov.preprocess.PrePostProcessor(model)
-        ppp.input(0).tensor().set_element_type(ov.Type.u8).set_layout(ov.Layout("NHWC"))
-        ppp.input(0).preprocess().reverse_channels().convert_element_type(ov.Type.f32).scale(255.0)
-        ppp.input(0).model().set_layout(ov.Layout("NCHW"))
-        built = ppp.build()
-        try:
-            compiled = core.compile_model(
-                built, self._device_name, {"PERFORMANCE_HINT": "LATENCY", **self._precision_cfg}
-            )
-        except Exception:
-            compiled = core.compile_model(built, self._device_name, self._precision_cfg)
-        self._bgr_request = compiled.create_infer_request()
-        return self._bgr_request
 
     def infer_bgr_letterbox(
         self,
@@ -324,66 +340,135 @@ class OpenVinoTensorRunner:
         imgsz: int | tuple[int, int] = 640,
         pad_value: int = 114,
     ) -> tuple[np.ndarray, float, float, float]:
-        """Zero-copy uint8 NHWC PrePostProcessor OpenVINO letterbox inference."""
+        """Uint8 NHWC PrePostProcessor OpenVINO letterbox inference returning raw logits."""
         target_h, target_w = (
             (int(imgsz), int(imgsz)) if isinstance(imgsz, int) else (int(imgsz[0]), int(imgsz[1]))
         )
-        if len(self._input_shape) == 4:
-            exp_h, exp_w = self._input_shape[2], self._input_shape[3]
+        if len(self.input_shape) == 4:
+            exp_h, exp_w = self.input_shape[2], self.input_shape[3]
             if (exp_h is not None and target_h != exp_h) or (
                 exp_w is not None and target_w != exp_w
             ):
                 raise AppError(
                     ErrorCode.CV_MODEL_002,
-                    f"Letterbox ({target_h}, {target_w}) mismatches OpenVINO {self._input_shape}",
+                    f"Letterbox ({target_h}, {target_w}) mismatches OpenVINO {self.input_shape}",
                 )
-
-        orig_h, orig_w = frame_bgr.shape[:2]
-        scale = min(target_h / orig_h, target_w / orig_w)
-        new_unpad_w = round(orig_w * scale)
-        new_unpad_h = round(orig_h * scale)
-        left = round(((target_w - new_unpad_w) / 2.0) - 0.1)
-        top = round(((target_h - new_unpad_h) / 2.0) - 0.1)
-
-        roi = (
-            cv2.resize(frame_bgr, (new_unpad_w, new_unpad_h), interpolation=cv2.INTER_LINEAR)
-            if (orig_w, orig_h) != (new_unpad_w, new_unpad_h)
-            else frame_bgr
-        )
-
-        key = (target_h, target_w, new_unpad_w, new_unpad_h, left, top, int(pad_value))
-        if (
-            self._bgr_canvas is None
-            or self._bgr_canvas.shape != (1, target_h, target_w, 3)
-            or self._bgr_key != key
-        ):
-            self._bgr_canvas = np.full((1, target_h, target_w, 3), int(pad_value), dtype=np.uint8)
-            self._bgr_key = key
-
-        self._bgr_canvas[0, top : top + new_unpad_h, left : left + new_unpad_w, :] = roi
-
         try:
-            import openvino as ov
+            if int(pad_value) == 114:
+                raw_list, infos = self._sdk._run_batch_bgr_raw([frame_bgr], (target_h, target_w))
+                out = raw_list[0]
+                if out.ndim == len(self.output_shape) - 1:
+                    out = out[None, ...]
+                info = infos[0]
+                return (
+                    np.asarray(out, dtype=np.float32),
+                    float(info.scale),
+                    float(info.pad_x),
+                    float(info.pad_y),
+                )
+            from traffic_vn.detectors.onnx_adapter import letterbox_image
 
-            req = self._ensure_bgr_request()
-            ov_tensor = ov.Tensor(self._bgr_canvas, shared_memory=True)
-            req.set_input_tensor(ov_tensor)
-            req.infer()
-            out = req.get_output_tensor(0).data
-            return (
-                np.asarray(out, dtype=np.float32).copy(),
-                scale,
-                float(left),
-                float(top),
+            padded, scale, pad_l, pad_t = letterbox_image(
+                frame_bgr,
+                new_shape=(target_h, target_w),
+                color=(int(pad_value), int(pad_value), int(pad_value)),
             )
+            blob = cv2.dnn.blobFromImage(
+                padded,
+                scalefactor=1.0 / 255.0,
+                size=(target_w, target_h),
+                swapRB=True,
+                crop=False,
+            )
+            return self.infer(blob), float(scale), float(pad_l), float(pad_t)
         except AppError:
             raise
+        except _SdkAppError as exc:
+            raise _convert_sdk_error(exc) from exc
         except Exception as exc:
             raise AppError(
                 ErrorCode.CV_MODEL_002,
                 f"OpenVINO BGR letterbox inference failed: {exc}",
                 details={"backend": self.backend_name},
             ) from exc
+
+    def infer_batch_bgr_letterbox_packed(
+        self,
+        frames_bgr: Sequence[np.ndarray],
+        *,
+        imgsz_hw: tuple[int, int] | None = None,
+        conf_thres: float = 0.25,
+        iou_thres: float = 0.45,
+        max_det: int = 300,
+        agnostic_nms: bool = False,
+        class_indices: Sequence[int] | None = None,
+        remap_class_ids: bool = False,
+        conf_by_class: Sequence[float] | None = None,
+        rules: dict[str, Any] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, list[int]]:
+        """Delegate batched BGR PPP inference + Rust YOLO NMS to cv-edge-sdk."""
+        res: tuple[np.ndarray, np.ndarray, list[int]] = self._call_sdk(
+            self._sdk.infer_batch_bgr_letterbox_packed,
+            frames_bgr,
+            imgsz_hw=imgsz_hw,
+            conf_thres=conf_thres,
+            iou_thres=iou_thres,
+            max_det=max_det,
+            agnostic_nms=agnostic_nms,
+            class_indices=class_indices,
+            remap_class_ids=remap_class_ids,
+            conf_by_class=conf_by_class,
+            rules=rules,
+        )
+        return res
+
+    def infer_batch_nv12_packed(
+        self,
+        nv12_frames: Sequence[np.ndarray],
+        *,
+        imgsz_hw: tuple[int, int] | None = None,
+        conf_thres: float = 0.25,
+        iou_thres: float = 0.45,
+        max_det: int = 300,
+        agnostic_nms: bool = False,
+        class_indices: Sequence[int] | None = None,
+        remap_class_ids: bool = False,
+        conf_by_class: Sequence[float] | None = None,
+        rules: dict[str, Any] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, list[int]]:
+        """Delegate batched NV12 PPP inference + Rust YOLO NMS to cv-edge-sdk."""
+        res: tuple[np.ndarray, np.ndarray, list[int]] = self._call_sdk(
+            self._sdk.infer_batch_nv12_packed,
+            nv12_frames,
+            imgsz_hw=imgsz_hw,
+            conf_thres=conf_thres,
+            iou_thres=iou_thres,
+            max_det=max_det,
+            agnostic_nms=agnostic_nms,
+            class_indices=class_indices,
+            remap_class_ids=remap_class_ids,
+            conf_by_class=conf_by_class,
+            rules=rules,
+        )
+        return res
+
+    def infer_batch_u8_nhwc(
+        self,
+        crops_bgr: Sequence[np.ndarray],
+        *,
+        imgsz_hw: tuple[int, int] | None = None,
+        mean: tuple[float, float, float] = (0.485, 0.456, 0.406),
+        std: tuple[float, float, float] = (0.229, 0.224, 0.225),
+    ) -> np.ndarray:
+        """Delegate batched u8 NHWC normalized inference to cv-edge-sdk."""
+        out: np.ndarray = self._call_sdk(
+            self._sdk.infer_batch_u8_nhwc,
+            crops_bgr,
+            imgsz_hw=imgsz_hw,
+            mean=mean,
+            std=std,
+        )
+        return out
 
 
 def create_tensor_runner(
@@ -392,6 +477,13 @@ def create_tensor_runner(
     *,
     hard_cap: int = 3_000_000,
     inference_precision: OvInferencePrecision | None = None,
+    ov_performance_hint: OvPerformanceHint | None = "THROUGHPUT",
+    ov_num_streams: int | str | None = None,
+    ov_num_threads: int | None = None,
+    ov_enable_hyper_threading: bool | None = None,
+    ov_lazy_base_compile: bool = True,
+    ort_intra_op_num_threads: int | None = None,
+    ort_inter_op_num_threads: int | None = None,
 ) -> TensorRunner:
     """Instantiate a TensorRunner for the requested edge backend (lazy-loading TRT/torch)."""
     if backend == "onnx_cuda":
@@ -399,12 +491,16 @@ def create_tensor_runner(
             model_path,
             providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
             hard_cap=hard_cap,
+            intra_op_num_threads=ort_intra_op_num_threads,
+            inter_op_num_threads=ort_inter_op_num_threads,
         )
     if backend == "onnx_cpu":
         return OnnxTensorRunner(
             model_path,
             providers=["CPUExecutionProvider"],
             hard_cap=hard_cap,
+            intra_op_num_threads=ort_intra_op_num_threads,
+            inter_op_num_threads=ort_inter_op_num_threads,
         )
     if backend == "openvino_cpu":
         return OpenVinoTensorRunner(
@@ -412,6 +508,11 @@ def create_tensor_runner(
             device_name="CPU",
             hard_cap=hard_cap,
             inference_precision=inference_precision,
+            performance_hint=ov_performance_hint,
+            num_streams=ov_num_streams,
+            num_threads=ov_num_threads,
+            enable_hyper_threading=ov_enable_hyper_threading,
+            lazy_base_compile=ov_lazy_base_compile,
         )
     if backend in _TRT_BACKENDS:
         from traffic_vn.runtime.trt_backend import TrtTensorRunner

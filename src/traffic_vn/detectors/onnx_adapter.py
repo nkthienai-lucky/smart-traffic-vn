@@ -33,6 +33,9 @@ _CANONICAL_COCO_COLS = np.array([3, 2, 5, 7, 1, 0], dtype=np.int64)
 def create_onnx_session(
     onnx_path: Path | str,
     providers: Sequence[str] | None = None,
+    *,
+    intra_op_num_threads: int | None = None,
+    inter_op_num_threads: int | None = None,
 ) -> ort.InferenceSession:
     """Create an ONNX Runtime InferenceSession, preloading venv CUDA DLLs when requested."""
     available = set(ort.get_available_providers())
@@ -43,7 +46,13 @@ def create_onnx_session(
         if callable(preload):
             with contextlib.suppress(Exception):
                 preload()
-    return ort.InferenceSession(str(onnx_path), providers=selected)
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    if intra_op_num_threads is not None and int(intra_op_num_threads) > 0:
+        opts.intra_op_num_threads = int(intra_op_num_threads)
+    if inter_op_num_threads is not None and int(inter_op_num_threads) > 0:
+        opts.inter_op_num_threads = int(inter_op_num_threads)
+    return ort.InferenceSession(str(onnx_path), sess_options=opts, providers=selected)
 
 
 def _resolve_imgsz_hw(new_shape: int | tuple[int, int]) -> tuple[int, int]:
@@ -379,6 +388,56 @@ class OnnxNanoDetector:
         blob, scale, pad_l, pad_t = self._preprocess_blob(frame_bgr)
         return blob[0], scale, pad_l, pad_t
 
+    def _ov_packed_params(
+        self,
+    ) -> tuple[list[int] | None, bool, list[float] | None, dict[str, Any] | None] | None:
+        if self._traffic_postprocess and (self._agnostic_nms or float(self._iou_thres) < 0.60):
+            return None
+        out_shape = self._runner.output_shape
+        out_ch = out_shape[1] if len(out_shape) == 3 else None
+        if self._class_mode == "canonical":
+            if out_ch != 10:
+                return None
+            class_indices: list[int] | None = None
+            remap = False
+        elif self._class_mode == "coco":
+            if out_ch != 84:
+                return None
+            class_indices = [3, 2, 5, 7, 1, 0]
+            remap = True
+        else:
+            if out_ch == 10:
+                class_indices = None
+                remap = False
+            elif out_ch == 84:
+                class_indices = [3, 2, 5, 7, 1, 0]
+                remap = True
+            else:
+                return None
+
+        conf_by_class = (
+            [float(self._conf_floor_by_class.get(cid, self._conf_floor)) for cid in range(6)]
+            if self._conf_floor_by_class
+            else None
+        )
+        rules: dict[str, Any] | None = (
+            {
+                "same_class_iou_thres": max(0.60, float(self._iou_thres)),
+                "nested_iou_thres": 0.40,
+                "nested_iomin_thres": 0.90,
+                "compat_group": [1, 2, 3],
+                "cross_group_iou_thres": 0.72,
+                "cross_group_nested_iou": 0.60,
+                "cross_group_nested_iomin": 0.90,
+                "carrier_cids": [0, 4],
+                "child_cid": 5 if self._suppress_riders else None,
+                "carrier_min_conf": 0.25,
+            }
+            if self._traffic_postprocess
+            else None
+        )
+        return class_indices, remap, conf_by_class, rules
+
     def predict(self, frame_bgr: np.ndarray) -> list[Detection]:
         """Run single-frame inference."""
         return self.predict_batch([frame_bgr])[0]
@@ -461,6 +520,44 @@ class OnnxNanoDetector:
                 )
                 outputs.append(self._filter_and_postprocess(decoded))
             return outputs
+
+        ov_packed_fn = getattr(self._runner, "infer_batch_bgr_letterbox_packed", None)
+        if (
+            not is_cuda_batch
+            and callable(ov_packed_fn)
+            and not self._agnostic_nms
+            and (static_bs is None or static_bs == 1 or len(frames_bgr) == static_bs)
+        ):
+            ov_params = self._ov_packed_params()
+            if ov_params is not None:
+                cls_idx, remap, cbc, rules = ov_params
+                boxes_p, cids_p, offsets = ov_packed_fn(
+                    frames_bgr,
+                    imgsz_hw=self._imgsz_hw,
+                    conf_thres=self._decode_conf_floor,
+                    iou_thres=self._iou_thres,
+                    max_det=self._max_det,
+                    agnostic_nms=self._agnostic_nms,
+                    class_indices=cls_idx,
+                    remap_class_ids=remap,
+                    conf_by_class=cbc,
+                    rules=rules,
+                )
+                outputs = []
+                for idx, frame in enumerate(frames_bgr):
+                    fh, fw = frame.shape[:2]
+                    s, e = offsets[idx], offsets[idx + 1]
+                    outputs.append(
+                        sanitize_raw_detections(
+                            boxes_p[s:e, :4],
+                            boxes_p[s:e, 4],
+                            cids_p[s:e],
+                            fw,
+                            fh,
+                            logger=self._logger,
+                        )
+                    )
+                return outputs
 
         outputs = []
         if static_bs == 1 or len(frames_bgr) == 1:
@@ -562,6 +659,58 @@ class OnnxNanoDetector:
                 max_det=self._max_det,
                 class_mode=self._class_mode,
             )
+
+        ov_packed_fn = getattr(self._runner, "infer_batch_bgr_letterbox_packed", None)
+        if (
+            raw_batch is None
+            and not is_cuda_batch
+            and callable(ov_packed_fn)
+            and not self._agnostic_nms
+            and (static_bs is None or static_bs == 1 or len(frames_bgr) == static_bs)
+        ):
+            ov_params = self._ov_packed_params()
+            if ov_params is not None:
+                cls_idx, remap, cbc, rules = ov_params
+                boxes_p, cids_p, ov_offsets = ov_packed_fn(
+                    frames_bgr,
+                    imgsz_hw=self._imgsz_hw,
+                    conf_thres=self._decode_conf_floor,
+                    iou_thres=self._iou_thres,
+                    max_det=self._max_det,
+                    agnostic_nms=self._agnostic_nms,
+                    class_indices=cls_idx,
+                    remap_class_ids=remap,
+                    conf_by_class=cbc,
+                    rules=rules,
+                )
+                out_b = np.asarray(boxes_p, dtype=np.float32)
+                out_c = np.asarray(cids_p, dtype=np.int64)
+                off_list = [int(o) for o in ov_offsets]
+                if len(out_b) > 0 and not bool(
+                    np.all((out_c >= 0) & (out_c <= 5) & (out_b[:, 4] <= 1.0))
+                ):
+                    new_b: list[np.ndarray] = []
+                    new_c: list[np.ndarray] = []
+                    new_off = [0]
+                    tot = 0
+                    for idx in range(len(frames_bgr)):
+                        s, e = off_list[idx], off_list[idx + 1]
+                        sl_b, sl_c = out_b[s:e], out_c[s:e]
+                        keep_m = (sl_c >= 0) & (sl_c <= 5) & (sl_b[:, 4] <= 1.0)
+                        if bool(np.any(keep_m)):
+                            kb, kc = sl_b[keep_m], sl_c[keep_m]
+                            new_b.append(kb)
+                            new_c.append(kc)
+                            tot += len(kb)
+                        new_off.append(tot)
+                    if tot == 0:
+                        return (
+                            np.empty((0, 5), dtype=np.float32),
+                            np.empty((0,), dtype=np.int64),
+                            new_off,
+                        )
+                    return np.vstack(new_b), np.concatenate(new_c), new_off
+                return out_b, out_c, off_list
 
         if raw_batch is None:
             return pack_detection_batches(self.predict_batch(frames_bgr, ready_event=ready_event))
