@@ -270,7 +270,7 @@ nvtx = [
 [[package]]
 name = "cv-edge-sdk"
 version = "0.3.0"
-source = { git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git?branch=main#64796df5411b9ea01451aad18f6fe249fdb3d6aa" }
+source = { git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git?branch=main#3e3c16b3187212ddc57ea020ffc93cc203f822bc" }
 dependencies = [
     { name = "numpy" },
     { name = "onnx" },

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from cv_edge_sdk.ingest import GpuMotionGate
 from cv_edge_sdk.ingest.motion_gate import MotionGate as SdkMotionGate
 from cv_edge_sdk.ingest.motion_gate import MotionGateConfig as SdkMotionGateConfig
 
@@ -42,6 +43,16 @@ class MotionGate:
         """Reset internal reference frame and hysteresis counters."""
         self._sdk.reset()
 
+    def step_luma(self, y_plane: np.ndarray) -> MotionGateDecision:
+        """Evaluate whether detector should execute directly on a 2D Y-plane/grayscale buffer."""
+        dec = self._sdk.evaluate_luma(y_plane)
+        reason = "gate_disabled" if dec.reason == "disabled" else dec.reason
+        return MotionGateDecision(
+            should_detect=dec.should_run_detector,
+            changed_ratio=dec.changed_ratio,
+            reason=reason,
+        )
+
     def step(self, frame_bgr: np.ndarray) -> MotionGateDecision:
         """Evaluate whether detector should execute on this frame."""
         dec = self._sdk.evaluate(frame_bgr)
@@ -51,3 +62,6 @@ class MotionGate:
             changed_ratio=dec.changed_ratio,
             reason=reason,
         )
+
+
+__all__ = ["GpuMotionGate", "MotionGate", "MotionGateDecision"]

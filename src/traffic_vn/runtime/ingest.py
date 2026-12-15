@@ -197,11 +197,8 @@ class FFmpegVideoSource:
 
         if (
             use_nvdec
-            and not self._cuda_scale
             and not extra_input_args
-            and not self._is_live
-            and max_reconnects == 3
-            and backoff_base_sec == 1.0
+            and not self._uri.strip().lower().startswith("rtmp://")
         ):
             target_size = _resolve_target_size(self._uri, target_width, target_height)
             self._sdk = SdkFFmpegNvdecSource(
@@ -210,6 +207,9 @@ class FFmpegVideoSource:
                 target_size=target_size,
                 ffmpeg_bin=ffmpeg_bin,
                 allow_cpu_fallback=True,
+                cuda_scale=self._cuda_scale,
+                max_reconnects=self._max_reconnects,
+                base_backoff_sec=self._backoff_base_sec,
                 logger=getattr(self._logger, "sdk_logger", None),
                 registry=P2_ERROR_REGISTRY,
             )
@@ -591,6 +591,7 @@ class SharedNvdecMultiSource:
         )
         self._batch_idx = 0
         self._closed = False
+        self._read_buf = bytearray(self._frame_bytes)
 
     @property
     def width_by_cam(self) -> dict[str, tuple[int, int]]:
@@ -600,14 +601,41 @@ class SharedNvdecMultiSource:
     def fps_by_cam(self) -> dict[str, float]:
         return dict(self._fps_by_cam)
 
+    def _read_exact_into_buf(self) -> bool:
+        stdout = self._proc.stdout if self._proc is not None else None
+        if stdout is None:
+            return False
+        readinto = getattr(stdout, "readinto", None)
+        if callable(readinto):
+            mv = memoryview(self._read_buf)
+            offset = 0
+            while offset < self._frame_bytes:
+                n = readinto(mv[offset:])
+                if n is None:
+                    continue
+                if not n:
+                    return False
+                offset += int(n)
+            return True
+
+        chunks: list[bytes] = []
+        remaining = self._frame_bytes
+        while remaining > 0:
+            chunk = stdout.read(remaining)
+            if not chunk:
+                return False
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        self._read_buf[:] = b"".join(chunks)
+        return True
+
     def read_batch(self) -> tuple[dict[str, np.ndarray], dict[str, float]] | None:
         """Read next synchronized multi-camera batch `(frames_by_cam, clip_t_by_cam)`."""
         if self._closed or self._proc is None or self._proc.stdout is None:
             return None
-        raw = self._proc.stdout.read(self._frame_bytes)
-        if len(raw) < self._frame_bytes:
+        if not self._read_exact_into_buf():
             return None
-        nv12 = np.frombuffer(raw, dtype=np.uint8).reshape(
+        nv12 = np.frombuffer(self._read_buf, dtype=np.uint8).reshape(
             (self._height * self._n * 3 // 2, self._width)
         )
         bgr = cv2.cvtColor(nv12, cv2.COLOR_YUV2BGR_NV12)
