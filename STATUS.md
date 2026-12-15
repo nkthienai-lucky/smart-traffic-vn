@@ -316,3 +316,20 @@
 | **Dual Filter (`4.0 m + 60 px`, `tau=0.19`)** | **`474`** | `0.2947` / **`0.2388`** / **`0.2711`** / `270` | `0.2868` / `0.2162` / `0.2227` / `248` | **`+0.91 pt` Online IDF1**, giữ nguyên `IDR=0.5142` |
 | **Dual Filter (`4.0 m + 60 px`) + `hflip TTA`** | **`474`** | **`0.2968`** / `0.2381` / `0.2693` / `265` | **`0.2910`** / **`0.2169`** / **`0.2238`** / `246` | Đỉnh cao **`IDF1`** (`Online 0.2968`, `Offline 0.2910`) & **`IDR=0.5179`** |
 | Ablation ngưỡng nới lỏng (`tau=0.28`, `dist=0.58`) | `474` | `0.2685` / `0.2090` / `0.2081` / **`229`** | `0.2864` / `0.2120` / `0.2139` / **`241`** | Giảm `IDSW` nhưng ghép dư khiến `IDF1` tụt -> giữ mặc định `tau_visual=0.19` |
+
+### 2.27. 32-Cam Realtime Edge Scaling — Waves 1–3 (`cv-edge-sdk` `cd36720`, `smart-traffic-vn` `c3e2091` + PR #29)
+
+- **Kiến trúc tối ưu 3 Wave (`NVDEC + CUDA Zero-Copy -> Sharded TRT -> Rust Rayon MTMC`):** Thay Decode CPU bằng NVDEC zero-copy & tensor GPU (`infer_batch_cuda_rgb_letterbox`), serialize startup `warmup_cuda_graphs` + cross-process `fcntl.flock` (`/dev/dxg`), chuyển tracker sang `RustMultiCamEngine` (`cv-edge-sdk` PR #14 / `cd36720`) với `adaptive_k` & `max_lost_age` theo wave, chạy sharded đa tiến trình trên `RTX 5060 (8 GiB VRAM)`.
+- **Benchmark Stress 32 Camera × 30s ([wave3_stress_32cam_rtx5060.json](./eval/results/wave3_stress_32cam_rtx5060.json)):**
+
+| Cấu hình 32 Cam (30s) | Shard / Batch / Stride | Frames | Steady Agg FPS (Per-Cam) | Wall Time (Wall Agg) | Peak VRAM (MiB) | RSS (MiB) | Ghi chú |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`W3_4shards_30s_real`** | `4×8`, `b16_fp16io`, `stride=2` | `28,800/28,800` | **`1,274.78` (`39.84/cam`)** | `28.537s` (`1,009.23 agg`) | `3,150.59` | `7,652.07` | Đạt ngưỡng >30 FPS/cam real-scene |
+| **`W3_4shards_30s_220obj`** | `4×8`, `b16_fp16io`, `stride=2` | `28,800/28,800` | **`992.25` (`31.01/cam`)** | `42.639s` (`675.43 agg`) | `3,007.89` | `7,787.83` | `~6,842` concurrent tracks (`>200 obj/cam`) |
+| `W3_2shards_30s_real` | `2×16`, `stride=2` | `28,800/28,800` | `1,257.38` (`39.29/cam`) | — | `2,399.7` | `3,910.33` | Ít shard hơn, tiết kiệm RAM/VRAM |
+| `W3_2shards_30s_220obj` | `2×16`, `stride=2` | `28,800/28,800` | `804.85` (`25.15/cam`) | — | `2,179.1` | `4,024.07` | `2×16` dưới tải `220 obj/cam` |
+| `W3_6shards_30s_real` | `6 shards`, `b6_fp16io` | `28,800/28,800` | `1,390.21` (`43.44/cam`) | — | `3,860.09` | `11,334.89` | Peak throughput 6 shards (`11.07 GiB` RSS) |
+| `W3_6shards_30s_220obj` | `6 shards`, `b6_fp16io` | `28,800/28,800` | `1,016.13` (`31.75/cam`) | `62.398s` | `3,650.09` | `11,267.36` | `11.00 GiB` RSS |
+
+- **Kiểm chứng Live Dashboard (`4×8` ShardedLiveCoordinator):** `/health` `200 OK` (`db_mode=wal`, `confirmed_plates=0`), `/ws/live` đạt `30.3 Hz` (`34.10 KB/msg`, `32` cams, `803` tracks, `195` stamped `G-...` IDs), live `nvidia-smi` `3,026 MiB` VRAM, SQLite `global_tracks=959`, `tracklet_links=2107`, `cross_cam_G_ids=479`.
+

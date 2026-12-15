@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import logging
+import os
 import tempfile
 import threading
 from collections.abc import Sequence
@@ -15,7 +16,6 @@ import cv2
 import numpy as np
 import tensorrt as trt
 import torch
-import torch.nn.functional as F
 from cv_edge_sdk.inference.runner import normalize_tensor_shape, read_sidecar_meta
 from cv_edge_sdk.inference.trt import _is_cuda_oom, get_trt_logger
 from torchvision.ops import batched_nms
@@ -321,7 +321,10 @@ class TrtTensorRunner:
         with self._lock:
             self._ensure_open()
             try:
+                caller_stream = torch.cuda.current_stream(self._device)
                 with torch.cuda.stream(self._stream):
+                    self._stream.wait_stream(caller_stream)
+                    t_in.record_stream(self._stream)
                     self._set_dynamic_input_shape(in_shape, use_cache=True)
                     out_shape = self._cached_out_shapes.get(in_shape)
                     if out_shape is None:
@@ -795,22 +798,21 @@ class TrtTensorRunner:
             hw_list.append((orig_h, orig_w))
             metas.append((scale, new_unpad_w, new_unpad_h, left, top))
 
-        if nv12_tensors and not all_nv12:
-            from traffic_vn.runtime.nv12_triton import nv12_to_rgb_chw
-
-            chw_tensors = [
-                nv12_to_rgb_chw(t, scale=1.0, dtype=torch.uint8)
-                if t.ndim == 2
-                else (t if t.shape[0] == 3 else t.permute(2, 0, 1))
-                for t in frames_cuda
-            ]
-
         with self._lock:
             self._ensure_open()
             try:
                 with torch.cuda.stream(self._stream):
                     if ready_event is not None:
                         self._stream.wait_event(ready_event)
+                    if nv12_tensors and not all_nv12:
+                        from traffic_vn.runtime.nv12_triton import nv12_to_rgb_chw
+
+                        chw_tensors = [
+                            nv12_to_rgb_chw(t, scale=1.0, dtype=torch.uint8)
+                            if t.ndim == 2
+                            else (t if t.shape[0] == 3 else t.permute(2, 0, 1))
+                            for t in frames_cuda
+                        ]
                     self._set_dynamic_input_shape(in_shape, use_cache=True)
                     out_shape = self._cached_out_shapes.get(in_shape)
                     if out_shape is None:
@@ -901,6 +903,8 @@ class TrtTensorRunner:
                             batch_f = torch.stack(chw_tensors, dim=0).to(dtype=self._input_dtype)
                             batch_f.mul_(1.0 / 255.0)
                             if (hw_list[0][0], hw_list[0][1]) != (nh, nw):
+                                import torch.nn.functional as F
+
                                 batch_f = F.interpolate(
                                     batch_f.float(),
                                     size=(nh, nw),
@@ -914,6 +918,8 @@ class TrtTensorRunner:
                             ):
                                 tf = t_chw.to(dtype=self._input_dtype).mul_(1.0 / 255.0)
                                 if (oh, ow) != (nh, nw):
+                                    import torch.nn.functional as F
+
                                     tf = (
                                         F.interpolate(
                                             tf.unsqueeze(0).float(),
@@ -1009,8 +1015,8 @@ class TrtTensorRunner:
                 if not valid_bs:
                     return
 
-            lock_path = Path(tempfile.gettempdir()) / "traffic_vn_trt_cg_warmup.lock"
-            with open(lock_path, "w", encoding="utf-8") as lock_f:
+            lock_path = Path(tempfile.gettempdir()) / f"traffic_vn_trt_cg_warmup_{os.getuid()}.lock"
+            with open(lock_path, "a", encoding="utf-8") as lock_f:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
                 try:
                     torch.cuda.synchronize(self._device)

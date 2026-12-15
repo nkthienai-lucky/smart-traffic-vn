@@ -54,6 +54,7 @@ from traffic_vn.schemas import (
     GlobalTrackLink,
     MultiCamProfileConfig,
     PerspectiveTrackerConfig,
+    SpeedSample,
     TelemetrySnapshot,
     TrackPlateState,
     TrackState,
@@ -773,6 +774,10 @@ class MultiCamEdgeOrchestrator:
                     if self._pending_hud_job is None:
                         return
 
+    def _confirmed_plate_count(self, cid: str) -> int:
+        with self._plate_state_lock:
+            return len(self._confirmed_plates.get(cid, ()))
+
     def _build_observation(
         self,
         cid: str,
@@ -788,7 +793,8 @@ class MultiCamEdgeOrchestrator:
             return None
         ws = tuple(self._track_world_samples.get(key, ()))
         world_xy = ws[-1][1] if ws else None
-        plate_state = plate_states.get(tid) or self._last_known_plate_states.get(key)
+        with self._plate_state_lock:
+            plate_state = plate_states.get(tid) or self._last_known_plate_states.get(key)
         return TrackletObservation(
             uid=f"{cid}:{tid}",
             camera_id=cid,
@@ -1046,8 +1052,8 @@ class MultiCamEdgeOrchestrator:
                 self._track_world_samples.pop(k, None)
                 self._track_last_sync_frame.pop(k, None)
                 self._track_synced_plate.pop(k, None)
-                self._confirmed_plates.get(cid, set()).discard(tid)
                 with self._plate_state_lock:
+                    self._confirmed_plates.get(cid, set()).discard(tid)
                     self._last_known_plate_states.pop(k, None)
                 with self._global_id_lock:
                     self._track_global_ids[cid].pop(tid, None)
@@ -1536,7 +1542,7 @@ class MultiCamEdgeOrchestrator:
                     effective_fps=round(agg_fps, 2),
                     latency_p95_ms=round(p95_ms, 3),
                     active_tracks=n_tracks,
-                    confirmed_plates=len(self._confirmed_plates[cid]),
+                    confirmed_plates=self._confirmed_plate_count(cid),
                     total_violations=self._total_violations_by_cam.get(cid, 0),
                     peak_vram_mb=round(_sample_vram_mb(), 2) if is_tel_flush else 0.0,
                     peak_rss_mb=round(_peak_rss_mb(), 2),
@@ -1867,11 +1873,37 @@ class MultiCamEdgeOrchestrator:
                     cid, 0
                 ) + len(new_viols)
 
+            rust_speeds: dict[int, SpeedSample] = {}
+            if need_reid and reid_rows is not None:
+                per_cam_tracks[cid] = [
+                    _fast_track_state(r[0], fi, ts, r[1], r[2], r[3], r[4], r[5]) for r in reid_rows
+                ]
+                ana_engine = self._analytics.get(cid)
+                if ana_engine is not None and reid_rows:
+                    for r in reid_rows:
+                        tid_i = int(r[0])
+                        x1, _y1, x2, y2 = r[1]
+                        foot_u = 0.5 * (float(x1) + float(x2))
+                        foot_v = float(y2)
+                        w_xy_p, sigma_p, in_roi_p, rej_p = ana_engine.projector.evaluate_point(
+                            foot_u, foot_v
+                        )
+                        rust_speeds[tid_i] = SpeedSample.model_construct(
+                            track_id=tid_i,
+                            frame_idx=fi,
+                            ts_ms=ts,
+                            world_xy_m=(w_xy_p if rej_p is None else None),
+                            meters_per_pixel=sigma_p,
+                            in_speed_roi=in_roi_p,
+                            speed_kmh=None,
+                            rejected_reason=rej_p,
+                        )
+
             analytics = AnalyticsFrameResult.model_construct(
                 camera_id=cid,
                 frame_idx=fi,
                 ts_ms=ts,
-                speeds={},
+                speeds=rust_speeds,
                 new_flow_events=new_flows,
                 new_violations=new_viols,
                 plate_updates=[],
@@ -1892,11 +1924,6 @@ class MultiCamEdgeOrchestrator:
                         self._pending_ext_flows.extend(new_flows)
                     if new_viols:
                         self._pending_ext_violations.extend(new_viols)
-
-            if need_reid and reid_rows is not None:
-                per_cam_tracks[cid] = [
-                    _fast_track_state(r[0], fi, ts, r[1], r[2], r[3], r[4], r[5]) for r in reid_rows
-                ]
 
         batch_num = self._batches_processed + 1
         if need_reid and per_cam_tracks:
@@ -1985,7 +2012,7 @@ class MultiCamEdgeOrchestrator:
                     effective_fps=round(agg_fps, 2),
                     latency_p95_ms=round(p95_ms, 3),
                     active_tracks=n_tracks,
-                    confirmed_plates=len(self._confirmed_plates[cid]),
+                    confirmed_plates=self._confirmed_plate_count(cid),
                     total_violations=self._total_violations_by_cam.get(cid, 0),
                     peak_vram_mb=round(_sample_vram_mb(), 2) if is_tel_flush else 0.0,
                     peak_rss_mb=round(_peak_rss_mb(), 2),
@@ -2086,6 +2113,8 @@ class MultiCamEdgeOrchestrator:
             if self._batches_processed > 0
             else float(n_streams)
         )
+        with self._plate_state_lock:
+            confirmed_by_cam = {cid: len(s) for cid, s in self._confirmed_plates.items()}
         return {
             "profile_name": self._profile.profile_name,
             "backend": self._profile.backend,
@@ -2096,7 +2125,7 @@ class MultiCamEdgeOrchestrator:
             "per_stream_fps": round(1000.0 / mean_ms, 2) if mean_ms > 0.0 else 0.0,
             "batch_mean_ms": round(mean_ms, 3),
             "batch_p95_ms": round(p95_ms, 3),
-            "confirmed_plates_by_cam": {cid: len(s) for cid, s in self._confirmed_plates.items()},
+            "confirmed_plates_by_cam": confirmed_by_cam,
             "total_global_tracks": len(self._global_tracks_seen),
             "total_plate_anomalies": len(self.associator.anomalies) if self.associator else 0,
             "async_lpr_errors": {

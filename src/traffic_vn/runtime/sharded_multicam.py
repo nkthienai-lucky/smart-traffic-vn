@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import multiprocessing as mp
 import os
 import queue
@@ -29,6 +30,8 @@ from traffic_vn.schemas import (
     ViolationEvent,
     ViolationPlateUpdate,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 def partition_streams(
@@ -236,8 +239,18 @@ def _sharded_live_worker_entry(
             overlay_queue.put_nowait((shard_idx, payload))
 
     def _push_mtmc(payload: dict[str, Any]) -> None:
-        with contextlib.suppress(queue.Full, OSError, ValueError):
-            mtmc_queue.put_nowait(payload)
+        try:
+            mtmc_queue.put(payload, timeout=0.05)
+        except queue.Full:
+            _logger.warning(
+                "mtmc_queue full on shard %d; dropping %d obs, %d flows, %d viols",
+                shard_idx,
+                len(payload.get("obs") or ()),
+                len(payload.get("flow_events") or ()),
+                len(payload.get("violations") or ()),
+            )
+        except (OSError, ValueError):
+            pass
 
     use_zero_copy = (
         bool(zero_copy_nvdec) if zero_copy_nvdec is not None else _should_use_zero_copy_nvdec(cfg)
@@ -413,7 +426,8 @@ class ShardedLiveCoordinator:
         pending_links: list[GlobalTrackLink] = []
         last_evict_t = 0.0
         max_seen_ts_ms = 0
-        while not self._local_stop.is_set() and not self._stop_event.is_set():
+        draining = False
+        while True:
             msgs: list[dict[str, Any]] = []
             for mq in self._mtmc_queues:
                 for _ in range(16):
@@ -422,8 +436,14 @@ class ShardedLiveCoordinator:
                     except (queue.Empty, EOFError, OSError, ValueError):
                         break
             if not msgs:
+                if self._local_stop.is_set():
+                    if draining:
+                        break
+                    draining = True
+                    continue
                 self._local_stop.wait(timeout=0.015)
                 continue
+            draining = False
 
             obs_batch: list[TrackletObservation] = []
             flow_events: list[FlowCountEvent] = []
@@ -586,7 +606,6 @@ class ShardedLiveCoordinator:
 
     def stop(self) -> None:
         """Stop all shard worker processes and the merger thread cleanly."""
-        self._local_stop.set()
         self._stop_event.set()
         for proc in self._workers:
             proc.join(timeout=3.0)
@@ -594,9 +613,14 @@ class ShardedLiveCoordinator:
                 proc.terminate()
                 proc.join(timeout=1.0)
         self._workers.clear()
+        self._local_stop.set()
         if self._merger_thread is not None:
             self._merger_thread.join(timeout=1.0)
             self._merger_thread = None
         if self._mtmc_thread is not None:
-            self._mtmc_thread.join(timeout=1.5)
+            self._mtmc_thread.join(timeout=2.0)
             self._mtmc_thread = None
+        for q in (*self._shard_queues, *self._mtmc_queues):
+            with contextlib.suppress(Exception):
+                q.close()
+                q.join_thread()

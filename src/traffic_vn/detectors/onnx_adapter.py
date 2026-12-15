@@ -401,11 +401,7 @@ class OnnxNanoDetector:
             is_cuda_batch
             and callable(cuda_batch_fn)
             and not self._agnostic_nms
-            and (
-                static_bs is None
-                or len(frames_bgr) == static_bs
-                or (static_bs > 1 and len(frames_bgr) <= static_bs)
-            )
+            and (static_bs is None or len(frames_bgr) == static_bs)
         ):
             cuda_kwargs: dict[str, Any] = {
                 "imgsz": self._imgsz_hw,
@@ -539,11 +535,7 @@ class OnnxNanoDetector:
             is_cuda_batch
             and callable(cuda_batch_fn)
             and not self._agnostic_nms
-            and (
-                static_bs is None
-                or len(frames_bgr) == static_bs
-                or (static_bs > 1 and len(frames_bgr) <= static_bs)
-            )
+            and (static_bs is None or len(frames_bgr) == static_bs)
         ):
             cuda_kwargs: dict[str, Any] = {
                 "imgsz": self._imgsz_hw,
@@ -560,7 +552,7 @@ class OnnxNanoDetector:
             and callable(gpu_batch_fn)
             and not self._agnostic_nms
             and len(frames_bgr) > 1
-            and (static_bs is None or (static_bs > 1 and len(frames_bgr) <= static_bs))
+            and (static_bs is None or len(frames_bgr) == static_bs)
         ):
             raw_batch = gpu_batch_fn(
                 frames_bgr,
