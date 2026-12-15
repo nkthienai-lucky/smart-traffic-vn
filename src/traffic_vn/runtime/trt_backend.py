@@ -146,6 +146,17 @@ class TrtTensorRunner:
         except _SdkAppError as exc:
             _translate_sdk_error(exc, engine_path=self._engine_path)
 
+    def infer_cuda_tensor_gpu(
+        self,
+        tensor_cuda: Any,
+        *,
+        ready_event: Any | None = None,
+    ) -> Any:
+        try:
+            return self._sdk.infer_cuda_tensor_gpu(tensor_cuda, ready_event=ready_event)
+        except _SdkAppError as exc:
+            _translate_sdk_error(exc, engine_path=self._engine_path)
+
     def infer_bgr_letterbox(
         self,
         frame_bgr: np.ndarray,

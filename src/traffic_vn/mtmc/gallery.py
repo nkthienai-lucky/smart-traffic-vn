@@ -136,6 +136,46 @@ class _BaseSdkVectorGallery[SdkGalleryT: (SdkPythonVectorGallery, SdkVectorGalle
             raise wrap_sdk_error(exc) from exc
         return [_to_p2_hit(h) for h in hits]
 
+    def search_batch(
+        self,
+        query_embs: Sequence[np.ndarray] | np.ndarray,
+        *,
+        exclude_cam: str | None = None,
+        allowed_classes: Sequence[str] | None = None,
+        min_t_ms: int | None = None,
+        max_t_ms: int | None = None,
+        top_k: int = 10,
+        query_part_vis: tuple[float, float] | Sequence[tuple[float, float]] = (1.0, 1.0),
+        approximate: bool = False,
+    ) -> list[list[GalleryHit]]:
+        try:
+            if isinstance(self._sdk, SdkPythonVectorGallery):
+                batches = self._sdk.search_batch(
+                    query_embs,
+                    top_k=top_k,
+                    allowed_classes=allowed_classes,
+                    exclude_camera_id=exclude_cam,
+                    min_t_ms=min_t_ms,
+                    max_t_ms=max_t_ms,
+                    min_sim=-1.0,
+                    part_vis_q=query_part_vis,
+                )
+            else:
+                batches = self._sdk.search_batch(
+                    query_embs,
+                    top_k=top_k,
+                    allowed_classes=allowed_classes,
+                    exclude_camera_id=exclude_cam,
+                    min_t_ms=min_t_ms,
+                    max_t_ms=max_t_ms,
+                    min_sim=-1.0,
+                    part_vis_q=query_part_vis,
+                    approximate=approximate,
+                )
+        except SdkAppError as exc:
+            raise wrap_sdk_error(exc) from exc
+        return [[_to_p2_hit(h) for h in hits] for hits in batches]
+
 
 class PythonVectorGallery(_BaseSdkVectorGallery[SdkPythonVectorGallery]):
     """Exact-parity pure-NumPy streaming gallery delegating to cv-edge-sdk."""

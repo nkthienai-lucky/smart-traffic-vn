@@ -10,11 +10,13 @@ import queue
 import shutil
 import threading
 import time
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from cv_edge_sdk.runtime import ShmLatestSlot
 
 from traffic_vn.mtmc.associator import OnlineMtmcAssociator, TrackletObservation
 from traffic_vn.mtmc.topology import SpatioTemporalGraph, TransitionEdge
@@ -222,8 +224,10 @@ def _sharded_live_worker_entry(
     stagger_detect: bool = True,
     analytics_on_detect_only: bool = True,
     zero_copy_nvdec: bool | None = None,
+    overlay_shm_name: str | None = None,
+    overlay_shm_bytes: int = 524_288,
 ) -> None:
-    """Run one live real-time shard worker pushing overlays & MTMC obs to SPSC queues."""
+    """Run one live real-time shard worker pushing overlays (SHM/queue) & MTMC obs."""
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -232,11 +236,31 @@ def _sharded_live_worker_entry(
 
     cv2.setNumThreads(1)
     cfg = MultiCamProfileConfig.model_validate(profile_dict)
+    shm_writer: ShmLatestSlot | None = None
+    if overlay_shm_name:
+        with contextlib.suppress(Exception):
+            shm_writer = ShmLatestSlot(
+                overlay_shm_name,
+                slot_bytes=int(overlay_shm_bytes),
+                create=False,
+            )
+    ov_seq = 0
 
     def _push_overlay(payload: dict[str, Any]) -> None:
+        nonlocal ov_seq
+        ov_seq += 1
+        out_payload = {**payload, "_ov_seq": ov_seq}
+        if shm_writer is not None:
+            try:
+                shm_writer.write_json(out_payload)
+                return
+            except ValueError:
+                pass
+            except Exception:
+                pass
         # Never call get_nowait() on mp.Queue from producers; sole consumer drains every tick.
         with contextlib.suppress(queue.Full, OSError, ValueError):
-            overlay_queue.put_nowait((shard_idx, payload))
+            overlay_queue.put_nowait((shard_idx, out_payload))
 
     def _push_mtmc(payload: dict[str, Any]) -> None:
         try:
@@ -260,24 +284,29 @@ def _sharded_live_worker_entry(
         and len(cfg.streams) > 1
         and cfg.ingest_kind in {"nvdec", "opencv"}
     )
-    run_multicam_edge_pipeline(
-        cfg,
-        encode_hud_jpeg=False,
-        async_hud=False,
-        async_reid=bool(cfg.enable_reid_mtmc),
-        skip_hud_when_idle=True,
-        prefetch_ingest=True,
-        shared_nvdec=use_shared_nvdec,
-        zero_copy_nvdec=use_zero_copy,
-        realtime_clock=True,
-        loop_sources=True,
-        stagger_detect=stagger_detect,
-        analytics_on_detect_only=analytics_on_detect_only,
-        overlay_callback=_push_overlay,
-        external_mtmc_callback=_push_mtmc,
-        disable_local_store=True,
-        stop_event=stop_event,
-    )
+    try:
+        run_multicam_edge_pipeline(
+            cfg,
+            encode_hud_jpeg=False,
+            async_hud=False,
+            async_reid=bool(cfg.enable_reid_mtmc),
+            skip_hud_when_idle=True,
+            prefetch_ingest=True,
+            shared_nvdec=use_shared_nvdec,
+            zero_copy_nvdec=use_zero_copy,
+            realtime_clock=True,
+            loop_sources=True,
+            stagger_detect=stagger_detect,
+            analytics_on_detect_only=analytics_on_detect_only,
+            overlay_callback=_push_overlay,
+            external_mtmc_callback=_push_mtmc,
+            disable_local_store=True,
+            stop_event=stop_event,
+        )
+    finally:
+        if shm_writer is not None:
+            with contextlib.suppress(Exception):
+                shm_writer.close()
 
 
 def _merge_shard_flows(per_shard: dict[int, dict[str, Any]]) -> dict[str, Any]:
@@ -306,6 +335,8 @@ class ShardedLiveCoordinator:
         stagger_detect: bool = True,
         analytics_on_detect_only: bool = True,
         zero_copy_nvdec: bool | None = None,
+        use_shm_overlay: bool = True,
+        overlay_shm_bytes: int = 524_288,
     ) -> None:
         self._profile = profile
         self._multi_hub = multi_hub
@@ -315,6 +346,10 @@ class ShardedLiveCoordinator:
         self._stop_event: Any = self._ctx.Event()
         self._shard_queues: list[Any] = [self._ctx.Queue(maxsize=4) for _ in self._shard_profiles]
         self._mtmc_queues: list[Any] = [self._ctx.Queue(maxsize=16) for _ in self._shard_profiles]
+        self._use_shm_overlay = bool(use_shm_overlay)
+        self._overlay_shm_bytes = max(4096, int(overlay_shm_bytes))
+        self._overlay_shms: list[ShmLatestSlot | None] = []
+        self._overlay_shm_seqs: list[int] = []
         self._workers: list[Any] = []
         self._stagger_detect = bool(stagger_detect)
         self._analytics_on_detect_only = bool(analytics_on_detect_only)
@@ -353,7 +388,22 @@ class ShardedLiveCoordinator:
         """Spawn shard worker processes and start coordinator merger + MTMC store threads."""
         if self._workers:
             return
+        self._overlay_shms = []
+        self._overlay_shm_seqs = [0] * len(self._shard_profiles)
+        uid_base = f"tvn_ov_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        for idx in range(len(self._shard_profiles)):
+            slot: ShmLatestSlot | None = None
+            if self._use_shm_overlay:
+                with contextlib.suppress(Exception):
+                    slot = ShmLatestSlot(
+                        f"{uid_base}_{idx}",
+                        slot_bytes=self._overlay_shm_bytes,
+                        create=True,
+                    )
+            self._overlay_shms.append(slot)
+
         for idx, sp in enumerate(self._shard_profiles):
+            shm_slot = self._overlay_shms[idx]
             proc = self._ctx.Process(
                 target=_sharded_live_worker_entry,
                 args=(
@@ -367,6 +417,8 @@ class ShardedLiveCoordinator:
                     "stagger_detect": self._stagger_detect,
                     "analytics_on_detect_only": self._analytics_on_detect_only,
                     "zero_copy_nvdec": self._zero_copy_nvdec,
+                    "overlay_shm_name": shm_slot.name if shm_slot is not None else None,
+                    "overlay_shm_bytes": self._overlay_shm_bytes,
                 },
                 name=f"shard-live-{idx}",
                 daemon=True,
@@ -516,17 +568,43 @@ class ShardedLiveCoordinator:
         last_tel: dict[str, Any] | None = None
         last_persist_ts = 0.0
         merged_batches = 0
+        last_ov_seq: dict[int, int] = {}
 
         while not self._local_stop.is_set() and not self._stop_event.is_set():
             batch_items: list[tuple[int, dict[str, Any]]] = []
-            for q in self._shard_queues:
+            shm_slots = list(self._overlay_shms)
+            for idx, q in enumerate(self._shard_queues):
+                shm_slot = shm_slots[idx] if idx < len(shm_slots) else None
+                shm_hit: tuple[int, dict[str, Any], float] | None = None
+                if shm_slot is not None:
+                    with contextlib.suppress(Exception):
+                        shm_hit = shm_slot.read_json(after_seq=self._overlay_shm_seqs[idx])
                 latest_for_shard: tuple[int, dict[str, Any]] | None = None
+                best_seq = last_ov_seq.get(idx, -1)
+                if shm_hit is not None:
+                    self._overlay_shm_seqs[idx] = shm_hit[0]
+                    cand_seq = int(shm_hit[1].get("_ov_seq", shm_hit[1].get("batch", -1)))
+                    if cand_seq < 0 or cand_seq >= best_seq:
+                        latest_for_shard = (idx, shm_hit[1])
+                        if cand_seq >= 0:
+                            best_seq = cand_seq
                 for _ in range(16):
                     try:
-                        latest_for_shard = q.get_nowait()
+                        q_item = q.get_nowait()
                     except (queue.Empty, EOFError, OSError, ValueError):
                         break
+                    q_payload = (
+                        q_item[1] if isinstance(q_item, tuple) and len(q_item) == 2 else None
+                    )
+                    if isinstance(q_payload, dict):
+                        raw_q_seq = q_payload.get("_ov_seq", q_payload.get("batch", -1))
+                        cand_seq = int(-1 if raw_q_seq is None else raw_q_seq)
+                        if cand_seq < 0 or cand_seq >= best_seq:
+                            latest_for_shard = q_item
+                            if cand_seq >= 0:
+                                best_seq = cand_seq
                 if latest_for_shard is not None:
+                    last_ov_seq[idx] = best_seq
                     batch_items.append(latest_for_shard)
             if not batch_items:
                 self._local_stop.wait(timeout=0.005)
@@ -552,14 +630,14 @@ class ShardedLiveCoordinator:
             if not cameras:
                 continue
             with self._gid_lock:
-                gid_snap = dict(self._global_id_map) if self._global_id_map else None
-            if gid_snap:
-                for cid, cam_ov in cameras.items():
-                    if isinstance(cam_ov, dict):
-                        for tr in cam_ov.get("tracks") or ():
-                            gid = gid_snap.get((cid, int(tr[0])))
-                            if gid is not None:
-                                tr[6] = gid
+                gmap = self._global_id_map
+                if gmap:
+                    for cid, cam_ov in cameras.items():
+                        if isinstance(cam_ov, dict):
+                            for tr in cam_ov.get("tracks") or ():
+                                gid = gmap.get((cid, int(tr[0])))
+                                if gid is not None:
+                                    tr[6] = gid
             merged_batches += 1
             total_fps = round(sum(shard_fps.values()), 2)
             max_p95 = round(max(shard_p95.values(), default=0.0), 3)
@@ -620,6 +698,12 @@ class ShardedLiveCoordinator:
         if self._mtmc_thread is not None:
             self._mtmc_thread.join(timeout=2.0)
             self._mtmc_thread = None
+        for shm_slot in self._overlay_shms:
+            if shm_slot is not None:
+                with contextlib.suppress(Exception):
+                    shm_slot.close()
+                    shm_slot.unlink()
+        self._overlay_shms.clear()
         for q in (*self._shard_queues, *self._mtmc_queues):
             with contextlib.suppress(Exception):
                 q.close()

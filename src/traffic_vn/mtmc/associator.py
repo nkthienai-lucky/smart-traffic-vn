@@ -377,9 +377,10 @@ class OnlineMtmcAssociator:
         min_t_ms = max(0, obs.t_start_ms - win_ms)
         max_t_ms = obs.t_end_ms + win_ms
         query_embs = [obs.emb] if obs.alt_emb is None else [obs.emb, obs.alt_emb]
-        for query_emb in query_embs:
-            hits: list[GalleryHit] = self._gallery.search(
-                query_emb,
+        search_batch_fn = getattr(self._gallery, "search_batch", None)
+        if len(query_embs) > 1 and callable(search_batch_fn):
+            batches = search_batch_fn(
+                query_embs,
                 exclude_cam=None,
                 allowed_classes=allowed_classes,
                 min_t_ms=min_t_ms,
@@ -387,9 +388,24 @@ class OnlineMtmcAssociator:
                 top_k=48,
                 query_part_vis=obs.part_vis,
             )
-            for hit in hits:
-                if hit.uid != obs.uid and hit.uid in self._obs_by_uid:
-                    cands[hit.uid] = self._obs_by_uid[hit.uid]
+            for batch_hits in batches:
+                for hit in batch_hits:
+                    if hit.uid != obs.uid and hit.uid in self._obs_by_uid:
+                        cands[hit.uid] = self._obs_by_uid[hit.uid]
+        else:
+            for query_emb in query_embs:
+                single_hits: list[GalleryHit] = self._gallery.search(
+                    query_emb,
+                    exclude_cam=None,
+                    allowed_classes=allowed_classes,
+                    min_t_ms=min_t_ms,
+                    max_t_ms=max_t_ms,
+                    top_k=48,
+                    query_part_vis=obs.part_vis,
+                )
+                for hit in single_hits:
+                    if hit.uid != obs.uid and hit.uid in self._obs_by_uid:
+                        cands[hit.uid] = self._obs_by_uid[hit.uid]
         return list(cands.values())
 
     def _finalize_link(
