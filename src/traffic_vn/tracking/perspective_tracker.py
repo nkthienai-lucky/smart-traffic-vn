@@ -75,6 +75,7 @@ _TRACK_STATE_FIELDS: frozenset[str] = frozenset(
         "class_id",
         "age_frames",
         "time_since_update",
+        "hits",
     }
 )
 
@@ -88,6 +89,7 @@ def _fast_track_state(
     class_id: int,
     age_frames: int,
     time_since_update: int,
+    hits: int | None = None,
 ) -> TrackState:
     m = _OBJ_NEW(TrackState)
     object.__setattr__(
@@ -102,6 +104,7 @@ def _fast_track_state(
             "class_id": class_id,
             "age_frames": age_frames,
             "time_since_update": time_since_update,
+            "hits": hits,
         },
     )
     object.__setattr__(m, "__pydantic_fields_set__", set(_TRACK_STATE_FIELDS))
@@ -118,6 +121,7 @@ def _to_track_state(out: TrackOutput, frame_idx: int, ts_ms: int) -> TrackState:
         int(out.class_id),
         int(out.age_frames),
         int(out.time_since_update),
+        hits=int(out.hits),
     )
 
 
@@ -211,7 +215,20 @@ class PerspectiveCBIoUTracker:
                 rows = self._rust_core.predict_only(fi, ts, frame_wh, bool(is_stride_skip), None)
             except ValueError as exc:
                 raise AppError(ErrorCode.CV_TRACK_001, str(exc)) from exc
-            return [_fast_track_state(r[0], fi, ts, r[1], r[2], r[3], r[4], r[5]) for r in rows]
+            return [
+                _fast_track_state(
+                    r[0],
+                    fi,
+                    ts,
+                    r[1],
+                    r[2],
+                    r[3],
+                    r[4],
+                    r[5],
+                    hits=(int(r[6]) if len(r) > 6 else None),
+                )
+                for r in rows
+            ]
         try:
             outs = self._sdk.predict_only(
                 fi,
@@ -249,7 +266,20 @@ class PerspectiveCBIoUTracker:
         """Materialize `TrackState` objects from `predict_only_raw` tuples when needed."""
         fi = int(frame_idx)
         ts = int(ts_ms)
-        return [_fast_track_state(r[0], fi, ts, r[1], r[2], r[3], r[4], r[5]) for r in rows]
+        return [
+            _fast_track_state(
+                r[0],
+                fi,
+                ts,
+                r[1],
+                r[2],
+                r[3],
+                r[4],
+                r[5],
+                hits=(int(r[6]) if len(r) > 6 else None),
+            )
+            for r in rows
+        ]
 
     def update(
         self,
@@ -267,7 +297,20 @@ class PerspectiveCBIoUTracker:
                 rows = self._rust_core.update(raw_tuples, fi, ts, frame_wh, None)
             except ValueError as exc:
                 raise AppError(ErrorCode.CV_TRACK_001, str(exc)) from exc
-            return [_fast_track_state(r[0], fi, ts, r[1], r[2], r[3], r[4], r[5]) for r in rows]
+            return [
+                _fast_track_state(
+                    r[0],
+                    fi,
+                    ts,
+                    r[1],
+                    r[2],
+                    r[3],
+                    r[4],
+                    r[5],
+                    hits=(int(r[6]) if len(r) > 6 else None),
+                )
+                for r in rows
+            ]
         raw_dets = [
             RawDetection(xyxy=d.xyxy, conf=float(d.conf), class_id=int(d.class_id))
             for d in detections

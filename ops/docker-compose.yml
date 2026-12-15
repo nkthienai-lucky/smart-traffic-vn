@@ -9,7 +9,7 @@ services:
     cap_drop:
       - ALL
     ports:
-      - "8554:8554"
+      - "127.0.0.1:8554:8554"
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
     healthcheck:

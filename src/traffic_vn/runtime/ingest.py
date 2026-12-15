@@ -490,7 +490,11 @@ def build_shared_nvdec_command(
         "gpu",
     ]
     for uri in source_uris:
-        if loop_sources:
+        uri_str = str(uri).strip()
+        if _is_live_stream(uri_str):
+            if uri_str.lower().startswith("rtsp"):
+                cmd.extend(["-rtsp_transport", "tcp"])
+        elif loop_sources:
             cmd.extend(["-stream_loop", "-1"])
         cmd.extend(
             [
@@ -501,7 +505,7 @@ def build_shared_nvdec_command(
                 "-hwaccel_output_format",
                 "cuda",
                 "-i",
-                str(uri),
+                uri_str,
             ]
         )
     parts = [

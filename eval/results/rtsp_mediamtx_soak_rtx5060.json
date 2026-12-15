@@ -1,0 +1,270 @@
+{
+  "num_cams": 8,
+  "num_shards": 2,
+  "duration_sec": 60.0,
+  "warmup_sec": 12.0,
+  "sample_count": 30,
+  "steady_sample_count": 25,
+  "steady_agg_fps_mean": 230.5,
+  "steady_per_cam_fps_mean": 28.81,
+  "steady_p95_ms_median": 36.8,
+  "steady_active_tracks_mean": 188.4,
+  "vram_before_mb": 0.0,
+  "vram_early_median_mb": 1375.0,
+  "vram_late_median_mb": 1375.0,
+  "vram_drift_mb": 0.0,
+  "peak_vram_mb": 1375.0,
+  "peak_rss_mb": 3078.84,
+  "publisher_exits_unexpected": 0,
+  "sqlite_row_counts": {
+    "telemetry_snapshots": 49,
+    "flow_events": 125,
+    "violations": 9,
+    "confirmed_plates": 0,
+    "global_tracks": 560,
+    "tracklet_links": 902,
+    "plate_anomalies": 0
+  },
+  "samples": [
+    {
+      "t_sec": 2.06,
+      "agg_fps": 0.0,
+      "p95_ms": 0.0,
+      "active_tracks": 0,
+      "vram_mb": 0.0,
+      "rss_mb": 0.0
+    },
+    {
+      "t_sec": 4.11,
+      "agg_fps": 0.0,
+      "p95_ms": 0.0,
+      "active_tracks": 0,
+      "vram_mb": 0.0,
+      "rss_mb": 0.0
+    },
+    {
+      "t_sec": 6.16,
+      "agg_fps": 0.0,
+      "p95_ms": 0.0,
+      "active_tracks": 0,
+      "vram_mb": 112.0,
+      "rss_mb": 0.0
+    },
+    {
+      "t_sec": 8.2,
+      "agg_fps": 0.0,
+      "p95_ms": 0.0,
+      "active_tracks": 0,
+      "vram_mb": 223.0,
+      "rss_mb": 0.0
+    },
+    {
+      "t_sec": 10.24,
+      "agg_fps": 0.0,
+      "p95_ms": 0.0,
+      "active_tracks": 0,
+      "vram_mb": 897.0,
+      "rss_mb": 0.0
+    },
+    {
+      "t_sec": 12.27,
+      "agg_fps": 120.26,
+      "p95_ms": 35.56,
+      "active_tracks": 112,
+      "vram_mb": 1230.0,
+      "rss_mb": 1498.05
+    },
+    {
+      "t_sec": 14.3,
+      "agg_fps": 120.09,
+      "p95_ms": 38.47,
+      "active_tracks": 125,
+      "vram_mb": 1230.0,
+      "rss_mb": 1531.76
+    },
+    {
+      "t_sec": 16.34,
+      "agg_fps": 241.95,
+      "p95_ms": 40.33,
+      "active_tracks": 231,
+      "vram_mb": 1375.0,
+      "rss_mb": 3058.62
+    },
+    {
+      "t_sec": 18.38,
+      "agg_fps": 240.69,
+      "p95_ms": 38.5,
+      "active_tracks": 241,
+      "vram_mb": 1375.0,
+      "rss_mb": 3069.46
+    },
+    {
+      "t_sec": 20.4,
+      "agg_fps": 239.64,
+      "p95_ms": 38.5,
+      "active_tracks": 232,
+      "vram_mb": 1375.0,
+      "rss_mb": 3074.34
+    },
+    {
+      "t_sec": 22.48,
+      "agg_fps": 239.75,
+      "p95_ms": 37.55,
+      "active_tracks": 186,
+      "vram_mb": 1375.0,
+      "rss_mb": 3074.71
+    },
+    {
+      "t_sec": 24.53,
+      "agg_fps": 240.07,
+      "p95_ms": 37.35,
+      "active_tracks": 172,
+      "vram_mb": 1375.0,
+      "rss_mb": 3075.34
+    },
+    {
+      "t_sec": 26.56,
+      "agg_fps": 239.98,
+      "p95_ms": 38.23,
+      "active_tracks": 151,
+      "vram_mb": 1375.0,
+      "rss_mb": 3075.71
+    },
+    {
+      "t_sec": 28.6,
+      "agg_fps": 240.06,
+      "p95_ms": 37.84,
+      "active_tracks": 165,
+      "vram_mb": 1375.0,
+      "rss_mb": 3075.71
+    },
+    {
+      "t_sec": 30.63,
+      "agg_fps": 239.96,
+      "p95_ms": 35.89,
+      "active_tracks": 153,
+      "vram_mb": 1375.0,
+      "rss_mb": 3075.71
+    },
+    {
+      "t_sec": 32.66,
+      "agg_fps": 240.04,
+      "p95_ms": 35.61,
+      "active_tracks": 165,
+      "vram_mb": 1375.0,
+      "rss_mb": 3075.71
+    },
+    {
+      "t_sec": 34.69,
+      "agg_fps": 239.99,
+      "p95_ms": 36.21,
+      "active_tracks": 187,
+      "vram_mb": 1375.0,
+      "rss_mb": 3075.84
+    },
+    {
+      "t_sec": 36.73,
+      "agg_fps": 240.04,
+      "p95_ms": 36.45,
+      "active_tracks": 194,
+      "vram_mb": 1375.0,
+      "rss_mb": 3075.96
+    },
+    {
+      "t_sec": 38.76,
+      "agg_fps": 240.04,
+      "p95_ms": 36.55,
+      "active_tracks": 212,
+      "vram_mb": 1375.0,
+      "rss_mb": 3076.09
+    },
+    {
+      "t_sec": 40.79,
+      "agg_fps": 239.85,
+      "p95_ms": 36.25,
+      "active_tracks": 212,
+      "vram_mb": 1375.0,
+      "rss_mb": 3076.34
+    },
+    {
+      "t_sec": 42.82,
+      "agg_fps": 239.95,
+      "p95_ms": 36.33,
+      "active_tracks": 224,
+      "vram_mb": 1375.0,
+      "rss_mb": 3076.46
+    },
+    {
+      "t_sec": 44.85,
+      "agg_fps": 239.92,
+      "p95_ms": 36.36,
+      "active_tracks": 242,
+      "vram_mb": 1375.0,
+      "rss_mb": 3077.22
+    },
+    {
+      "t_sec": 46.88,
+      "agg_fps": 239.88,
+      "p95_ms": 36.21,
+      "active_tracks": 241,
+      "vram_mb": 1375.0,
+      "rss_mb": 3077.34
+    },
+    {
+      "t_sec": 48.91,
+      "agg_fps": 240.09,
+      "p95_ms": 36.8,
+      "active_tracks": 242,
+      "vram_mb": 1375.0,
+      "rss_mb": 3077.84
+    },
+    {
+      "t_sec": 50.94,
+      "agg_fps": 240.04,
+      "p95_ms": 36.71,
+      "active_tracks": 199,
+      "vram_mb": 1375.0,
+      "rss_mb": 3078.09
+    },
+    {
+      "t_sec": 52.98,
+      "agg_fps": 240.01,
+      "p95_ms": 36.74,
+      "active_tracks": 178,
+      "vram_mb": 1375.0,
+      "rss_mb": 3078.09
+    },
+    {
+      "t_sec": 55.01,
+      "agg_fps": 239.95,
+      "p95_ms": 36.98,
+      "active_tracks": 168,
+      "vram_mb": 1375.0,
+      "rss_mb": 3078.47
+    },
+    {
+      "t_sec": 57.04,
+      "agg_fps": 240.11,
+      "p95_ms": 37.09,
+      "active_tracks": 154,
+      "vram_mb": 1375.0,
+      "rss_mb": 3078.59
+    },
+    {
+      "t_sec": 59.08,
+      "agg_fps": 239.98,
+      "p95_ms": 37.1,
+      "active_tracks": 164,
+      "vram_mb": 1375.0,
+      "rss_mb": 3078.71
+    },
+    {
+      "t_sec": 61.11,
+      "agg_fps": 240.08,
+      "p95_ms": 37.01,
+      "active_tracks": 160,
+      "vram_mb": 1375.0,
+      "rss_mb": 3078.84
+    }
+  ]
+}

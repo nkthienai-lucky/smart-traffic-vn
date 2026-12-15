@@ -708,6 +708,16 @@ def test_stagger_detect_and_sharded_profile_partition(tmp_path: Path) -> None:
     assert "vstack=inputs=3[out]" in cmd[fc_idx + 1]
     assert "scale_cuda=832:480:format=nv12:interp_algo=bilinear" in cmd[fc_idx + 1]
 
+    rtsp_cmd = build_shared_nvdec_command(
+        ["rtsp://127.0.0.1:8554/cam_01"],
+        target_width=832,
+        target_height=480,
+        loop_sources=True,
+    )
+    assert "-stream_loop" not in rtsp_cmd
+    rtsp_idx = rtsp_cmd.index("-rtsp_transport")
+    assert rtsp_cmd[rtsp_idx + 1] == "tcp"
+
 
 def test_zero_copy_cuda_dispatch_crop_reid_and_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
