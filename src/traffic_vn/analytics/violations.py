@@ -13,7 +13,8 @@ import numpy as np
 from traffic_vn.analytics.homography import (
     HomographyProjector,
     as_polygon_array,
-    point_in_polygon,
+    point_in_polygon_pts,
+    polygon_bbox,
 )
 from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES
 from traffic_vn.schemas import (
@@ -52,6 +53,7 @@ class _LanePolygonPx:
     cfg: LaneZoneConfig
     poly_px: list[Point2D]
     poly_arr: np.ndarray
+    bbox: tuple[float, float, float, float] | None
     unit_dir: Point2D | None
 
 
@@ -60,6 +62,7 @@ class _NoStopPolygonPx:
     cfg: NoStopZoneConfig
     poly_px: list[Point2D]
     poly_arr: np.ndarray
+    bbox: tuple[float, float, float, float] | None
 
 
 def _serialize_key(key: FsmKey) -> str:
@@ -96,6 +99,7 @@ class ViolationFSM:
                     cfg=lane,
                     poly_px=poly_px,
                     poly_arr=as_polygon_array(poly_px),
+                    bbox=polygon_bbox(poly_px),
                     unit_dir=unit_dir,
                 )
             )
@@ -108,6 +112,7 @@ class ViolationFSM:
                     cfg=zone,
                     poly_px=poly_px,
                     poly_arr=as_polygon_array(poly_px),
+                    bbox=polygon_bbox(poly_px),
                 )
             )
 
@@ -201,8 +206,11 @@ class ViolationFSM:
             )
             speed_kmh = speed_sample.speed_kmh if speed_sample is not None else None
 
+            fx, fy = foot_px
             containing_lanes = [
-                lane for lane in self._lanes if point_in_polygon(foot_px, lane.poly_arr)
+                lane
+                for lane in self._lanes
+                if point_in_polygon_pts(fx, fy, lane.poly_px, lane.bbox)
             ]
 
             # Evaluate lane rules (WRONG_WAY and WRONG_LANE) only for vehicle classes.
@@ -233,13 +241,18 @@ class ViolationFSM:
                     wl_key: FsmKey = (tid, "WRONG_LANE", lane.cfg.zone_id)
                     seen_keys_this_frame.add(wl_key)
                     wl_matched = tr.class_id not in lane.cfg.allowed_classes
+                    wl_ev = (
+                        {
+                            "zone_id": lane.cfg.zone_id,
+                            "allowed_classes": list(lane.cfg.allowed_classes),
+                        }
+                        if wl_matched
+                        else None
+                    )
                     self._step_entry(
                         key=wl_key,
                         matched=wl_matched,
-                        evidence={
-                            "zone_id": lane.cfg.zone_id,
-                            "allowed_classes": list(lane.cfg.allowed_classes),
-                        },
+                        evidence=wl_ev,
                         track=tr,
                         world_xy=world_xy,
                         speed_kmh=speed_kmh,
@@ -256,7 +269,7 @@ class ViolationFSM:
             for ns_zone in self._no_stop_zones:
                 if tr.class_id not in ns_zone.cfg.applicable_classes:
                     continue
-                if not point_in_polygon(foot_px, ns_zone.poly_arr):
+                if not point_in_polygon_pts(fx, fy, ns_zone.poly_px, ns_zone.bbox):
                     continue
                 ns_key: FsmKey = (tid, "ILLEGAL_STOP", ns_zone.cfg.zone_id)
                 seen_keys_this_frame.add(ns_key)
@@ -298,13 +311,18 @@ class ViolationFSM:
                 os_matched = speed_kmh is not None and speed_kmh > eff_limit + float(
                     self._rules.overspeed_tolerance_kmh
                 )
+                os_ev = (
+                    {
+                        "speed_limit_kmh": eff_limit,
+                        "tolerance_kmh": self._rules.overspeed_tolerance_kmh,
+                    }
+                    if os_matched
+                    else None
+                )
                 self._step_entry(
                     key=os_key,
                     matched=os_matched,
-                    evidence={
-                        "speed_limit_kmh": eff_limit,
-                        "tolerance_kmh": self._rules.overspeed_tolerance_kmh,
-                    },
+                    evidence=os_ev,
                     track=tr,
                     world_xy=world_xy,
                     speed_kmh=speed_kmh,
@@ -342,7 +360,7 @@ class ViolationFSM:
     def _angle_against_unit(dx: float, dy: float, allowed_unit: Point2D) -> float:
         dist = math.hypot(dx, dy)
         dot = (dx / dist) * allowed_unit[0] + (dy / dist) * allowed_unit[1]
-        cos_theta = float(np.clip(dot, -1.0, 1.0))
+        cos_theta = max(-1.0, min(1.0, float(dot)))
         return math.degrees(math.acos(cos_theta))
 
     def _check_wrong_way(
@@ -390,8 +408,16 @@ class ViolationFSM:
                     return (False, {})
                 if self._angle_against_unit(inner_dx, inner_dy, allowed_unit) <= min_angle:
                     return (False, {})
-                med_sx = float(np.median(step_dxs))
-                med_sy = float(np.median(step_dys))
+                step_dxs.sort()
+                step_dys.sort()
+                km = len(step_dxs)
+                mid = km // 2
+                med_sx = (
+                    step_dxs[mid] if (km & 1) == 1 else 0.5 * (step_dxs[mid - 1] + step_dxs[mid])
+                )
+                med_sy = (
+                    step_dys[mid] if (km & 1) == 1 else 0.5 * (step_dys[mid - 1] + step_dys[mid])
+                )
                 if math.hypot(med_sx, med_sy) <= 1e-6:
                     return (False, {})
                 if self._angle_against_unit(med_sx, med_sy, allowed_unit) <= min_angle:
@@ -465,7 +491,7 @@ class ViolationFSM:
         *,
         key: FsmKey,
         matched: bool,
-        evidence: dict[str, Any],
+        evidence: dict[str, Any] | None,
         track: TrackState,
         world_xy: Point2D | None,
         speed_kmh: float | None,
@@ -477,12 +503,17 @@ class ViolationFSM:
         out_events: list[ViolationEvent],
         out_states: dict[str, ViolationFsmState],
     ) -> None:
-        entry = self._entries.setdefault(key, _RuleEntry())
-        serialized = _serialize_key(key)
+        entry = self._entries.get(key)
 
         if not matched:
-            self._step_miss_only(key=key, out_states=out_states)
+            if entry is not None:
+                self._step_miss_only(key=key, out_states=out_states)
             return
+
+        if entry is None:
+            entry = _RuleEntry()
+            self._entries[key] = entry
+        serialized = _serialize_key(key)
 
         if entry.state == "IDLE":
             entry.state = "SUSPECT"
@@ -516,7 +547,7 @@ class ViolationFSM:
 
             class_name_str = CANONICAL_CLASSES[int(track.class_id)]
             class_name: CanonicalClassName = class_name_str  # type: ignore[assignment]
-            ev_payload = dict(evidence)
+            ev_payload = dict(evidence) if evidence else {}
             ev_payload["hit_frames"] = entry.hit_frames
             ev_payload["duration_sec"] = round(elapsed_sec, 3)
 

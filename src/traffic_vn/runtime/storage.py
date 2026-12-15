@@ -361,6 +361,9 @@ class SQLiteEventStore:
                 )
             for key, sig in updates:
                 self._persisted_plates[key] = sig
+            while len(self._persisted_plates) > 50_000:
+                oldest_key = next(iter(self._persisted_plates))
+                self._persisted_plates.pop(oldest_key, None)
 
     def record_telemetry(self, snap: TelemetrySnapshot) -> None:
         """Insert a single telemetry snapshot row."""
@@ -447,71 +450,93 @@ class SQLiteEventStore:
             )
             return [dict(r) for r in cur.fetchall()]
 
-    def upsert_global_track_links(self, links: Sequence[GlobalTrackLink]) -> None:
+    def upsert_global_track_links(
+        self,
+        links: Sequence[GlobalTrackLink],
+        *,
+        removed_global_ids: Sequence[str] = (),
+    ) -> None:
         """Persist cross-camera MTMC global track entities and local tracklet links."""
         with self._lock:
             self._ensure_open()
-            if not links:
+            if not links and not removed_global_ids:
                 return
             with self._db.transaction():
-                self._write_conn.executemany(
-                    """
-                    INSERT INTO global_tracks (
-                        global_id, class_name, plate_text, first_seen_ms, last_seen_ms
-                    ) VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(global_id) DO UPDATE SET
-                        plate_text = COALESCE(excluded.plate_text, global_tracks.plate_text),
-                        first_seen_ms = MIN(global_tracks.first_seen_ms, excluded.first_seen_ms),
-                        last_seen_ms = MAX(global_tracks.last_seen_ms, excluded.last_seen_ms)
-                    """,
-                    [
-                        (
-                            lk.global_id,
-                            lk.class_name,
-                            lk.plate_text,
-                            lk.first_seen_ms,
-                            lk.last_seen_ms,
-                        )
-                        for lk in links
-                    ],
-                )
-                self._write_conn.executemany(
-                    """
-                    INSERT INTO tracklet_links (
-                        camera_id, track_id, global_id, class_name, plate_text,
-                        match_tier, match_cost, visual_sim, st_penalty, first_seen_ms, last_seen_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(camera_id, track_id) DO UPDATE SET
-                        global_id = excluded.global_id,
-                        plate_text = COALESCE(excluded.plate_text, tracklet_links.plate_text),
-                        match_tier = excluded.match_tier,
-                        match_cost = excluded.match_cost,
-                        visual_sim = excluded.visual_sim,
-                        st_penalty = excluded.st_penalty,
-                        first_seen_ms = MIN(tracklet_links.first_seen_ms, excluded.first_seen_ms),
-                        last_seen_ms = MAX(tracklet_links.last_seen_ms, excluded.last_seen_ms)
-                    """,
-                    [
-                        (
-                            lk.camera_id,
-                            int(lk.track_id),
-                            lk.global_id,
-                            lk.class_name,
-                            lk.plate_text,
-                            lk.match_tier,
-                            float(lk.match_cost),
-                            float(lk.visual_sim),
-                            float(lk.st_penalty),
-                            int(lk.first_seen_ms),
-                            int(lk.last_seen_ms),
-                        )
-                        for lk in links
-                    ],
-                )
-                self._write_conn.execute(
-                    "DELETE FROM global_tracks WHERE global_id NOT IN "
-                    "(SELECT DISTINCT global_id FROM tracklet_links)"
-                )
+                candidate_gids: set[str] = {str(g) for g in removed_global_ids}
+                if links:
+                    for lk in links:
+                        row = self._write_conn.execute(
+                            "SELECT global_id FROM tracklet_links "
+                            "WHERE camera_id = ? AND track_id = ?",
+                            (lk.camera_id, int(lk.track_id)),
+                        ).fetchone()
+                        if row is not None and str(row[0]) != lk.global_id:
+                            candidate_gids.add(str(row[0]))
+                    self._write_conn.executemany(
+                        """
+                        INSERT INTO global_tracks (
+                            global_id, class_name, plate_text, first_seen_ms, last_seen_ms
+                        ) VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(global_id) DO UPDATE SET
+                            plate_text = COALESCE(excluded.plate_text, global_tracks.plate_text),
+                            first_seen_ms = MIN(
+                                global_tracks.first_seen_ms, excluded.first_seen_ms
+                            ),
+                            last_seen_ms = MAX(global_tracks.last_seen_ms, excluded.last_seen_ms)
+                        """,
+                        [
+                            (
+                                lk.global_id,
+                                lk.class_name,
+                                lk.plate_text,
+                                lk.first_seen_ms,
+                                lk.last_seen_ms,
+                            )
+                            for lk in links
+                        ],
+                    )
+                    self._write_conn.executemany(
+                        """
+                        INSERT INTO tracklet_links (
+                            camera_id, track_id, global_id, class_name, plate_text,
+                            match_tier, match_cost, visual_sim, st_penalty,
+                            first_seen_ms, last_seen_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(camera_id, track_id) DO UPDATE SET
+                            global_id = excluded.global_id,
+                            plate_text = COALESCE(excluded.plate_text, tracklet_links.plate_text),
+                            match_tier = excluded.match_tier,
+                            match_cost = excluded.match_cost,
+                            visual_sim = excluded.visual_sim,
+                            st_penalty = excluded.st_penalty,
+                            first_seen_ms = MIN(
+                                tracklet_links.first_seen_ms, excluded.first_seen_ms
+                            ),
+                            last_seen_ms = MAX(tracklet_links.last_seen_ms, excluded.last_seen_ms)
+                        """,
+                        [
+                            (
+                                lk.camera_id,
+                                int(lk.track_id),
+                                lk.global_id,
+                                lk.class_name,
+                                lk.plate_text,
+                                lk.match_tier,
+                                float(lk.match_cost),
+                                float(lk.visual_sim),
+                                float(lk.st_penalty),
+                                int(lk.first_seen_ms),
+                                int(lk.last_seen_ms),
+                            )
+                            for lk in links
+                        ],
+                    )
+                if candidate_gids:
+                    self._write_conn.executemany(
+                        "DELETE FROM global_tracks WHERE global_id = ? "
+                        "AND NOT EXISTS (SELECT 1 FROM tracklet_links WHERE global_id = ?)",
+                        [(g, g) for g in candidate_gids],
+                    )
 
     def record_plate_anomalies(self, anomalies: Sequence[PlateAnomalyEvent]) -> None:
         """Insert idempotent duplicate-plate clone/teleportation alerts."""

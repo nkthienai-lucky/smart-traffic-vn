@@ -1,0 +1,130 @@
+profile_name: edge_multicam_32cam_scale
+backend: trt_fp16
+ingest_kind: nvdec
+target_width: 832
+target_height: 480
+detect_stride: 2
+enable_lpr: false
+async_lpr: false
+enable_reid_mtmc: true
+reid_sync_interval_frames: 15
+ocr_backend: trt_fp32
+reid_backend: trt_fp16
+vehicle_model_path: models/trt/yolo11n_vn_v4_b16_fp16io.fp16.engine
+lpd_model_path: models/trt/lpd_pose_4corner.fp16.engine
+ocr_model_path: models/trt/lpr_ocr_nano_v2.fp32.engine
+reid_model_path: models/trt/osnet_ain_x0_5_vn_v3_b16_fp16io.fp16.engine
+db_path: runs/multicam_scale_32cam_events.db
+telemetry_interval_frames: 60
+streams:
+- camera_id: cam_01
+  source_uri: runs/video_proxy_32distinct/cam_01.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_02
+  source_uri: runs/video_proxy_32distinct/cam_02.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_03
+  source_uri: runs/video_proxy_32distinct/cam_03.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_04
+  source_uri: runs/video_proxy_32distinct/cam_04.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_05
+  source_uri: runs/video_proxy_32distinct/cam_05.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_06
+  source_uri: runs/video_proxy_32distinct/cam_06.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_07
+  source_uri: runs/video_proxy_32distinct/cam_07.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_08
+  source_uri: runs/video_proxy_32distinct/cam_08.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_09
+  source_uri: runs/video_proxy_32distinct/cam_09.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_10
+  source_uri: runs/video_proxy_32distinct/cam_10.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_11
+  source_uri: runs/video_proxy_32distinct/cam_11.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_12
+  source_uri: runs/video_proxy_32distinct/cam_12.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_13
+  source_uri: runs/video_proxy_32distinct/cam_13.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_14
+  source_uri: runs/video_proxy_32distinct/cam_14.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_15
+  source_uri: runs/video_proxy_32distinct/cam_15.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_16
+  source_uri: runs/video_proxy_32distinct/cam_16.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_17
+  source_uri: runs/video_proxy_32distinct/cam_17.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_18
+  source_uri: runs/video_proxy_32distinct/cam_18.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_19
+  source_uri: runs/video_proxy_32distinct/cam_19.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_20
+  source_uri: runs/video_proxy_32distinct/cam_20.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_21
+  source_uri: runs/video_proxy_32distinct/cam_21.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_22
+  source_uri: runs/video_proxy_32distinct/cam_22.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_23
+  source_uri: runs/video_proxy_32distinct/cam_23.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_24
+  source_uri: runs/video_proxy_32distinct/cam_24.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_25
+  source_uri: runs/video_proxy_32distinct/cam_25.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_26
+  source_uri: runs/video_proxy_32distinct/cam_26.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_27
+  source_uri: runs/video_proxy_32distinct/cam_27.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_28
+  source_uri: runs/video_proxy_32distinct/cam_28.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_29
+  source_uri: runs/video_proxy_32distinct/cam_29.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_30
+  source_uri: runs/video_proxy_32distinct/cam_30.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_31
+  source_uri: runs/video_proxy_32distinct/cam_31.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+- camera_id: cam_32
+  source_uri: runs/video_proxy_32distinct/cam_32.mp4
+  camera_config_path: configs/cameras/vid2107_105650.yaml
+transitions:
+- from_cam: cam_01
+  to_cam: cam_02
+  t_min_ms: 0
+  t_max_ms: 120000
+  mu_ms: 15000.0
+  sigma_ms: 10000.0
+  distance_m: 120.0
+- from_cam: cam_03
+  to_cam: cam_04
+  t_min_ms: 0
+  t_max_ms: 120000
+  mu_ms: 15000.0
+  sigma_ms: 10000.0
+  distance_m: 150.0

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import base64
+import importlib
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
@@ -123,6 +124,7 @@ class NanoReIDEmbedder:
         out_shape = self._runner.output_shape
         self._emb_dim = int(out_shape[1]) if len(out_shape) >= 2 and out_shape[1] else 512
         self._max_batch_size = max(1, int(max_batch_size))
+        self._gpu_norm_cache: dict[Any, tuple[Any, Any]] = {}
 
     @property
     def param_count(self) -> int:
@@ -185,6 +187,52 @@ class NanoReIDEmbedder:
         tensor = prepare_reid_batch_nchw(crops_bgr, input_hw=self._input_hw)
         raw = self._runner.infer(tensor)
         return _l2_normalize_rows(raw)
+
+    def predict_batch_cuda_crops(self, crops_rgb_cuda: Any) -> np.ndarray:
+        """Compute L2-normalized `(M, emb_dim)` embeddings from CUDA `[0..255]` RGB NCHW."""
+        cuda_infer_fn = getattr(self._runner, "infer_cuda_tensor", None)
+        if not callable(cuda_infer_fn):
+            raise RuntimeError("TensorRunner lacks infer_cuda_tensor")
+        torch = importlib.import_module("torch")
+        m = int(crops_rgb_cuda.shape[0])
+        if m == 0:
+            return np.empty((0, self._emb_dim), dtype=np.float32)
+
+        dev = crops_rgb_cuda.device
+        cached = self._gpu_norm_cache.get(dev)
+        if cached is None:
+            mean_t = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32, device=dev).view(
+                1, 3, 1, 1
+            )
+            std_t = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32, device=dev).view(
+                1, 3, 1, 1
+            )
+            cached = (mean_t, std_t)
+            self._gpu_norm_cache[dev] = cached
+        mean_t, std_t = cached
+        target_dtype = getattr(self._runner, "_input_dtype", torch.float32)
+        norm_t = ((crops_rgb_cuda.to(dtype=torch.float32) / 255.0) - mean_t) / std_t
+        if norm_t.dtype != target_dtype:
+            norm_t = norm_t.to(dtype=target_dtype)
+
+        static_bs = self._runner.input_shape[0]
+        step = int(static_bs) if (static_bs is not None and static_bs > 0) else self._max_batch_size
+        if m <= step and (static_bs is None or static_bs <= 0 or m == static_bs):
+            raw = cuda_infer_fn(norm_t.contiguous())
+            return _l2_normalize_rows(raw)
+
+        outs: list[np.ndarray] = []
+        for i in range(0, m, step):
+            chunk = norm_t[i : i + step].contiguous()
+            cur_n = int(chunk.shape[0])
+            if static_bs is not None and static_bs > 0 and cur_n < static_bs:
+                pad = chunk[-1:].expand(static_bs - cur_n, -1, -1, -1)
+                chunk = torch.cat([chunk, pad], dim=0).contiguous()
+                raw = cuda_infer_fn(chunk)[:cur_n]
+            else:
+                raw = cuda_infer_fn(chunk)
+            outs.append(_l2_normalize_rows(raw))
+        return np.vstack(outs)
 
     def predict(self, crop_bgr: np.ndarray) -> np.ndarray:
         """Compute single `(emb_dim,)` L2-normalized embedding."""

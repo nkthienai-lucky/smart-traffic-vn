@@ -8,7 +8,50 @@ from collections import deque
 import numpy as np
 
 from traffic_vn.analytics.homography import HomographyProjector
-from traffic_vn.schemas import SpeedConfig, SpeedSample, TrackState
+from traffic_vn.schemas import SpeedConfig, SpeedRejectReason, SpeedSample, TrackState
+
+_OBJ_NEW = object.__new__
+_SPEED_SAMPLE_FIELDS: frozenset[str] = frozenset(
+    {
+        "track_id",
+        "frame_idx",
+        "ts_ms",
+        "world_xy_m",
+        "meters_per_pixel",
+        "in_speed_roi",
+        "speed_kmh",
+        "rejected_reason",
+    }
+)
+
+
+def _fast_speed_sample(
+    track_id: int,
+    frame_idx: int,
+    ts_ms: int,
+    world_xy_m: tuple[float, float] | None,
+    meters_per_pixel: float | None,
+    in_speed_roi: bool,
+    speed_kmh: float | None,
+    rejected_reason: SpeedRejectReason | None,
+) -> SpeedSample:
+    m = _OBJ_NEW(SpeedSample)
+    object.__setattr__(
+        m,
+        "__dict__",
+        {
+            "track_id": track_id,
+            "frame_idx": frame_idx,
+            "ts_ms": ts_ms,
+            "world_xy_m": world_xy_m,
+            "meters_per_pixel": meters_per_pixel,
+            "in_speed_roi": in_speed_roi,
+            "speed_kmh": speed_kmh,
+            "rejected_reason": rejected_reason,
+        },
+    )
+    object.__setattr__(m, "__pydantic_fields_set__", set(_SPEED_SAMPLE_FIELDS))
+    return m
 
 
 def _fast_median_1d(arr: np.ndarray) -> float:
@@ -38,6 +81,18 @@ class SlidingWindowSpeedEstimator:
         ts_ms = int(track.ts_ms)
         self._last_seen_ts_ms[tid] = max(self._last_seen_ts_ms.get(tid, ts_ms), ts_ms)
 
+        if track.time_since_update > 0:
+            return _fast_speed_sample(
+                tid,
+                track.frame_idx,
+                ts_ms,
+                None,
+                None,
+                False,
+                None,
+                "coasting",
+            )
+
         u, v = self._projector.footpoint_from_xyxy(track.xyxy)
         world_xy, m_per_px, in_roi, reject_reason = self._projector.evaluate_point(
             u,
@@ -45,28 +100,16 @@ class SlidingWindowSpeedEstimator:
             max_meters_per_pixel=self._cfg.max_meters_per_pixel,
         )
 
-        if track.time_since_update > 0:
-            return SpeedSample.model_construct(
-                track_id=tid,
-                frame_idx=track.frame_idx,
-                ts_ms=ts_ms,
-                world_xy_m=world_xy,
-                meters_per_pixel=m_per_px,
-                in_speed_roi=in_roi,
-                speed_kmh=None,
-                rejected_reason="coasting",
-            )
-
         if reject_reason is not None or world_xy is None:
-            return SpeedSample.model_construct(
-                track_id=tid,
-                frame_idx=track.frame_idx,
-                ts_ms=ts_ms,
-                world_xy_m=world_xy,
-                meters_per_pixel=m_per_px,
-                in_speed_roi=in_roi,
-                speed_kmh=None,
-                rejected_reason=reject_reason or "behind_horizon",
+            return _fast_speed_sample(
+                tid,
+                track.frame_idx,
+                ts_ms,
+                world_xy,
+                m_per_px,
+                in_roi,
+                None,
+                reject_reason or "behind_horizon",
             )
 
         hist = self._history.setdefault(tid, deque())
@@ -95,81 +138,84 @@ class SlidingWindowSpeedEstimator:
         hist: deque[tuple[int, float, float]],
     ) -> SpeedSample:
         min_win_ms = self._cfg.min_window_sec * 1000.0
-        if len(hist) < self._cfg.min_samples or (hist[-1][0] - hist[0][0]) < min_win_ms:
-            return SpeedSample.model_construct(
-                track_id=tid,
-                frame_idx=track.frame_idx,
-                ts_ms=track.ts_ms,
-                world_xy_m=world_xy,
-                meters_per_pixel=m_per_px,
-                in_speed_roi=in_roi,
-                speed_kmh=None,
-                rejected_reason="insufficient_window",
+        n = len(hist)
+        if n < self._cfg.min_samples or (hist[-1][0] - hist[0][0]) < min_win_ms:
+            return _fast_speed_sample(
+                tid,
+                track.frame_idx,
+                track.ts_ms,
+                world_xy,
+                m_per_px,
+                in_roi,
+                None,
+                "insufficient_window",
             )
 
-        arr = np.asarray(hist, dtype=np.float64)
-        t_arr = arr[:, 0]
-        x_arr = arr[:, 1]
-        y_arr = arr[:, 2]
-
+        pts = list(hist)
         min_pair_ms = self._cfg.min_pair_dt_sec * 1000.0
-        dt_mat = t_arr[None, :] - t_arr[:, None]
-        row_idx, col_idx = np.nonzero(dt_mat >= min_pair_ms)
+        speeds_mps: list[float] = []
+        # Cap sampled vertices at <= 8 so O(m^2) strided pairs stay <= 28 per track.
+        step = 1 if n <= 8 else max(1, (n - 1) // 7)
+        sampled = pts[::step]
+        if sampled[-1][0] != pts[-1][0]:
+            sampled.append(pts[-1])
+        m = len(sampled)
+        for i in range(m - 1):
+            ti, xi, yi = sampled[i]
+            for j in range(i + 1, m):
+                tj, xj, yj = sampled[j]
+                dt_ms_p = tj - ti
+                if dt_ms_p < min_pair_ms:
+                    continue
+                inv_dt = 1000.0 / float(dt_ms_p)
+                spd = math.hypot((xj - xi) * inv_dt, (yj - yi) * inv_dt)
+                if math.isfinite(spd):
+                    speeds_mps.append(spd)
 
-        if row_idx.size > 0:
-            dt_s = dt_mat[row_idx, col_idx] / 1000.0
-            vx = (x_arr[col_idx] - x_arr[row_idx]) / dt_s
-            vy = (y_arr[col_idx] - y_arr[row_idx]) / dt_s
-            finite_mask = np.isfinite(vx) & np.isfinite(vy)
-            if not bool(np.any(finite_mask)):
-                return SpeedSample.model_construct(
-                    track_id=tid,
-                    frame_idx=track.frame_idx,
-                    ts_ms=track.ts_ms,
-                    world_xy_m=world_xy,
-                    meters_per_pixel=m_per_px,
-                    in_speed_roi=in_roi,
-                    speed_kmh=None,
-                    rejected_reason="implausible_speed",
-                )
-            speed_mps = np.hypot(vx[finite_mask], vy[finite_mask])
-            median_kmh = _fast_median_1d(speed_mps) * 3.6
+        if speeds_mps:
+            speeds_mps.sort()
+            k = len(speeds_mps)
+            mid = k // 2
+            med_mps = (
+                speeds_mps[mid] if (k & 1) == 1 else 0.5 * (speeds_mps[mid - 1] + speeds_mps[mid])
+            )
+            median_kmh = med_mps * 3.6
         else:
-            dt_ms = float(t_arr[-1] - t_arr[0])
+            dt_ms = float(pts[-1][0] - pts[0][0])
             if dt_ms <= 0.0:
-                return SpeedSample.model_construct(
-                    track_id=tid,
-                    frame_idx=track.frame_idx,
-                    ts_ms=track.ts_ms,
-                    world_xy_m=world_xy,
-                    meters_per_pixel=m_per_px,
-                    in_speed_roi=in_roi,
-                    speed_kmh=None,
-                    rejected_reason="insufficient_window",
+                return _fast_speed_sample(
+                    tid,
+                    track.frame_idx,
+                    track.ts_ms,
+                    world_xy,
+                    m_per_px,
+                    in_roi,
+                    None,
+                    "insufficient_window",
                 )
-            dist_m = math.hypot(float(x_arr[-1] - x_arr[0]), float(y_arr[-1] - y_arr[0]))
+            dist_m = math.hypot(pts[-1][1] - pts[0][1], pts[-1][2] - pts[0][2])
             median_kmh = (dist_m / (dt_ms / 1000.0)) * 3.6
         if not math.isfinite(median_kmh) or median_kmh > float(self._cfg.max_plausible_kmh):
-            return SpeedSample.model_construct(
-                track_id=tid,
-                frame_idx=track.frame_idx,
-                ts_ms=track.ts_ms,
-                world_xy_m=world_xy,
-                meters_per_pixel=m_per_px,
-                in_speed_roi=in_roi,
-                speed_kmh=None,
-                rejected_reason="implausible_speed",
+            return _fast_speed_sample(
+                tid,
+                track.frame_idx,
+                track.ts_ms,
+                world_xy,
+                m_per_px,
+                in_roi,
+                None,
+                "implausible_speed",
             )
 
-        return SpeedSample.model_construct(
-            track_id=tid,
-            frame_idx=track.frame_idx,
-            ts_ms=track.ts_ms,
-            world_xy_m=world_xy,
-            meters_per_pixel=m_per_px,
-            in_speed_roi=in_roi,
-            speed_kmh=max(0.0, median_kmh),
-            rejected_reason=None,
+        return _fast_speed_sample(
+            tid,
+            track.frame_idx,
+            track.ts_ms,
+            world_xy,
+            m_per_px,
+            in_roi,
+            max(0.0, median_kmh),
+            None,
         )
 
     def prune_stale_tracks(self, cutoff_ts_ms: int) -> None:

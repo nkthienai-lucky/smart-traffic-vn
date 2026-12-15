@@ -104,7 +104,7 @@ warn_unreachable = true
 disallow_any_generics = true
 
 [[tool.mypy.overrides]]
-module = ["cv2", "cv2.*", "cv_edge_sdk_rs", "cv_edge_sdk_rs.*", "gdown", "gdown.*", "imagehash", "imagehash.*", "ultralytics", "ultralytics.*", "onnxruntime", "onnxruntime.*", "onnxslim", "onnxslim.*", "openvino", "openvino.*", "pynvml", "rerun", "rerun.*", "scipy.*", "tensorrt", "tensorrt.*", "torch", "torch.*", "torchvision", "torchvision.*", "trackeval.*"]
+module = ["cv2", "cv2.*", "cv_edge_sdk_rs", "cv_edge_sdk_rs.*", "gdown", "gdown.*", "imagehash", "imagehash.*", "ultralytics", "ultralytics.*", "onnxruntime", "onnxruntime.*", "onnxslim", "onnxslim.*", "openvino", "openvino.*", "pynvml", "rerun", "rerun.*", "scipy.*", "tensorrt", "tensorrt.*", "torch", "torch.*", "torchvision", "torchvision.*", "trackeval.*", "triton", "triton.*"]
 ignore_missing_imports = true
 
 # torch is only installed by the `gpu` extra; CI type-checks the `cpu` env, where `nn.Module`

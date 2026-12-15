@@ -138,9 +138,11 @@ class OnlineMtmcAssociator:
         self._gid_members: dict[str, set[str]] = {}
         self._global_ema: dict[str, np.ndarray] = {}
         self._next_gid_seq = 1
-        self._seen_anomalies: set[tuple[str, str]] = set()
+        self._seen_anomalies: dict[tuple[str, str], None] = {}
         self.anomalies: list[PlateAnomalyEvent] = []
         self.retroactive_merges: list[tuple[str, str, str]] = []
+        self._pending_store_anomalies: list[PlateAnomalyEvent] = []
+        self._pending_removed_gids: list[str] = []
 
     @property
     def gallery(self) -> StreamingVectorGallery:
@@ -162,7 +164,7 @@ class OnlineMtmcAssociator:
         dedup_key = (plate, obs_b.uid)
         if dedup_key in self._seen_anomalies:
             return
-        self._seen_anomalies.add(dedup_key)
+        self._seen_anomalies[dedup_key] = None
         aid = f"ANOM-{uuid.uuid4().hex[:12]}"
         ev = PlateAnomalyEvent(
             anomaly_id=aid,
@@ -177,6 +179,7 @@ class OnlineMtmcAssociator:
             visual_sim=round(float(np.clip(sim, -1.0, 1.0)), 4),
         )
         self.anomalies.append(ev)
+        self._pending_store_anomalies.append(ev)
 
     def _check_st(self, a: TrackletObservation, b: TrackletObservation) -> StCheckResult:
         wa, wb = _sync_world_pair(a, b)
@@ -228,6 +231,7 @@ class OnlineMtmcAssociator:
         self._gid_members.setdefault(keeper_gid, set()).update(moved)
         self._global_ema.pop(loser_gid, None)
         self.retroactive_merges.append((loser_gid, keeper_gid, reason))
+        self._pending_removed_gids.append(loser_gid)
         return True
 
     def _update_qe_prototype(self, gid: str, obs: TrackletObservation) -> None:
@@ -855,6 +859,18 @@ class OnlineMtmcAssociator:
                 merged_pairs.append((loser, keeper))
         return merged_pairs
 
+    def pop_unpersisted_anomalies(self) -> list[PlateAnomalyEvent]:
+        """Drain newly recorded anomalies not yet written to SQLite."""
+        out = list(self._pending_store_anomalies)
+        self._pending_store_anomalies.clear()
+        return out
+
+    def pop_unpersisted_removed_gids(self) -> list[str]:
+        """Drain merged loser global_ids not yet pruned from SQLite `global_tracks`."""
+        out = list(self._pending_removed_gids)
+        self._pending_removed_gids.clear()
+        return out
+
     def evict_expired(self, current_ms: int) -> int:
         cutoff = int(current_ms) - int(round(self._cfg.window_sec * 1000.0))
         if cutoff <= 0:
@@ -869,6 +885,17 @@ class OnlineMtmcAssociator:
                 if not self._gid_members[gid]:
                     self._gid_members.pop(gid, None)
                     self._global_ema.pop(gid, None)
+        max_hist = 2000
+        if len(self.anomalies) > max_hist:
+            del self.anomalies[:-max_hist]
+        if len(self.retroactive_merges) > max_hist:
+            del self.retroactive_merges[:-max_hist]
+        if len(self._pending_store_anomalies) > max_hist:
+            del self._pending_store_anomalies[:-max_hist]
+        if len(self._pending_removed_gids) > max_hist:
+            del self._pending_removed_gids[:-max_hist]
+        while len(self._seen_anomalies) > max_hist * 2:
+            self._seen_anomalies.pop(next(iter(self._seen_anomalies)))
         return removed
 
 

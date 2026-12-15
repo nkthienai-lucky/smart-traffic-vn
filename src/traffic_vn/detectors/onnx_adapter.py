@@ -6,13 +6,18 @@ import contextlib
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import cv2
 import numpy as np
 import onnxruntime as ort
 
-from traffic_vn.detectors.base import postprocess_traffic_detections, sanitize_raw_detections
+from traffic_vn.detectors.base import (
+    pack_detection_batches,
+    postprocess_traffic_arrays,
+    postprocess_traffic_detections,
+    sanitize_raw_detections,
+)
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, get_logger
 from traffic_vn.schemas import Detection
@@ -353,6 +358,12 @@ class OnnxNanoDetector:
         for _ in range(max(1, iters)):
             self.predict(dummy)
 
+    def warmup_cuda_graphs(self, batch_sizes: Sequence[int]) -> None:
+        """Forward startup CUDA-graph warmup request if underlying runner supports it."""
+        fn = getattr(self._runner, "warmup_cuda_graphs", None)
+        if callable(fn):
+            fn(batch_sizes, imgsz=self._imgsz_hw)
+
     def _preprocess_blob(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, float, float, float]:
         padded, scale, pad_l, pad_t = letterbox_image(frame_bgr, new_shape=self._imgsz_hw)
         blob = cv2.dnn.blobFromImage(
@@ -372,13 +383,60 @@ class OnnxNanoDetector:
         """Run single-frame inference."""
         return self.predict_batch([frame_bgr])[0]
 
-    def predict_batch(self, frames_bgr: Sequence[np.ndarray]) -> list[list[Detection]]:
-        """Run inference over a sequence of frames (supports dynamic TRT GPU batched path)."""
+    def predict_batch(
+        self,
+        frames_bgr: Sequence[Any],
+        *,
+        ready_event: Any | None = None,
+    ) -> list[list[Detection]]:
+        """Run inference over CPU BGR arrays or CUDA RGB frame tensors (zero-copy TRT)."""
         if not frames_bgr:
             return []
 
         input_shape = self._runner.input_shape
         static_bs = input_shape[0] if input_shape else None
+        is_cuda_batch = bool(getattr(frames_bgr[0], "is_cuda", False))
+        cuda_batch_fn = getattr(self._runner, "infer_batch_cuda_rgb_letterbox", None)
+        if (
+            is_cuda_batch
+            and callable(cuda_batch_fn)
+            and not self._agnostic_nms
+            and (
+                static_bs is None
+                or len(frames_bgr) == static_bs
+                or (static_bs > 1 and len(frames_bgr) <= static_bs)
+            )
+        ):
+            cuda_kwargs: dict[str, Any] = {
+                "imgsz": self._imgsz_hw,
+                "conf_floor": self._decode_conf_floor,
+                "iou_thres": self._iou_thres,
+                "max_det": self._max_det,
+                "class_mode": self._class_mode,
+            }
+            if ready_event is not None:
+                cuda_kwargs["ready_event"] = ready_event
+            batch_res = cuda_batch_fn(frames_bgr, **cuda_kwargs)
+            outputs: list[list[Detection]] = []
+            for frame, (boxes_xyxy, confs, cids) in zip(frames_bgr, batch_res, strict=True):
+                shape = tuple(int(d) for d in frame.shape)
+                if len(shape) == 2:
+                    fh, fw = (shape[0] * 2) // 3, shape[1]
+                elif len(shape) == 3 and shape[0] in (1, 3, 4) and shape[2] not in (1, 3, 4):
+                    fh, fw = shape[1], shape[2]
+                else:
+                    fh, fw = shape[0], shape[1]
+                decoded = sanitize_raw_detections(
+                    boxes_xyxy,
+                    confs,
+                    cids,
+                    fw,
+                    fh,
+                    logger=self._logger,
+                )
+                outputs.append(self._filter_and_postprocess(decoded))
+            return outputs
+
         gpu_batch_fn = getattr(self._runner, "infer_batch_bgr_letterbox", None)
         if (
             callable(gpu_batch_fn)
@@ -394,7 +452,7 @@ class OnnxNanoDetector:
                 max_det=self._max_det,
                 class_mode=self._class_mode,
             )
-            outputs: list[list[Detection]] = []
+            outputs = []
             for frame, (boxes_xyxy, confs, cids) in zip(frames_bgr, batch_res, strict=True):
                 fh, fw = frame.shape[:2]
                 decoded = sanitize_raw_detections(
@@ -459,3 +517,98 @@ class OnnxNanoDetector:
             )
             outputs.append(self._filter_and_postprocess(decoded))
         return outputs
+
+    def predict_batch_packed(
+        self,
+        frames_bgr: Sequence[Any],
+        *,
+        ready_event: Any | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, list[int]]:
+        """Run batched inference and return packed `(boxes_f32 [N,5], classes_i64 [N], offsets)`."""
+        if not frames_bgr:
+            return np.empty((0, 5), dtype=np.float32), np.empty((0,), dtype=np.int64), [0]
+
+        input_shape = self._runner.input_shape
+        static_bs = input_shape[0] if input_shape else None
+        is_cuda_batch = bool(getattr(frames_bgr[0], "is_cuda", False))
+        cuda_batch_fn = getattr(self._runner, "infer_batch_cuda_rgb_letterbox", None)
+        gpu_batch_fn = getattr(self._runner, "infer_batch_bgr_letterbox", None)
+
+        raw_batch: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None
+        if (
+            is_cuda_batch
+            and callable(cuda_batch_fn)
+            and not self._agnostic_nms
+            and (
+                static_bs is None
+                or len(frames_bgr) == static_bs
+                or (static_bs > 1 and len(frames_bgr) <= static_bs)
+            )
+        ):
+            cuda_kwargs: dict[str, Any] = {
+                "imgsz": self._imgsz_hw,
+                "conf_floor": self._decode_conf_floor,
+                "iou_thres": self._iou_thres,
+                "max_det": self._max_det,
+                "class_mode": self._class_mode,
+            }
+            if ready_event is not None:
+                cuda_kwargs["ready_event"] = ready_event
+            raw_batch = cuda_batch_fn(frames_bgr, **cuda_kwargs)
+        elif (
+            not is_cuda_batch
+            and callable(gpu_batch_fn)
+            and not self._agnostic_nms
+            and len(frames_bgr) > 1
+            and (static_bs is None or (static_bs > 1 and len(frames_bgr) <= static_bs))
+        ):
+            raw_batch = gpu_batch_fn(
+                frames_bgr,
+                imgsz=self._imgsz_hw,
+                conf_floor=self._decode_conf_floor,
+                iou_thres=self._iou_thres,
+                max_det=self._max_det,
+                class_mode=self._class_mode,
+            )
+
+        if raw_batch is None:
+            return pack_detection_batches(self.predict_batch(frames_bgr, ready_event=ready_event))
+
+        packed_boxes_list: list[np.ndarray] = []
+        packed_cids_list: list[np.ndarray] = []
+        offsets: list[int] = [0]
+        total = 0
+        same_iou = max(0.60, float(self._iou_thres))
+        for frame, (boxes_xyxy, confs, cids) in zip(frames_bgr, raw_batch, strict=True):
+            shape = tuple(int(d) for d in frame.shape)
+            if len(shape) == 2:
+                fh, fw = (shape[0] * 2) // 3, shape[1]
+            elif len(shape) == 3 and shape[0] in (1, 3, 4) and shape[2] not in (1, 3, 4):
+                fh, fw = shape[1], shape[2]
+            else:
+                fh, fw = shape[0], shape[1]
+            pb, pc = postprocess_traffic_arrays(
+                boxes_xyxy,
+                confs,
+                cids,
+                fw,
+                fh,
+                conf_floor_by_class=self._conf_floor_by_class or None,
+                default_conf_floor=self._conf_floor,
+                traffic_postprocess=self._traffic_postprocess,
+                same_class_iou_thres=same_iou,
+                suppress_riders=self._suppress_riders,
+            )
+            if len(pb) > 0:
+                packed_boxes_list.append(pb)
+                packed_cids_list.append(pc)
+                total += len(pb)
+            offsets.append(total)
+
+        if total == 0:
+            return np.empty((0, 5), dtype=np.float32), np.empty((0,), dtype=np.int64), offsets
+        return (
+            np.concatenate(packed_boxes_list, axis=0),
+            np.concatenate(packed_cids_list, axis=0),
+            offsets,
+        )

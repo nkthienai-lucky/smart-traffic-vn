@@ -66,7 +66,7 @@ class DualPrototypePooler:
         self._gamma = float(softmax_gamma)
         self._obs: dict[int, list[_ObsRecord]] = {}
 
-    def add_observation(
+    def add_observation_fast(
         self,
         track_id: int,
         emb: np.ndarray,
@@ -74,7 +74,8 @@ class DualPrototypePooler:
         quality: float,
         part_vis: tuple[float, float] = (1.0, 1.0),
         attr_hist: np.ndarray | None = None,
-    ) -> TrackletPrototype:
+    ) -> None:
+        """Append a Re-ID observation without eagerly recomputing the prototype."""
         vec = _norm_vec(np.asarray(emb, dtype=np.float32))
         buf = self._obs.setdefault(int(track_id), [])
         buf.append(
@@ -88,7 +89,28 @@ class DualPrototypePooler:
         if len(buf) > self._cfg.max_keyframes_per_track:
             buf.sort(key=lambda r: r.quality, reverse=True)
             del buf[self._cfg.max_keyframes_per_track :]
+
+    def add_observation(
+        self,
+        track_id: int,
+        emb: np.ndarray,
+        *,
+        quality: float,
+        part_vis: tuple[float, float] = (1.0, 1.0),
+        attr_hist: np.ndarray | None = None,
+    ) -> TrackletPrototype:
+        self.add_observation_fast(
+            track_id,
+            emb,
+            quality=quality,
+            part_vis=part_vis,
+            attr_hist=attr_hist,
+        )
         return self.get_prototype(int(track_id))
+
+    def has_track(self, track_id: int) -> bool:
+        """Return True if at least one prototype observation exists for `track_id`."""
+        return int(track_id) in self._obs
 
     def get_prototype(self, track_id: int) -> TrackletPrototype:
         buf = self._obs.get(int(track_id), [])

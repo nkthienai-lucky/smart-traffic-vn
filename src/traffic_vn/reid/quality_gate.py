@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -34,6 +34,26 @@ class KeyframeCandidate:
     quality: float
     reason: TriggerReason
     part_vis: tuple[float, float]
+
+
+@dataclass(slots=True)
+class GeoSurvivor:
+    """Track observation passing geometric quality gate, awaiting Laplacian sharpness check."""
+
+    track_id: int
+    class_name: str
+    xyxy: tuple[float, float, float, float]
+    geom_q: float
+    reason: TriggerReason
+    over_base_budget: bool
+    is_exit_roi: bool
+    heading_rad: float | None
+    aspect_wh: float
+    part_vis: tuple[float, float]
+    ix1: int
+    iy1: int
+    ix2: int
+    iy2: int
 
 
 @dataclass(slots=True)
@@ -121,25 +141,25 @@ class LazyQualityGate:
         for tid in [k for k in self._hist if k not in active_ids]:
             self._hist.pop(tid, None)
 
-    def select(
+    def select_geometry_candidates(
         self,
-        frame_bgr: np.ndarray,
         tracks: Sequence[TrackState],
         *,
         frame_idx: int,
         ts_ms: int,
-    ) -> list[KeyframeCandidate]:
-        """Select keyframe candidates needing Re-ID embedding extraction this frame."""
-        if frame_bgr.size == 0 or not tracks:
+        frame_wh: tuple[int, int],
+    ) -> list[GeoSurvivor]:
+        """Run cheap geometry/trigger filters without touching pixels (for batched GPU crops)."""
+        del ts_ms
+        fw, fh = int(frame_wh[0]), int(frame_wh[1])
+        if not tracks or fw <= 0 or fh <= 0:
             return []
-
-        fh, fw = frame_bgr.shape[:2]
         active_tracks = [t for t in tracks if t.time_since_update == 0]
         if not active_tracks:
             return []
 
         boxes = np.asarray([t.xyxy for t in active_tracks], dtype=np.float64)
-        selected: list[KeyframeCandidate] = []
+        survivors: list[GeoSurvivor] = []
         viewpoint_rad_thres = self._cfg.viewpoint_angle_deg
         exit_margin_x = 0.06 * float(fw)
         exit_margin_y = 0.06 * float(fh)
@@ -178,7 +198,6 @@ class LazyQualityGate:
             if area < min_area:
                 continue
 
-            # Border truncation estimate
             clipped_w = max(0.0, min(float(fw), x2) - max(0.0, x1))
             clipped_h = max(0.0, min(float(fh), y2) - max(0.0, y1))
             vis_ratio = (clipped_w * clipped_h) / area
@@ -198,7 +217,6 @@ class LazyQualityGate:
                 or y1 <= exit_margin_y
                 or y2 >= float(fh) - exit_margin_y
             )
-
             is_exit_roi = near_border and (frame_idx - hist.last_emit_frame) >= 6
             reason: TriggerReason | None = None
             if hist.keyframes_emitted == 0:
@@ -219,7 +237,6 @@ class LazyQualityGate:
             elif is_exit_roi:
                 reason = "EXIT_ROI"
 
-            # Cheap geometric quality estimate before touching crop pixels
             s_area = min(1.0, math.sqrt(area / max(1.0, min_area * 16.0)))
             geom_q = (
                 0.25 * float(tr.conf)
@@ -236,24 +253,59 @@ class LazyQualityGate:
                 else:
                     continue
 
-            # Touch crop pixels ONLY for survivors to compute Laplacian sharpness
             ix1 = max(0, int(math.floor(x1)))
             iy1 = max(0, int(math.floor(y1)))
             ix2 = min(fw, int(math.ceil(x2)))
             iy2 = min(fh, int(math.ceil(y2)))
             if ix2 <= ix1 + 4 or iy2 <= iy1 + 4:
                 continue
-            patch = cv2.resize(frame_bgr[iy1:iy2, ix1:ix2], (96, 96), interpolation=cv2.INTER_AREA)
-            gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
-            lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-            s_sharp = min(1.0, lap_var / max(1.0, self._cfg.sharpness_ref))
-            quality = min(1.0, max(0.0, geom_q + 0.15 * s_sharp))
 
-            if over_base_budget:
+            part_vis = (round(1.0 - upper_occ, 4), round(1.0 - lower_occ, 4))
+            survivors.append(
+                GeoSurvivor(
+                    track_id=int(tr.track_id),
+                    class_name=cls_name,
+                    xyxy=(float(x1), float(y1), float(x2), float(y2)),
+                    geom_q=geom_q,
+                    reason=reason,
+                    over_base_budget=over_base_budget,
+                    is_exit_roi=is_exit_roi,
+                    heading_rad=heading_rad,
+                    aspect_wh=aspect_wh,
+                    part_vis=part_vis,
+                    ix1=ix1,
+                    iy1=iy1,
+                    ix2=ix2,
+                    iy2=iy2,
+                )
+            )
+        return survivors
+
+    def finalize_candidates_with_sharpness(
+        self,
+        survivors: Sequence[GeoSurvivor],
+        lap_vars: Sequence[float],
+        *,
+        frame_idx: int,
+        ts_ms: int,
+    ) -> list[tuple[int, KeyframeCandidate]]:
+        """Finalize geometric survivors using precomputed Laplacian variances.
+
+        Returns list of `(survivor_index, KeyframeCandidate)` preserving mapping back to crops.
+        """
+        selected: list[tuple[int, KeyframeCandidate]] = []
+        sharp_ref = max(1.0, self._cfg.sharpness_ref)
+        for s_idx, (surv, lap_var) in enumerate(zip(survivors, lap_vars, strict=True)):
+            hist = self._hist.setdefault(int(surv.track_id), _TrackGateHistory())
+            s_sharp = min(1.0, float(lap_var) / sharp_ref)
+            quality = min(1.0, max(0.0, surv.geom_q + 0.15 * s_sharp))
+            reason: TriggerReason = surv.reason
+
+            if surv.over_base_budget:
                 if (
                     reason == "VIEWPOINT_SHIFT"
                     and quality <= hist.best_quality + 0.08
-                    and is_exit_roi
+                    and surv.is_exit_roi
                 ):
                     reason = "EXIT_ROI"
                 if reason not in {"QUALITY_REFRESH", "VIEWPOINT_SHIFT", "EXIT_ROI"}:
@@ -263,25 +315,82 @@ class LazyQualityGate:
             elif reason == "QUALITY_REFRESH" and quality <= hist.best_quality + 0.05:
                 continue
 
-            part_vis = (round(1.0 - upper_occ, 4), round(1.0 - lower_occ, 4))
             hist.keyframes_emitted += 1
             hist.last_emit_frame = frame_idx
             hist.best_quality = max(hist.best_quality, quality)
-            if heading_rad is not None:
-                hist.last_heading_rad = heading_rad
-            hist.last_aspect_wh = aspect_wh
+            if surv.heading_rad is not None:
+                hist.last_heading_rad = surv.heading_rad
+            hist.last_aspect_wh = surv.aspect_wh
             self.selected_keyframes += 1
 
             selected.append(
-                KeyframeCandidate(
-                    track_id=int(tr.track_id),
-                    class_name=cls_name,
-                    frame_idx=frame_idx,
-                    ts_ms=ts_ms,
-                    xyxy=(float(x1), float(y1), float(x2), float(y2)),
-                    quality=round(quality, 4),
-                    reason=reason,
-                    part_vis=part_vis,
+                (
+                    s_idx,
+                    KeyframeCandidate(
+                        track_id=surv.track_id,
+                        class_name=surv.class_name,
+                        frame_idx=frame_idx,
+                        ts_ms=ts_ms,
+                        xyxy=surv.xyxy,
+                        quality=round(quality, 4),
+                        reason=reason,
+                        part_vis=surv.part_vis,
+                    ),
                 )
             )
         return selected
+
+    def select(
+        self,
+        frame_bgr: np.ndarray | None,
+        tracks: Sequence[TrackState],
+        *,
+        frame_idx: int,
+        ts_ms: int,
+        frame_wh: tuple[int, int] | None = None,
+        crop_fn: Callable[[int, int, int, int], np.ndarray] | None = None,
+    ) -> list[KeyframeCandidate]:
+        """Select keyframe candidates needing Re-ID embedding extraction this frame."""
+        if not tracks:
+            return []
+        if frame_wh is not None:
+            fw, fh = int(frame_wh[0]), int(frame_wh[1])
+        elif frame_bgr is not None and frame_bgr.size > 0:
+            fh, fw = frame_bgr.shape[:2]
+        else:
+            return []
+        if fw <= 0 or fh <= 0:
+            return []
+        if crop_fn is None and (frame_bgr is None or frame_bgr.size == 0):
+            return []
+
+        survivors = self.select_geometry_candidates(
+            tracks, frame_idx=frame_idx, ts_ms=ts_ms, frame_wh=(fw, fh)
+        )
+        if not survivors:
+            return []
+
+        valid_survs: list[GeoSurvivor] = []
+        lap_vars: list[float] = []
+        for surv in survivors:
+            crop_bgr = (
+                crop_fn(surv.ix1, surv.iy1, surv.ix2, surv.iy2) if crop_fn is not None else None
+            )
+            if crop_bgr is None:
+                assert frame_bgr is not None
+                crop_bgr = frame_bgr[surv.iy1 : surv.iy2, surv.ix1 : surv.ix2]
+            if crop_bgr.size == 0:
+                continue
+            patch = cv2.resize(crop_bgr, (96, 96), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+            lap_vars.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
+            valid_survs.append(surv)
+
+        if not valid_survs:
+            return []
+        return [
+            cand
+            for _, cand in self.finalize_candidates_with_sharpness(
+                valid_survs, lap_vars, frame_idx=frame_idx, ts_ms=ts_ms
+            )
+        ]

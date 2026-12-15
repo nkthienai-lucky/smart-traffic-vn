@@ -99,13 +99,14 @@ class TrafficAnalyticsEngine:
             stale_ids = [
                 tid for tid, last_ts in self._last_seen_ts_ms.items() if last_ts < cutoff_ts_ms
             ]
-            for tid in stale_ids:
-                self._last_seen_ts_ms.pop(tid, None)
-            self.speed_estimator.prune_stale_tracks(cutoff_ts_ms)
-            self.line_counter.prune_stale_tracks(cutoff_ts_ms)
-            self.violation_fsm.prune_stale_tracks(cutoff_ts_ms)
+            if stale_ids:
+                for tid in stale_ids:
+                    self._last_seen_ts_ms.pop(tid, None)
+                self.speed_estimator.prune_stale_tracks(cutoff_ts_ms)
+                self.line_counter.prune_stale_tracks(cutoff_ts_ms)
+                self.violation_fsm.prune_stale_tracks(cutoff_ts_ms)
 
-        return AnalyticsFrameResult(
+        return AnalyticsFrameResult.model_construct(
             camera_id=self._config.camera_id,
             frame_idx=frame_idx,
             ts_ms=ts_ms,

@@ -109,6 +109,9 @@ class _ArrayCalibrator(_CalibratorBase):  # type: ignore[misc]
             )
             for arr in inputs
         ]
+        cuda_mod = getattr(torch, "cuda", None)
+        if cuda_mod is not None and callable(getattr(cuda_mod, "synchronize", None)):
+            cuda_mod.synchronize()
         return [int(buf.data_ptr()) for buf in self._device_bufs]
 
     def read_calibration_cache(self) -> bytes | None:
@@ -226,6 +229,7 @@ def build_trt_engine(
     max_batch: int = 4,
     imgsz_hw: tuple[int, int] | None = None,
     fp32_from_layer_substring: str | None = None,
+    fp16_io: bool = False,
 ) -> Path:
     """Compile a static/dynamic ONNX model into a TensorRT 10.x FP32/FP16/INT8 CUDA engine."""
     import tensorrt as trt
@@ -265,11 +269,23 @@ def build_trt_engine(
             (max_batch, c_dim, h_dim, w_dim),
         )
         config.add_optimization_profile(profile)
+        if precision == "int8" and calibrator is not None:
+            calib_bs = max(1, int(calibrator.get_batch_size()))
+            calib_shape = (calib_bs, c_dim, h_dim, w_dim)
+            calib_profile = builder.create_optimization_profile()
+            calib_profile.set_shape(in_tensor.name, calib_shape, calib_shape, calib_shape)
+            config.set_calibration_profile(calib_profile)
 
     if precision == "fp32":
         config.clear_flag(trt.BuilderFlag.TF32)
     elif precision == "fp16":
         config.set_flag(trt.BuilderFlag.FP16)
+        if fp16_io and fp32_from_layer_substring is None:
+            in_tensor.dtype = trt.DataType.HALF
+            for out_idx in range(network.num_outputs):
+                out_t = network.get_output(out_idx)
+                if out_t is not None:
+                    out_t.dtype = trt.DataType.HALF
         if fp32_from_layer_substring is not None:
             config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
             fp32_compute_types = {
@@ -516,6 +532,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=Path("eval/results/M5_precision_gate_int8.json"),
     )
     parser.add_argument(
+        "--only-vehicle",
+        action="store_true",
+        help="Export only the vehicle detector stage (skips LPD, OCR, ReID, and full LPR gate).",
+    )
+    parser.add_argument("--vehicle-opt-batch", type=int, default=1)
+    parser.add_argument("--vehicle-max-batch", type=int, default=4)
+    parser.add_argument("--reid-opt-batch", type=int, default=8)
+    parser.add_argument("--reid-max-batch", type=int, default=32)
+    parser.add_argument(
+        "--reid-suffix",
+        type=str,
+        default="",
+        help="Optional filename suffix for exported Re-ID engines (e.g. _b16_fp16io).",
+    )
+    parser.add_argument(
+        "--fp16-io",
+        action="store_true",
+        help="Set TensorRT network input/output tensor dtypes to HALF (FP16) for fp16 builds.",
+    )
+    parser.add_argument(
+        "--vehicle-suffix",
+        type=str,
+        default="",
+        help="Optional filename suffix for exported vehicle engines (e.g. _b32).",
+    )
+    parser.add_argument(
         "--strict-gate",
         action="store_true",
         help="Exit with code 2 when CV_MODEL_004 INT8 precision gate fails.",
@@ -556,8 +598,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     trt_dir = Path("models/trt")
     ov_dir = Path("models/openvino")
 
-    def _stage_paths(onnx_path: Path) -> dict[str, Path]:
-        stem = onnx_path.stem
+    def _stage_paths(onnx_path: Path, *, suffix: str = "") -> dict[str, Path]:
+        stem = f"{onnx_path.stem}{suffix}"
         return {
             "onnx": onnx_path,
             "fp16": trt_dir / f"{stem}.fp16.engine",
@@ -567,11 +609,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
 
     model_map: dict[Literal["vehicle", "lpd", "ocr"], dict[str, Path]] = {
-        "vehicle": _stage_paths(veh_onnx),
-        "lpd": _stage_paths(lpd_onnx),
-        "ocr": _stage_paths(ocr_onnx),
+        "vehicle": _stage_paths(veh_onnx, suffix=str(args.vehicle_suffix)),
     }
-    reid_paths = _stage_paths(reid_onnx) if reid_onnx is not None else None
+    if not args.only_vehicle:
+        model_map["lpd"] = _stage_paths(lpd_onnx)
+        model_map["ocr"] = _stage_paths(ocr_onnx)
+    reid_paths = (
+        _stage_paths(reid_onnx, suffix=str(args.reid_suffix))
+        if (reid_onnx is not None and (not args.only_vehicle or args.reid_onnx is not None))
+        else None
+    )
 
     summary: dict[str, Any] = {}
     if args.target in {"openvino", "all"}:
@@ -591,7 +638,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     paths["onnx"],
                     paths["fp16"],
                     precision="fp16",
+                    opt_batch=args.vehicle_opt_batch if stage == "vehicle" else 1,
+                    max_batch=args.vehicle_max_batch if stage == "vehicle" else 4,
                     imgsz_hw=veh_imgsz_hw if stage == "vehicle" else None,
+                    fp16_io=bool(args.fp16_io),
                 )
             )
         if reid_paths is not None:
@@ -601,9 +651,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     reid_paths["fp16"],
                     precision="fp16",
                     min_batch=1,
-                    opt_batch=8,
-                    max_batch=32,
+                    opt_batch=int(args.reid_opt_batch),
+                    max_batch=int(args.reid_max_batch),
                     imgsz_hw=(256, 192),
+                    fp16_io=bool(args.fp16_io),
                 )
             )
 
@@ -615,6 +666,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     paths["onnx"],
                     paths["fp32"],
                     precision="fp32",
+                    opt_batch=args.vehicle_opt_batch if stage == "vehicle" else 1,
+                    max_batch=args.vehicle_max_batch if stage == "vehicle" else 4,
                     imgsz_hw=veh_imgsz_hw if stage == "vehicle" else None,
                 )
             )
@@ -665,6 +718,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
         ]
         for stage, batch_loader in calib_specs:
+            if stage not in model_map:
+                continue
             paths = model_map[stage]
             sha_prefix = _sha256_file(paths["onnx"])[:12]
             cache_file = (
@@ -678,19 +733,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                     paths["int8"],
                     precision="int8",
                     calibrator=calibrator,
+                    opt_batch=args.vehicle_opt_batch if stage == "vehicle" else 1,
+                    max_batch=args.vehicle_max_batch if stage == "vehicle" else 4,
                     imgsz_hw=veh_imgsz_hw if stage == "vehicle" else None,
                 )
             )
 
-        gate = run_precision_gate(
-            vn_ft_dir=vn_ft_dir,
-            lpd_dir=lpd_dir,
-            lpr_dir=lpr_dir,
-            models=model_map,
-            out_json=args.out_gate_json,
-        )
-        summary["precision_gate_report"] = str(args.out_gate_json)
-        summary["precision_gate_all_passed"] = gate.all_passed
+        if not args.only_vehicle:
+            gate = run_precision_gate(
+                vn_ft_dir=vn_ft_dir,
+                lpd_dir=lpd_dir,
+                lpr_dir=lpr_dir,
+                models=model_map,
+                out_json=args.out_gate_json,
+            )
+            summary["precision_gate_report"] = str(args.out_gate_json)
+            summary["precision_gate_all_passed"] = gate.all_passed
 
     print(json.dumps(summary, indent=2))
     if args.strict_gate and summary.get("precision_gate_all_passed") is False:

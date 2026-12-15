@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import queue
 import resource
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,10 +18,12 @@ from typing import Any
 import cv2
 import numpy as np
 import yaml
+from cv_edge_sdk.tracking.tracker import RustMultiCamEngine
 
 from traffic_vn.analytics.homography import load_camera_config
 from traffic_vn.analytics.pipeline import TrafficAnalyticsEngine
 from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES
+from traffic_vn.detectors.base import pack_detection_batches
 from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
 from traffic_vn.errors import AppError, ErrorCode
 from traffic_vn.logging_utils import StructuredLogger, get_logger
@@ -44,17 +47,47 @@ from traffic_vn.runtime.storage import SQLiteEventStore
 from traffic_vn.schemas import (
     AnalyticsFrameResult,
     CameraCalibrationConfig,
+    CanonicalClassId,
+    CanonicalClassName,
     Detection,
+    FlowCountEvent,
     GlobalTrackLink,
     MultiCamProfileConfig,
     PerspectiveTrackerConfig,
     TelemetrySnapshot,
     TrackPlateState,
     TrackState,
+    ViolationEvent,
+    ViolationType,
 )
-from traffic_vn.tracking.perspective_tracker import PerspectiveCBIoUTracker
+from traffic_vn.tracking.perspective_tracker import PerspectiveCBIoUTracker, _fast_track_state
 
 _VEHICLE_REID_CLASSES: frozenset[int] = frozenset({0, 1, 2, 3})
+
+
+def _is_cuda_frame(frame: Any) -> bool:
+    return bool(getattr(frame, "is_cuda", False))
+
+
+def _cuda_crop_to_bgr(frame: Any, ix1: int, iy1: int, ix2: int, iy2: int) -> np.ndarray:
+    """Slice a tiny RGB CUDA tensor bbox crop and transfer only the crop to CPU uint8 BGR."""
+    shape = tuple(int(d) for d in frame.shape)
+    if len(shape) == 3 and shape[0] in (1, 3, 4) and shape[2] not in (1, 3, 4):
+        crop_t = frame[:, iy1:iy2, ix1:ix2].permute(1, 2, 0).flip(-1)
+    else:
+        crop_t = frame[iy1:iy2, ix1:ix2, :].flip(-1)
+    return np.ascontiguousarray(crop_t.detach().cpu().numpy(), dtype=np.uint8)
+
+
+def _cuda_frame_to_bgr(frame: Any) -> np.ndarray:
+    """Convert a full CUDA RGB tensor to CPU uint8 BGR only if a CPU caller explicitly needs it."""
+    shape = tuple(int(d) for d in frame.shape)
+    t_hwc = (
+        frame.permute(1, 2, 0).flip(-1)
+        if (len(shape) == 3 and shape[0] in (1, 3, 4) and shape[2] not in (1, 3, 4))
+        else frame.flip(-1)
+    )
+    return np.ascontiguousarray(t_hwc.detach().cpu().numpy(), dtype=np.uint8)
 
 
 @dataclass(slots=True)
@@ -86,7 +119,7 @@ class _HudBatchJob:
 class _ReidBatchJob:
     """Latest Re-ID + MTMC batch snapshot queued into a 1-slot drop-oldest mailbox."""
 
-    frames_by_cam: dict[str, tuple[np.ndarray, int, int]]
+    frames_by_cam: dict[str, tuple[Any, int, int]]
     per_cam_tracks: dict[str, list[TrackState]]
     per_cam_plates: dict[str, dict[int, TrackPlateState]]
     per_cam_analytics: dict[str, AnalyticsFrameResult]
@@ -142,8 +175,60 @@ class MultiCamFrameHub:
         self._latest_frames: dict[str, np.ndarray] = {}
         self._grid_hub = LiveFrameHub()
         self._viewers = 0
+        self._overlay_seq: int = 0
+        self._latest_overlay: dict[str, Any] = {}
+        self._cam_seq: dict[str, int] = {}
+        self._cam_sig: dict[str, tuple[Any, ...]] = {}
         for cid in camera_ids:
-            self._hubs[str(cid)] = LiveFrameHub()
+            cid_s = str(cid)
+            self._hubs[cid_s] = LiveFrameHub()
+            self._cam_seq[cid_s] = 0
+
+    def publish_overlay(self, overlay: dict[str, Any]) -> None:
+        """Publish compact per-camera track/geometry overlay metadata for Canvas UIs."""
+        cams = overlay.get("cameras")
+        with self._lock:
+            self._overlay_seq += 1
+            if isinstance(cams, Mapping):
+                for cid, cam_ov in cams.items():
+                    if isinstance(cam_ov, Mapping):
+                        trks = cam_ov.get("tracks") or ()
+                        first_t = tuple(trks[0][:6]) if trks else None
+                        last_t = tuple(trks[-1][:6]) if trks else None
+                        sig: tuple[Any, ...] = (
+                            cam_ov.get("clip_t"),
+                            len(trks),
+                            first_t,
+                            last_t,
+                        )
+                        if self._cam_sig.get(cid) != sig:
+                            self._cam_sig[cid] = sig
+                            self._cam_seq[cid] = self._cam_seq.get(cid, 0) + 1
+            self._latest_overlay = dict(overlay)
+
+    def snapshot_overlay(self) -> tuple[int, dict[str, Any]]:
+        """Return `(overlay_seq, latest_overlay_dict)` atomically."""
+        with self._lock:
+            return self._overlay_seq, dict(self._latest_overlay)
+
+    def snapshot_overlay_for_cams(
+        self,
+        cam_filter: set[str] | None = None,
+    ) -> tuple[int, dict[str, int], dict[str, Any]]:
+        """Return `(overlay_seq, per_cam_seqs, overlay_dict)` filtered to requested cameras."""
+        with self._lock:
+            ov = self._latest_overlay
+            if not ov:
+                return self._overlay_seq, {}, {}
+            cams = ov.get("cameras")
+            if cam_filter is not None and isinstance(cams, dict):
+                sel_cams = {k: v for k, v in cams.items() if k in cam_filter}
+                sel_seqs = {k: self._cam_seq.get(k, 0) for k in cam_filter if k in cams}
+                out_ov = dict(ov)
+                out_ov["cameras"] = sel_cams
+                return self._overlay_seq, sel_seqs, out_ov
+            all_seqs = dict(self._cam_seq)
+            return self._overlay_seq, all_seqs, dict(ov)
 
     def add_viewer(self) -> None:
         """Increment direct viewer count on the multi-camera hub."""
@@ -182,6 +267,7 @@ class MultiCamFrameHub:
             if hub is None:
                 hub = LiveFrameHub()
                 self._hubs[cid] = hub
+            self._cam_seq.setdefault(cid, 0)
             return hub
 
     def camera_ids(self) -> list[str]:
@@ -319,10 +405,15 @@ class MultiCamEdgeOrchestrator:
         async_reid: bool = False,
         reid_extract_stride: int = 1,
         max_reid_crops_per_batch: int | None = None,
+        stagger_detect: bool = False,
+        analytics_on_detect_only: bool = False,
+        overlay_callback: Callable[[dict[str, Any]], None] | None = None,
+        external_mtmc_callback: Callable[[dict[str, Any]], None] | None = None,
         detector: OnnxNanoDetector | None = None,
         lpd_runner: TensorRunner | None = None,
         ocr_runner: TensorRunner | None = None,
         reid_embedder: NanoReIDEmbedder | None = None,
+        use_rust_multicam_engine: bool = True,
         logger: StructuredLogger | None = None,
     ) -> None:
         self._profile = profile
@@ -333,6 +424,24 @@ class MultiCamEdgeOrchestrator:
         self._hud_publish_stride = max(1, int(hud_publish_stride))
         self._skip_hud_when_idle = bool(skip_hud_when_idle)
         self._reid_extract_stride = max(1, int(reid_extract_stride))
+        self._stagger_detect = bool(stagger_detect)
+        self._analytics_on_detect_only = bool(analytics_on_detect_only)
+        self._overlay_callback = overlay_callback
+        self._external_mtmc_callback = external_mtmc_callback
+        self._ext_event_lock = threading.Lock()
+        self._pending_ext_flows: list[Any] = []
+        self._pending_ext_violations: list[Any] = []
+        self._pending_ext_plate_updates: list[Any] = []
+        self._last_analytics_by_cam: dict[str, AnalyticsFrameResult] = {}
+        self._last_snap_by_cam: dict[str, TelemetrySnapshot] = {}
+        self._last_tel_dump: dict[str, Any] = {}
+        self._pending_ready_event: Any | None = None
+        self._plate_state_lock = threading.Lock()
+        self._last_evict_batch: int = 0
+        self._cam_detect_phase: dict[str, int] = {
+            s.camera_id: idx % max(1, int(profile.detect_stride))
+            for idx, s in enumerate(profile.streams)
+        }
         self._max_reid_crops: int | None = (
             max(1, int(max_reid_crops_per_batch))
             if max_reid_crops_per_batch is not None
@@ -353,6 +462,7 @@ class MultiCamEdgeOrchestrator:
         self._reid_thread: threading.Thread | None = None
 
         self._cam_cfgs: dict[str, CameraCalibrationConfig] = {}
+        self._cam_lines_overlay: dict[str, list[list[Any]]] = {}
         self._frame_wh: dict[str, tuple[int, int]] = {}
         self._fps_by_cam: dict[str, float] = {}
         self._trackers: dict[str, PerspectiveCBIoUTracker] = {}
@@ -372,6 +482,14 @@ class MultiCamEdgeOrchestrator:
         self._pending_mtmc_obs: dict[str, TrackletObservation] = {}
         self._pending_store_links: list[GlobalTrackLink] = []
         self._track_global_ids: dict[str, dict[int, str]] = {}
+        self._pending_clip_times: dict[str, float] = {}
+        self._prev_track_kinematics: dict[
+            str, dict[int, tuple[float, float, float, float, float]]
+        ] = {s.camera_id: {} for s in profile.streams}
+        self._active_tids_by_cam: dict[str, set[int]] = {
+            s.camera_id: set() for s in profile.streams
+        }
+        self._last_overlay_cam_by_cam: dict[str, dict[str, Any]] = {}
         self._confirmed_plates: dict[str, set[int]] = {}
         self._latest_plate_states: dict[str, dict[int, TrackPlateState]] = {}
         self._last_known_plate_states: dict[tuple[str, int], TrackPlateState] = {}
@@ -391,13 +509,24 @@ class MultiCamEdgeOrchestrator:
                 model_name=Path(profile.vehicle_model_path).stem,
                 conf_floor=0.15,
                 iou_thres=0.60,
-                conf_floor_by_class={0: 0.16, 1: 0.18, 2: 0.18, 3: 0.18, 4: 0.12, 5: 0.15},
+                conf_floor_by_class={0: 0.22, 1: 0.20, 2: 0.20, 3: 0.20, 4: 0.20, 5: 0.22},
                 class_mode="canonical",
                 traffic_postprocess=True,
                 suppress_riders=False,
                 logger=self._logger,
             )
             self.detector.warmup(1)
+            warmup_graphs = getattr(self.detector, "warmup_cuda_graphs", None)
+            if callable(warmup_graphs):
+                n_cams = len(profile.streams)
+                stride = max(1, int(profile.detect_stride))
+                if self._stagger_detect and stride > 1:
+                    graph_bs = sorted(
+                        {max(1, n_cams // stride), max(1, (n_cams + stride - 1) // stride)}
+                    )
+                else:
+                    graph_bs = [max(1, n_cams)]
+                warmup_graphs(graph_bs)
 
         self._shared_lpd: OnnxLpdPoseDetector | None = None
         self._shared_ocr: OnnxPlateOcr | None = None
@@ -438,23 +567,24 @@ class MultiCamEdgeOrchestrator:
                     logger=self._logger,
                 )
                 self.reid_embedder.warmup(1)
-            topo = SpatioTemporalGraph(
-                cameras={s.camera_id for s in profile.streams},
-                overlap_pairs=set(),
-                transitions={
-                    (tr.from_cam, tr.to_cam): TransitionEdge(
-                        from_cam=tr.from_cam,
-                        to_cam=tr.to_cam,
-                        t_min_ms=tr.t_min_ms,
-                        t_max_ms=tr.t_max_ms,
-                        mu_ms=tr.mu_ms,
-                        sigma_ms=tr.sigma_ms,
-                        distance_m=tr.distance_m,
-                    )
-                    for tr in profile.transitions
-                },
-            )
-            self.associator = OnlineMtmcAssociator(topo, profile.mtmc, logger=self._logger)
+            if self._external_mtmc_callback is None:
+                topo = SpatioTemporalGraph(
+                    cameras={s.camera_id for s in profile.streams},
+                    overlap_pairs=set(),
+                    transitions={
+                        (tr.from_cam, tr.to_cam): TransitionEdge(
+                            from_cam=tr.from_cam,
+                            to_cam=tr.to_cam,
+                            t_min_ms=tr.t_min_ms,
+                            t_max_ms=tr.t_max_ms,
+                            mu_ms=tr.mu_ms,
+                            sigma_ms=tr.sigma_ms,
+                            distance_m=tr.distance_m,
+                        )
+                        for tr in profile.transitions
+                    },
+                )
+                self.associator = OnlineMtmcAssociator(topo, profile.mtmc, logger=self._logger)
 
         for stream in profile.streams:
             cid = stream.camera_id
@@ -463,9 +593,24 @@ class MultiCamEdgeOrchestrator:
             fps = float((fps_by_cam or {}).get(cid, 30.0))
             self._cam_cfgs[cid] = cam_cfg
             self._frame_wh[cid] = (int(wh[0]), int(wh[1]))
+            self._cam_lines_overlay[cid] = [
+                [
+                    round(float(line.p1_norm[0]) * float(wh[0]), 1),
+                    round(float(line.p1_norm[1]) * float(wh[1]), 1),
+                    round(float(line.p2_norm[0]) * float(wh[0]), 1),
+                    round(float(line.p2_norm[1]) * float(wh[1]), 1),
+                    line.line_id,
+                ]
+                for line in cam_cfg.counting_lines
+            ]
             self._fps_by_cam[cid] = fps
+            eff_fps = max(1.0, fps / max(1, int(profile.detect_stride)))
             self._trackers[cid] = PerspectiveCBIoUTracker(
-                PerspectiveTrackerConfig(effective_fps=fps)
+                PerspectiveTrackerConfig(
+                    effective_fps=eff_fps,
+                    nsa_alpha_max=1.5,
+                    lost_track_buffer_sec=1.0,
+                )
             )
             self._analytics[cid] = TrafficAnalyticsEngine(
                 cam_cfg, frame_width=wh[0], frame_height=wh[1], logger=self._logger
@@ -500,6 +645,57 @@ class MultiCamEdgeOrchestrator:
         self._batches_processed = 0
         self._total_frames_processed = 0
         self._detector_runs = 0
+        self._rust_engine: Any = None
+        self._rust_cam_index: dict[str, int] = {}
+        if (
+            bool(use_rust_multicam_engine)
+            and RustMultiCamEngine is not None
+            and not self._cascades
+            and not self._async_workers
+            and not self._encode_hud_jpeg
+            and profile.streams
+            and all(
+                isinstance(self._trackers[s.camera_id], PerspectiveCBIoUTracker)
+                and self._trackers[s.camera_id]._rust_core is not None
+                for s in profile.streams
+            )
+        ):
+            cam_specs: list[dict[str, Any]] = []
+            for idx, stream in enumerate(profile.streams):
+                cid = stream.camera_id
+                self._rust_cam_index[cid] = idx
+                cam_cfg = self._cam_cfgs[cid]
+                ana = self._analytics[cid]
+                trk = self._trackers[cid]
+                phase = self._cam_detect_phase.get(cid, 0) if self._stagger_detect else 0
+                cam_specs.append(
+                    {
+                        "frame_wh": self._frame_wh[cid],
+                        "detect_phase": int(phase),
+                        "tracker_config": trk.sdk_config_dict,
+                        "analytics_config": {
+                            "camera_id": cid,
+                            "reference_width": float(cam_cfg.reference_width),
+                            "reference_height": float(cam_cfg.reference_height),
+                            "homography_matrix": ana.projector.matrix.reshape(-1).tolist(),
+                            "default_speed_limit_kmh": float(cam_cfg.default_speed_limit_kmh),
+                            "track_stale_sec": float(cam_cfg.track_stale_sec),
+                            "speed_roi_norm": [list(pt) for pt in cam_cfg.speed_roi_norm],
+                            "speed": cam_cfg.speed.model_dump(mode="python"),
+                            "counting_lines": [
+                                line.model_dump(mode="python") for line in cam_cfg.counting_lines
+                            ],
+                            "lane_zones": [
+                                zone.model_dump(mode="python") for zone in cam_cfg.lane_zones
+                            ],
+                            "no_stop_zones": [
+                                ns.model_dump(mode="python") for ns in cam_cfg.no_stop_zones
+                            ],
+                            "violations": cam_cfg.violations.model_dump(mode="python"),
+                        },
+                    }
+                )
+            self._rust_engine = RustMultiCamEngine(cam_specs)
         self._async_reid = bool(async_reid) and self.reid_embedder is not None
         if self._async_reid:
             self._reid_thread = threading.Thread(
@@ -559,7 +755,7 @@ class MultiCamEdgeOrchestrator:
                             analytics=item.analytics,
                             fps=job.fps_per_cam,
                             did_detect=item.did_detect,
-                            show_plates=True,
+                            show_plates=self._profile.enable_lpr,
                             global_ids=item.global_ids,
                             encode_jpeg=item.need_cam_jpg,
                             max_width=hud_max_w,
@@ -610,12 +806,77 @@ class MultiCamEdgeOrchestrator:
             plate_state=plate_state,
         )
 
+    @staticmethod
+    def _serialize_obs(obs: TrackletObservation) -> dict[str, Any]:
+        return {
+            "uid": obs.uid,
+            "camera_id": obs.camera_id,
+            "track_id": int(obs.track_id),
+            "class_name": obs.class_name,
+            "t_start_ms": int(obs.t_start_ms),
+            "t_end_ms": int(obs.t_end_ms),
+            "emb_f16": np.asarray(obs.emb, dtype=np.float16).tobytes(),
+            "alt_f16": (
+                np.asarray(obs.alt_emb, dtype=np.float16).tobytes()
+                if obs.alt_emb is not None
+                else None
+            ),
+            "part_vis": obs.part_vis,
+            "attr_bytes": (
+                np.asarray(obs.attr_hist, dtype=np.float32).tobytes()
+                if obs.attr_hist is not None
+                else None
+            ),
+            "world_xy_m": obs.world_xy_m,
+            "world_samples": obs.world_samples,
+            "quality": float(obs.quality),
+            "plate_state": obs.plate_state.model_dump() if obs.plate_state is not None else None,
+            "entry_zone_id": obs.entry_zone_id,
+            "exit_zone_id": obs.exit_zone_id,
+        }
+
+    def _flush_external_events(
+        self,
+        observations: Sequence[TrackletObservation] = (),
+        *,
+        max_ts_ms: int = 0,
+        evict: bool = False,
+    ) -> None:
+        if self._external_mtmc_callback is None:
+            return
+        with self._ext_event_lock:
+            flows = list(self._pending_ext_flows)
+            vios = list(self._pending_ext_violations)
+            pups = list(self._pending_ext_plate_updates)
+            self._pending_ext_flows.clear()
+            self._pending_ext_violations.clear()
+            self._pending_ext_plate_updates.clear()
+        if not observations and not flows and not vios and not pups and not evict:
+            return
+        payload: dict[str, Any] = {
+            "obs": [self._serialize_obs(o) for o in observations],
+            "max_ts_ms": int(max_ts_ms),
+            "evict": bool(evict),
+        }
+        if flows:
+            payload["flow_events"] = [e.model_dump() for e in flows]
+        if vios:
+            payload["violations"] = [v.model_dump() for v in vios]
+        if pups:
+            payload["plate_updates"] = [p.model_dump() for p in pups]
+        with contextlib.suppress(Exception):
+            self._external_mtmc_callback(payload)
+
     def _sync_mtmc_observations(
         self,
         observations: Sequence[TrackletObservation],
         *,
         flush_store: bool = False,
+        max_ts_ms: int = 0,
     ) -> None:
+        if self._external_mtmc_callback is not None:
+            self._flush_external_events(observations, max_ts_ms=max_ts_ms, evict=flush_store)
+            return
         if self.associator is None:
             return
         if observations:
@@ -625,21 +886,27 @@ class MultiCamEdgeOrchestrator:
                     self._track_global_ids.setdefault(lk.camera_id, {})[int(lk.track_id)] = (
                         lk.global_id
                     )
+                    if len(self._global_tracks_seen) > 100_000:
+                        self._global_tracks_seen.clear()
                     self._global_tracks_seen.add(lk.global_id)
             if links:
                 self._pending_store_links.extend(links)
         if self.store is not None and (flush_store or len(self._pending_store_links) >= 64):
-            if self._pending_store_links:
-                self.store.upsert_global_track_links(self._pending_store_links)
+            removed_gids = self.associator.pop_unpersisted_removed_gids()
+            if self._pending_store_links or removed_gids:
+                self.store.upsert_global_track_links(
+                    self._pending_store_links,
+                    removed_global_ids=removed_gids,
+                )
                 self._pending_store_links.clear()
-            if len(self.associator.anomalies) > self._persisted_anomalies:
-                new_anoms = self.associator.anomalies[self._persisted_anomalies :]
+            new_anoms = self.associator.pop_unpersisted_anomalies()
+            if new_anoms:
                 self.store.record_plate_anomalies(new_anoms)
-                self._persisted_anomalies = len(self.associator.anomalies)
+                self._persisted_anomalies += len(new_anoms)
 
     def _run_reid_mtmc_step(
         self,
-        frames_by_cam: Mapping[str, tuple[np.ndarray, int, int]],
+        frames_by_cam: Mapping[str, tuple[Any, int, int]],
         per_cam_tracks: Mapping[str, list[TrackState]],
         per_cam_plates: Mapping[str, dict[int, TrackPlateState]],
         per_cam_analytics: Mapping[str, AnalyticsFrameResult],
@@ -649,8 +916,13 @@ class MultiCamEdgeOrchestrator:
     ) -> None:
         """Update per-track observations, run batched Re-ID embeddings, and sync MTMC."""
         reid_crop_jobs: list[tuple[str, int, np.ndarray, float, tuple[float, float]]] = []
+        gpu_survivors_by_cam: dict[str, Any] = {}
+        gpu_frames_by_cam: dict[str, Any] = {}
+        gpu_fi_by_cam: dict[str, int] = {}
+        gpu_ts_by_cam: dict[str, int] = {}
         mtmc_obs_batch: list[TrackletObservation] = []
         has_exited_obs = False
+        can_gpu_reid = callable(getattr(self.reid_embedder, "predict_batch_cuda_crops", None))
 
         for cid, (frame_bgr, frame_idx, ts_ms) in frames_by_cam.items():
             tracks = per_cam_tracks[cid]
@@ -671,33 +943,98 @@ class MultiCamEdgeOrchestrator:
                     if len(buf) > 12:
                         del buf[:-12]
 
+            phase = self._cam_detect_phase.get(cid, 0) if self._stagger_detect else 0
             if (
                 self.reid_embedder is not None
+                and frame_bgr is not None
                 and did_detect_by_cam.get(cid, False)
-                and (int(frame_idx) % self._reid_extract_stride == 0)
+                and ((int(frame_idx) + phase) % self._reid_extract_stride == 0)
             ):
-                cands = self._quality_gates[cid].select(
-                    frame_bgr, tracks, frame_idx=frame_idx, ts_ms=ts_ms
+                qg_cap = 12 if len(tracks) > 60 else 40
+                tracks_for_qg = (
+                    sorted(
+                        tracks,
+                        key=lambda t: (
+                            (float(t.xyxy[2]) - float(t.xyxy[0]))
+                            * (float(t.xyxy[3]) - float(t.xyxy[1]))
+                        ),
+                        reverse=True,
+                    )[:qg_cap]
+                    if len(tracks) > qg_cap
+                    else tracks
                 )
-                fh, fw = frame_bgr.shape[:2]
-                for cand in cands:
-                    x1, y1, x2, y2 = cand.xyxy
-                    ix1, iy1 = max(0, int(math.floor(x1))), max(0, int(math.floor(y1)))
-                    ix2, iy2 = min(fw, int(math.ceil(x2))), min(fh, int(math.ceil(y2)))
-                    if ix2 <= ix1 + 4 or iy2 <= iy1 + 4:
-                        continue
-                    crop = frame_bgr[iy1:iy2, ix1:ix2]
-                    reid_crop_jobs.append(
-                        (cid, int(cand.track_id), crop, float(cand.quality), cand.part_vis)
+                is_cuda = _is_cuda_frame(frame_bgr)
+                if is_cuda and can_gpu_reid:
+                    survs = self._quality_gates[cid].select_geometry_candidates(
+                        tracks_for_qg,
+                        frame_idx=frame_idx,
+                        ts_ms=ts_ms,
+                        frame_wh=self._frame_wh[cid],
                     )
+                    if survs:
+                        gpu_survivors_by_cam[cid] = survs
+                        gpu_frames_by_cam[cid] = frame_bgr
+                        gpu_fi_by_cam[cid] = int(frame_idx)
+                        gpu_ts_by_cam[cid] = int(ts_ms)
+                else:
+                    fw, fh = (
+                        self._frame_wh[cid] if is_cuda else (frame_bgr.shape[1], frame_bgr.shape[0])
+                    )
+                    crop_cache: dict[tuple[int, int, int, int], np.ndarray] = {}
 
-            stale_tids = [
-                tid
-                for (c_k, tid) in list(self._track_start_ms)
-                if c_k == cid and tid not in active_ids
-            ]
+                    def _get_crop(
+                        x1i: int,
+                        y1i: int,
+                        x2i: int,
+                        y2i: int,
+                        *,
+                        _fr: Any = frame_bgr,
+                        _is_cuda: bool = is_cuda,
+                        _cache: dict[tuple[int, int, int, int], np.ndarray] = crop_cache,
+                    ) -> np.ndarray:
+                        key_c = (x1i, y1i, x2i, y2i)
+                        cached = _cache.get(key_c)
+                        if cached is not None:
+                            return cached
+                        arr = (
+                            _cuda_crop_to_bgr(_fr, x1i, y1i, x2i, y2i)
+                            if _is_cuda
+                            else _fr[y1i:y2i, x1i:x2i]
+                        )
+                        _cache[key_c] = arr
+                        return arr
+
+                    cands = self._quality_gates[cid].select(
+                        None if is_cuda else frame_bgr,
+                        tracks_for_qg,
+                        frame_idx=frame_idx,
+                        ts_ms=ts_ms,
+                        frame_wh=(int(fw), int(fh)),
+                        crop_fn=_get_crop if is_cuda else None,
+                    )
+                    for cand in cands:
+                        x1, y1, x2, y2 = cand.xyxy
+                        ix1, iy1 = max(0, int(math.floor(x1))), max(0, int(math.floor(y1)))
+                        ix2, iy2 = (
+                            min(int(fw), int(math.ceil(x2))),
+                            min(int(fh), int(math.ceil(y2))),
+                        )
+                        if ix2 <= ix1 + 4 or iy2 <= iy1 + 4:
+                            continue
+                        crop = _get_crop(ix1, iy1, ix2, iy2)
+                        reid_crop_jobs.append(
+                            (cid, int(cand.track_id), crop, float(cand.quality), cand.part_vis)
+                        )
+
+            prev_tids = self._active_tids_by_cam.setdefault(cid, set())
+            stale_tids = [tid for tid in prev_tids if tid not in active_ids]
+            self._active_tids_by_cam[cid] = set(active_ids)
             for tid in stale_tids:
-                if self.associator is not None and self.reid_embedder is not None:
+                if (
+                    (self.associator is not None or self._external_mtmc_callback is not None)
+                    and self.reid_embedder is not None
+                    and self._poolers[cid].has_track(tid)
+                ):
                     obs = self._build_observation(cid, tid, plate_states=plate_states)
                     if obs is not None:
                         mtmc_obs_batch.append(obs)
@@ -709,13 +1046,37 @@ class MultiCamEdgeOrchestrator:
                 self._track_world_samples.pop(k, None)
                 self._track_last_sync_frame.pop(k, None)
                 self._track_synced_plate.pop(k, None)
-                self._last_known_plate_states.pop(k, None)
+                self._confirmed_plates.get(cid, set()).discard(tid)
+                with self._plate_state_lock:
+                    self._last_known_plate_states.pop(k, None)
                 with self._global_id_lock:
                     self._track_global_ids[cid].pop(tid, None)
 
             if self.reid_embedder is not None:
                 self._quality_gates[cid].prune_stale_tracks(active_ids)
                 self._poolers[cid].prune_stale_tracks(active_ids)
+
+        if self.reid_embedder is not None and gpu_survivors_by_cam:
+            from traffic_vn.reid.gpu_zero_copy import extract_reid_batch_gpu
+
+            gpu_results = extract_reid_batch_gpu(
+                gpu_frames_by_cam,
+                gpu_survivors_by_cam,
+                self._quality_gates,
+                self.reid_embedder,
+                frame_idx_by_cam=gpu_fi_by_cam,
+                ts_ms_by_cam=gpu_ts_by_cam,
+                input_hw=self._profile.reid.input_hw,
+                max_crops=self._max_reid_crops,
+            )
+            for cid, cand, emb, attr in gpu_results:
+                self._poolers[cid].add_observation_fast(
+                    int(cand.track_id),
+                    emb,
+                    quality=float(cand.quality),
+                    part_vis=cand.part_vis,
+                    attr_hist=attr,
+                )
 
         if self.reid_embedder is not None and reid_crop_jobs:
             if self._max_reid_crops is not None and len(reid_crop_jobs) > self._max_reid_crops:
@@ -724,20 +1085,24 @@ class MultiCamEdgeOrchestrator:
             embs = self.reid_embedder.predict_batch([job[2] for job in reid_crop_jobs])
             for (cid, tid, crop, qual, part_vis), emb in zip(reid_crop_jobs, embs, strict=True):
                 attr = extract_lab_color_descriptor(crop)
-                self._poolers[cid].add_observation(
+                self._poolers[cid].add_observation_fast(
                     tid, emb, quality=qual, part_vis=part_vis, attr_hist=attr
                 )
 
-        if self.associator is not None:
+        if self.associator is not None or self._external_mtmc_callback is not None:
             sync_interval = max(1, int(self._profile.reid_sync_interval_frames))
+            async_obs_cap = 32 if self._async_reid else None
             for cid in frames_by_cam:
+                if async_obs_cap is not None and len(mtmc_obs_batch) >= async_obs_cap:
+                    break
                 plate_states = per_cam_plates[cid]
                 frame_idx = frames_by_cam[cid][1]
+                pooler = self._poolers[cid]
                 with self._global_id_lock:
                     linked_tids = set(self._track_global_ids.get(cid, ()))
                 for tr in per_cam_tracks[cid]:
                     tid = int(tr.track_id)
-                    if int(tr.class_id) not in _VEHICLE_REID_CLASSES:
+                    if int(tr.class_id) not in _VEHICLE_REID_CLASSES or not pooler.has_track(tid):
                         continue
                     key = (cid, tid)
                     plate_st = plate_states.get(tid)
@@ -765,17 +1130,30 @@ class MultiCamEdgeOrchestrator:
                             mtmc_obs_batch.append(obs)
                             self._track_last_sync_frame[key] = frame_idx
                             self._track_synced_plate[key] = conf_plate
+                            if async_obs_cap is not None and len(mtmc_obs_batch) >= async_obs_cap:
+                                break
+            if async_obs_cap is not None and len(mtmc_obs_batch) > async_obs_cap:
+                mtmc_obs_batch = mtmc_obs_batch[:async_obs_cap]
             for obs in mtmc_obs_batch:
                 self._pending_mtmc_obs[obs.uid] = obs
-            is_cadence_flush = batch_num % sync_interval == 0
+            is_cadence_flush = (batch_num - self._last_evict_batch) >= sync_interval
+            if is_cadence_flush:
+                self._last_evict_batch = batch_num
+            max_ts_ms = max((int(v[2]) for v in frames_by_cam.values()), default=0)
             if self._pending_mtmc_obs and (
                 has_exited_obs or is_cadence_flush or len(self._pending_mtmc_obs) >= 32
             ):
                 pending_obs = list(self._pending_mtmc_obs.values())
                 self._pending_mtmc_obs.clear()
-                self._sync_mtmc_observations(pending_obs, flush_store=is_cadence_flush)
-            elif is_cadence_flush and self._pending_store_links:
-                self._sync_mtmc_observations((), flush_store=True)
+                self._sync_mtmc_observations(
+                    pending_obs, flush_store=is_cadence_flush, max_ts_ms=max_ts_ms
+                )
+            elif is_cadence_flush and (
+                self._pending_store_links or self._external_mtmc_callback is not None
+            ):
+                self._sync_mtmc_observations((), flush_store=True, max_ts_ms=max_ts_ms)
+            if is_cadence_flush and self.associator is not None and frames_by_cam:
+                self.associator.evict_expired(max_ts_ms)
 
     def _reid_worker_loop(self) -> None:
         """Execute batched Re-ID feature extraction and MTMC sync off the 30 FPS main loop."""
@@ -789,7 +1167,7 @@ class MultiCamEdgeOrchestrator:
                 if self._reid_stop.is_set():
                     return
                 continue
-            with contextlib.suppress(Exception):
+            try:
                 self._run_reid_mtmc_step(
                     job.frames_by_cam,
                     job.per_cam_tracks,
@@ -798,18 +1176,35 @@ class MultiCamEdgeOrchestrator:
                     job.did_detect_by_cam,
                     batch_num=job.batch_num,
                 )
+            except Exception as exc:
+                self._logger.warning("ReID worker error", context={"error": str(exc)})
             if self._reid_stop.is_set():
                 with self._reid_lock:
                     if self._pending_reid_job is None:
                         return
             else:
-                self._reid_stop.wait(timeout=0.12)
+                self._reid_stop.wait(timeout=0.03)
+
+    def set_clip_times(self, clip_time_by_cam: Mapping[str, float]) -> None:
+        """Store per-camera clip playback timestamps for the next `process_batch` call."""
+        self._pending_clip_times = {str(k): float(v) for k, v in clip_time_by_cam.items()}
+
+    def set_ready_event(self, ready_event: Any | None) -> None:
+        """Store a CUDA event recorded by NVDEC for the next `process_batch` call."""
+        self._pending_ready_event = ready_event
 
     def process_batch(
         self,
-        frames_by_cam: Mapping[str, tuple[np.ndarray, int, int]],
+        frames_by_cam: Mapping[str, tuple[Any, int, int]],
+        *,
+        clip_time_by_cam: Mapping[str, float] | None = None,
     ) -> dict[str, tuple[AnalyticsFrameResult, TelemetrySnapshot]]:
-        """Process one synchronized multi-camera batch `(frame_bgr, frame_idx, ts_ms)`."""
+        """Process one synchronized multi-camera batch `(frame_bgr_or_cuda, frame_idx, ts_ms)`."""
+        if clip_time_by_cam is None and self._pending_clip_times:
+            clip_time_by_cam = self._pending_clip_times
+        self._pending_clip_times = {}
+        ready_event = self._pending_ready_event
+        self._pending_ready_event = None
         if not frames_by_cam:
             return {}
         t0 = time.perf_counter()
@@ -817,12 +1212,22 @@ class MultiCamEdgeOrchestrator:
         if not cam_ids:
             return {}
 
+        if self._rust_engine is not None:
+            return self._process_batch_rust(
+                frames_by_cam,
+                cam_ids=cam_ids,
+                clip_time_by_cam=clip_time_by_cam,
+                ready_event=ready_event,
+                t0=t0,
+            )
+
         stride = max(1, int(self._profile.detect_stride))
         det_cam_ids: list[str] = []
-        det_frames: list[np.ndarray] = []
+        det_frames: list[Any] = []
         for cid in cam_ids:
             frame_bgr, frame_idx, _ = frames_by_cam[cid]
-            if int(frame_idx) % stride == 0:
+            phase = self._cam_detect_phase.get(cid, 0) if self._stagger_detect else 0
+            if frame_bgr is not None and (int(frame_idx) + phase) % stride == 0:
                 det_cam_ids.append(cid)
                 det_frames.append(frame_bgr)
 
@@ -830,12 +1235,17 @@ class MultiCamEdgeOrchestrator:
         did_detect_by_cam: dict[str, bool] = {}
         if det_frames:
             self._detector_runs += 1
-            dets_batch = self.detector.predict_batch(det_frames)
+            dets_batch = (
+                self.detector.predict_batch(det_frames, ready_event=ready_event)
+                if ready_event is not None
+                else self.detector.predict_batch(det_frames)
+            )
             for cid, dets in zip(det_cam_ids, dets_batch, strict=True):
                 dets_by_cam[cid] = dets
                 did_detect_by_cam[cid] = True
 
         per_cam_tracks: dict[str, list[TrackState]] = {}
+        per_cam_raw_tracks: dict[str, list[tuple[Any, ...]]] = {}
         per_cam_plates: dict[str, dict[int, TrackPlateState]] = {}
         per_cam_analytics: dict[str, AnalyticsFrameResult] = {}
         any_reid_tick = False
@@ -846,41 +1256,98 @@ class MultiCamEdgeOrchestrator:
                 self._last_frame_idx_by_cam.get(cid, 0), int(frame_idx)
             )
             wh = self._frame_wh[cid]
-            if did_detect_by_cam.get(cid, False):
+            did_detect = did_detect_by_cam.get(cid, False)
+            can_skip_ts_alloc = (
+                not did_detect
+                and self._analytics_on_detect_only
+                and cid in self._last_analytics_by_cam
+                and cid not in self._cascades
+                and not self._encode_hud_jpeg
+            )
+            raw_rows: list[tuple[Any, ...]] | None = None
+            tracks: list[TrackState] = []
+            if did_detect:
                 tracks = self._trackers[cid].update(
                     dets_by_cam[cid], frame_idx=frame_idx, ts_ms=ts_ms, frame_wh=wh
                 )
+                per_cam_tracks[cid] = tracks
+            elif can_skip_ts_alloc:
+                raw_rows = self._trackers[cid].predict_only_raw(
+                    frame_idx, ts_ms, frame_wh=wh, is_stride_skip=True
+                )
+                if raw_rows is not None:
+                    per_cam_raw_tracks[cid] = raw_rows
+                else:
+                    tracks = self._trackers[cid].predict_only(
+                        frame_idx, ts_ms, frame_wh=wh, is_stride_skip=True
+                    )
+                    per_cam_tracks[cid] = tracks
             else:
                 tracks = self._trackers[cid].predict_only(
                     frame_idx, ts_ms, frame_wh=wh, is_stride_skip=True
                 )
-            per_cam_tracks[cid] = tracks
+                per_cam_tracks[cid] = tracks
 
             if cid in self._async_workers:
-                if did_detect_by_cam.get(cid, False):
-                    self._async_workers[cid].submit(frame_bgr, tracks, frame_idx=frame_idx)
+                if did_detect:
+                    cpu_fr = (
+                        _cuda_frame_to_bgr(frame_bgr) if _is_cuda_frame(frame_bgr) else frame_bgr
+                    )
+                    self._async_workers[cid].submit(cpu_fr, tracks, frame_idx=frame_idx)
                 plate_states = self._async_workers[cid].latest_states()
             elif cid in self._cascades:
+                cpu_fr = _cuda_frame_to_bgr(frame_bgr) if _is_cuda_frame(frame_bgr) else frame_bgr
                 plate_states = self._cascades[cid].process_frame(
-                    frame_bgr, tracks, frame_idx=frame_idx
+                    cpu_fr, tracks, frame_idx=frame_idx
                 )
             else:
                 plate_states = {}
             per_cam_plates[cid] = plate_states
             self._latest_plate_states[cid] = dict(plate_states)
 
-            for tid, st in plate_states.items():
-                tid_int = int(tid)
-                pkey = (cid, tid_int)
-                prev_st = self._last_known_plate_states.get(pkey)
-                if prev_st is None or st.status == "CONFIRMED" or prev_st.status != "CONFIRMED":
-                    self._last_known_plate_states[pkey] = st
-                if st.status == "CONFIRMED" and st.plate_text:
-                    self._confirmed_plates[cid].add(tid_int)
+            if plate_states:
+                with self._plate_state_lock:
+                    for tid, st in plate_states.items():
+                        tid_int = int(tid)
+                        pkey = (cid, tid_int)
+                        prev_st = self._last_known_plate_states.get(pkey)
+                        if (
+                            prev_st is None
+                            or st.status == "CONFIRMED"
+                            or prev_st.status != "CONFIRMED"
+                        ):
+                            self._last_known_plate_states[pkey] = st
+                        if st.status == "CONFIRMED" and st.plate_text:
+                            self._confirmed_plates[cid].add(tid_int)
 
-            analytics = self._analytics[cid].process_frame(
-                tracks, plate_states, frame_idx=frame_idx, ts_ms=ts_ms
-            )
+            phase = self._cam_detect_phase.get(cid, 0) if self._stagger_detect else 0
+            n_tracks = len(raw_rows) if raw_rows is not None else len(tracks)
+            crowd_skip_ana = n_tracks > 100 and (((int(frame_idx) + phase) // stride) & 1) == 1
+            if (
+                self._analytics_on_detect_only
+                and cid in self._last_analytics_by_cam
+                and (not did_detect or crowd_skip_ana)
+            ):
+                prev_ana = self._last_analytics_by_cam[cid]
+                analytics = AnalyticsFrameResult.model_construct(
+                    camera_id=cid,
+                    frame_idx=int(frame_idx),
+                    ts_ms=int(ts_ms),
+                    speeds=prev_ana.speeds,
+                    new_flow_events=[],
+                    new_violations=[],
+                    plate_updates=[],
+                    flow_totals=prev_ana.flow_totals,
+                    active_fsm_states=prev_ana.active_fsm_states,
+                )
+            else:
+                if cid not in per_cam_tracks and raw_rows is not None:
+                    tracks = self._trackers[cid].rows_to_track_states(raw_rows, frame_idx, ts_ms)
+                    per_cam_tracks[cid] = tracks
+                analytics = self._analytics[cid].process_frame(
+                    tracks, plate_states, frame_idx=frame_idx, ts_ms=ts_ms
+                )
+                self._last_analytics_by_cam[cid] = analytics
             per_cam_analytics[cid] = analytics
             self._latest_flows[cid] = analytics.flow_totals
             self._total_violations_by_cam[cid] = self._total_violations_by_cam.get(cid, 0) + len(
@@ -888,24 +1355,44 @@ class MultiCamEdgeOrchestrator:
             )
 
             if self.store is not None:
-                self.store.record_flow_events(analytics.new_flow_events)
-                self.store.record_violations(analytics.new_violations)
-                self.store.apply_plate_updates(analytics.plate_updates)
-                self.store.upsert_confirmed_plates(cid, plate_states, frame_idx=frame_idx)
-
-            if did_detect_by_cam.get(cid, False) and (
-                int(frame_idx) % self._reid_extract_stride == 0
+                if analytics.new_flow_events:
+                    self.store.record_flow_events(analytics.new_flow_events)
+                if analytics.new_violations:
+                    self.store.record_violations(analytics.new_violations)
+                if analytics.plate_updates:
+                    self.store.apply_plate_updates(analytics.plate_updates)
+                if plate_states:
+                    self.store.upsert_confirmed_plates(cid, plate_states, frame_idx=frame_idx)
+            elif self._external_mtmc_callback is not None and (
+                analytics.new_flow_events or analytics.new_violations or analytics.plate_updates
             ):
+                with self._ext_event_lock:
+                    if analytics.new_flow_events:
+                        self._pending_ext_flows.extend(analytics.new_flow_events)
+                    if analytics.new_violations:
+                        self._pending_ext_violations.extend(analytics.new_violations)
+                    if analytics.plate_updates:
+                        self._pending_ext_plate_updates.extend(analytics.plate_updates)
+
+            if did_detect and ((int(frame_idx) + phase) % self._reid_extract_stride == 0):
                 any_reid_tick = True
 
         batch_num = self._batches_processed + 1
+        need_sync_reid = not (self._async_reid and self._reid_thread is not None)
+        if need_sync_reid and per_cam_raw_tracks:
+            for r_cid, r_rows in per_cam_raw_tracks.items():
+                if r_cid not in per_cam_tracks:
+                    _, r_fi, r_ts = frames_by_cam[r_cid]
+                    per_cam_tracks[r_cid] = self._trackers[r_cid].rows_to_track_states(
+                        r_rows, r_fi, r_ts
+                    )
         if self._async_reid and self._reid_thread is not None:
-            if any_reid_tick:
+            if any_reid_tick and per_cam_tracks:
                 reid_job = _ReidBatchJob(
-                    frames_by_cam=dict(frames_by_cam),
+                    frames_by_cam={c: frames_by_cam[c] for c in per_cam_tracks},
                     per_cam_tracks=per_cam_tracks,
-                    per_cam_plates={c: dict(v) for c, v in per_cam_plates.items()},
-                    per_cam_analytics=per_cam_analytics,
+                    per_cam_plates={c: dict(per_cam_plates[c]) for c in per_cam_tracks},
+                    per_cam_analytics={c: per_cam_analytics[c] for c in per_cam_tracks},
                     did_detect_by_cam=dict(did_detect_by_cam),
                     batch_num=batch_num,
                 )
@@ -923,77 +1410,160 @@ class MultiCamEdgeOrchestrator:
             )
 
         now_wall = time.perf_counter()
-        dur_ms = (now_wall - t0) * 1000.0
-        self._batch_latencies_ms.append(dur_ms)
-        if len(self._batch_latencies_ms) > 300:
-            del self._batch_latencies_ms[:-300]
-        if self._last_batch_wall_ts is not None:
-            wall_dt_ms = max(0.05, (now_wall - self._last_batch_wall_ts) * 1000.0)
-            self._wall_batch_latencies_ms.append(wall_dt_ms)
-            if len(self._wall_batch_latencies_ms) > 120:
-                del self._wall_batch_latencies_ms[:-120]
-        self._last_batch_wall_ts = now_wall
-        self._batches_processed += 1
-        self._total_frames_processed += len(cam_ids)
-
-        wall_warm = (
-            self._wall_batch_latencies_ms[5:]
-            if len(self._wall_batch_latencies_ms) > 5
-            else self._wall_batch_latencies_ms
-        )
-        mean_ms = float(np.mean(wall_warm)) if wall_warm else max(dur_ms, 1e-3)
-        p95_ms = float(np.percentile(wall_warm, 95)) if wall_warm else dur_ms
-        agg_fps = (1000.0 * len(cam_ids)) / mean_ms if mean_ms > 0.0 else 0.0
+        mean_ms, p95_ms, agg_fps = self._record_batch_timing(now_wall, t0, len(cam_ids))
 
         out: dict[str, tuple[AnalyticsFrameResult, TelemetrySnapshot]] = {}
         merged_flows = _merge_flow_totals(self._latest_flows)
         last_cid = cam_ids[-1]
         fps_per_cam = agg_fps / max(1, len(cam_ids))
+        overlay_cams: dict[str, Any] = {}
         hud_items: list[_HudCamJob] = []
         any_grid_needed = False
         any_cam_needed = False
         for cid in cam_ids:
-            frame_bgr, frame_idx, _ = frames_by_cam[cid]
+            frame_bgr, frame_idx, ts_ms = frames_by_cam[cid]
             analytics = per_cam_analytics[cid]
-            tracks = per_cam_tracks[cid]
+            tracks_opt = per_cam_tracks.get(cid)
+            raw_opt = per_cam_raw_tracks.get(cid)
+            n_tracks = len(tracks_opt) if tracks_opt is not None else len(raw_opt or ())
             plate_states = per_cam_plates[cid]
-            snap = TelemetrySnapshot(
-                ts_iso=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-                profile_name=self._profile.profile_name,
-                backend=self._profile.backend,
-                camera_id=cid,
-                frame_idx=frame_idx,
-                detector_runs=self._detector_runs,
-                motion_skipped_frames=0,
-                effective_fps=round(agg_fps, 2),
-                latency_p95_ms=round(p95_ms, 3),
-                active_tracks=len(tracks),
-                confirmed_plates=len(self._confirmed_plates[cid]),
-                total_violations=self._total_violations_by_cam.get(cid, 0),
-                peak_vram_mb=round(_sample_vram_mb(), 2)
-                if (frame_idx % self._profile.telemetry_interval_frames == 0 and cid == last_cid)
-                else 0.0,
-                peak_rss_mb=round(_peak_rss_mb(), 2),
+            with self._global_id_lock:
+                gids_snap = dict(self._track_global_ids.get(cid, {}))
+            if self._multi_hub is not None or self._overlay_callback is not None:
+                wh = self._frame_wh[cid]
+                t_sec = (
+                    float(clip_time_by_cam[cid])
+                    if (clip_time_by_cam is not None and cid in clip_time_by_cam)
+                    else float(ts_ms) / 1000.0
+                )
+                active_k_tids: set[int] = set()
+                ov_tracks: list[list[Any]] = []
+                cam_kin = self._prev_track_kinematics.setdefault(cid, {})
+                if raw_opt is not None and tracks_opt is None:
+                    iter_items: Any = ((r[0], r[3], r[1], r[5], r[2], r[6]) for r in raw_opt)
+                else:
+                    iter_items = (
+                        (
+                            tr.track_id,
+                            tr.class_id,
+                            tr.xyxy,
+                            tr.time_since_update,
+                            tr.conf,
+                            tr.age_frames,
+                        )
+                        for tr in (tracks_opt or ())
+                    )
+                for tid_raw, cls_raw, xyxy, tsu_raw, conf_raw, hits_raw in iter_items:
+                    if int(tsu_raw) > 0 or (int(hits_raw) < 2 and float(conf_raw) < 0.30):
+                        continue
+                    tid = int(tid_raw)
+                    active_k_tids.add(tid)
+                    x1 = float(xyxy[0])
+                    y1 = float(xyxy[1])
+                    x2 = float(xyxy[2])
+                    y2 = float(xyxy[3])
+                    cx = 0.5 * (x1 + x2)
+                    cy = 0.5 * (y1 + y2)
+                    prev_k = cam_kin.get(tid)
+                    if prev_k is not None:
+                        dt_s = t_sec - prev_k[2]
+                        if 0.005 <= dt_s <= 0.5:
+                            ivx = max(-1200.0, min(1200.0, (cx - prev_k[0]) / dt_s))
+                            ivy = max(-1200.0, min(1200.0, (cy - prev_k[1]) / dt_s))
+                            vx = 0.55 * ivx + 0.45 * prev_k[3]
+                            vy = 0.55 * ivy + 0.45 * prev_k[4]
+                        else:
+                            vx, vy = 0.0, 0.0
+                    else:
+                        vx, vy = 0.0, 0.0
+                    cam_kin[tid] = (cx, cy, t_sec, vx, vy)
+                    sp = analytics.speeds.get(tid)
+                    ov_tracks.append(
+                        [
+                            tid,
+                            int(cls_raw),
+                            int(x1),
+                            int(y1),
+                            int(x2),
+                            int(y2),
+                            gids_snap.get(tid),
+                            (
+                                int(sp.speed_kmh)
+                                if (sp is not None and sp.speed_kmh is not None)
+                                else None
+                            ),
+                            float(int(vx)),
+                            float(int(vy)),
+                        ]
+                    )
+                for tid_k in [k for k in cam_kin if k not in active_k_tids]:
+                    cam_kin.pop(tid_k, None)
+                ov_cam_entry = {
+                    "w": wh[0],
+                    "h": wh[1],
+                    "clip_t": (
+                        round(float(clip_time_by_cam[cid]), 3)
+                        if (clip_time_by_cam is not None and cid in clip_time_by_cam)
+                        else None
+                    ),
+                    "fps": round(fps_per_cam, 1),
+                    "did_detect": bool(did_detect_by_cam.get(cid, False)),
+                    "tracks": ov_tracks,
+                    "lines": self._cam_lines_overlay.get(cid, []),
+                }
+                self._last_overlay_cam_by_cam[cid] = ov_cam_entry
+                overlay_cams[cid] = ov_cam_entry
+            is_tel_flush = (cid == last_cid) and (
+                frame_idx % self._profile.telemetry_interval_frames == 0
             )
-            if (
-                self.store is not None
-                and cid == last_cid
-                and (frame_idx % self._profile.telemetry_interval_frames == 0)
-            ):
+            refresh_snap = (
+                is_tel_flush
+                or cid not in self._last_snap_by_cam
+                or (self._multi_hub is None and not self._analytics_on_detect_only)
+                or (self._multi_hub is not None and (self._batches_processed & 7) == 0)
+            )
+            if not refresh_snap:
+                snap = self._last_snap_by_cam[cid]
+            else:
+                snap = TelemetrySnapshot(
+                    ts_iso=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    profile_name=self._profile.profile_name,
+                    backend=self._profile.backend,
+                    camera_id=cid,
+                    frame_idx=frame_idx,
+                    detector_runs=self._detector_runs,
+                    motion_skipped_frames=0,
+                    effective_fps=round(agg_fps, 2),
+                    latency_p95_ms=round(p95_ms, 3),
+                    active_tracks=n_tracks,
+                    confirmed_plates=len(self._confirmed_plates[cid]),
+                    total_violations=self._total_violations_by_cam.get(cid, 0),
+                    peak_vram_mb=round(_sample_vram_mb(), 2) if is_tel_flush else 0.0,
+                    peak_rss_mb=round(_peak_rss_mb(), 2),
+                )
+                self._last_snap_by_cam[cid] = snap
+            if self.store is not None and is_tel_flush:
                 self.store.record_telemetry(snap)
 
             if self._multi_hub is not None and (frame_idx % self._hud_publish_stride == 0):
                 need_grid, need_cam_jpg = self._hud_needs(cid)
+                if (need_grid or need_cam_jpg) and tracks_opt is None and raw_opt is not None:
+                    tracks_opt = self._trackers[cid].rows_to_track_states(raw_opt, frame_idx, ts_ms)
+                    per_cam_tracks[cid] = tracks_opt
+                hud_tracks = tracks_opt or []
                 if self._async_hud and self._hud_thread is not None:
                     any_grid_needed = any_grid_needed or need_grid
                     any_cam_needed = any_cam_needed or need_cam_jpg
-                    with self._global_id_lock:
-                        gids_snap = dict(self._track_global_ids.get(cid, {}))
+                    hud_fr = (
+                        _cuda_frame_to_bgr(frame_bgr)
+                        if ((need_grid or need_cam_jpg) and _is_cuda_frame(frame_bgr))
+                        else frame_bgr
+                    )
                     hud_items.append(
                         _HudCamJob(
                             cid=cid,
-                            frame_bgr=frame_bgr,
-                            tracks=tracks,
+                            frame_bgr=hud_fr,
+                            tracks=hud_tracks,
                             plate_states=dict(plate_states),
                             analytics=analytics,
                             did_detect=did_detect_by_cam.get(cid, False),
@@ -1009,17 +1579,20 @@ class MultiCamEdgeOrchestrator:
                         hud_max_w = (
                             self._multi_hub.tile_wh[0] if (need_grid and not need_cam_jpg) else 1280
                         )
-                        with self._global_id_lock:
-                            gids_snap = dict(self._track_global_ids.get(cid, {}))
+                        hud_fr = (
+                            _cuda_frame_to_bgr(frame_bgr)
+                            if _is_cuda_frame(frame_bgr)
+                            else frame_bgr
+                        )
                         canvas, jpg_bytes = encode_hud_jpeg(
-                            frame_bgr,
+                            hud_fr,
                             camera_cfg=self._cam_cfgs[cid],
-                            tracks=tracks,
+                            tracks=hud_tracks,
                             plate_states=plate_states,
                             analytics=analytics,
                             fps=fps_per_cam,
                             did_detect=did_detect_by_cam.get(cid, False),
-                            show_plates=True,
+                            show_plates=self._profile.enable_lpr,
                             global_ids=gids_snap,
                             encode_jpeg=need_cam_jpg,
                             max_width=hud_max_w,
@@ -1033,6 +1606,34 @@ class MultiCamEdgeOrchestrator:
                         publish_grid=(cid == last_cid) and need_grid,
                     )
             out[cid] = (analytics, snap)
+
+        if (self._multi_hub is not None or self._overlay_callback is not None) and overlay_cams:
+            last_snap = out[last_cid][1]
+            if not self._last_tel_dump or ((self._batches_processed - 1) & 7) == 0:
+                self._last_tel_dump = last_snap.model_dump()
+            ov_payload = {
+                "batch": self._batches_processed,
+                "telemetry": self._last_tel_dump,
+                "flow_totals": merged_flows,
+                "cameras": overlay_cams,
+            }
+            if self._multi_hub is not None:
+                self._multi_hub.publish_overlay(ov_payload)
+            if self._overlay_callback is not None:
+                with contextlib.suppress(Exception):
+                    self._overlay_callback(
+                        {
+                            **ov_payload,
+                            "shard_agg_fps": round(agg_fps, 2),
+                            "shard_p95_ms": round(p95_ms, 2),
+                            "shard_active_tracks": sum(
+                                len(per_cam_tracks[c])
+                                if c in per_cam_tracks
+                                else len(per_cam_raw_tracks.get(c, ()))
+                                for c in cam_ids
+                            ),
+                        }
+                    )
 
         if self._multi_hub is not None and hud_items:
             if any_grid_needed or any_cam_needed:
@@ -1057,6 +1658,376 @@ class MultiCamEdgeOrchestrator:
                     )
         return out
 
+    def _record_batch_timing(
+        self, now_wall: float, t0: float, n_cams: int
+    ) -> tuple[float, float, float]:
+        dur_ms = (now_wall - t0) * 1000.0
+        self._batch_latencies_ms.append(dur_ms)
+        if len(self._batch_latencies_ms) > 300:
+            del self._batch_latencies_ms[:-300]
+        if self._last_batch_wall_ts is not None:
+            wall_dt_ms = max(0.05, (now_wall - self._last_batch_wall_ts) * 1000.0)
+            self._wall_batch_latencies_ms.append(wall_dt_ms)
+            if len(self._wall_batch_latencies_ms) > 120:
+                del self._wall_batch_latencies_ms[:-120]
+        self._last_batch_wall_ts = now_wall
+        self._batches_processed += 1
+        self._total_frames_processed += n_cams
+
+        wall_warm = (
+            self._wall_batch_latencies_ms[5:]
+            if len(self._wall_batch_latencies_ms) > 5
+            else self._wall_batch_latencies_ms
+        )
+        mean_ms = float(np.mean(wall_warm)) if wall_warm else max(dur_ms, 1e-3)
+        p95_ms = float(np.percentile(wall_warm, 95)) if wall_warm else dur_ms
+        agg_fps = (1000.0 * n_cams) / mean_ms if mean_ms > 0.0 else 0.0
+        return mean_ms, p95_ms, agg_fps
+
+    def _process_batch_rust(
+        self,
+        frames_by_cam: Mapping[str, tuple[Any, int, int]],
+        *,
+        cam_ids: list[str],
+        clip_time_by_cam: Mapping[str, float] | None,
+        ready_event: Any | None,
+        t0: float,
+    ) -> dict[str, tuple[AnalyticsFrameResult, TelemetrySnapshot]]:
+        stride = max(1, int(self._profile.detect_stride))
+        cam_indices: list[int] = []
+        frame_indices: list[int] = []
+        ts_ms_list: list[int] = []
+        clip_times: list[float] = []
+        did_detect_flags: list[bool] = []
+        det_slot_for_cam: list[int] = []
+        det_frames: list[Any] = []
+        did_detect_by_cam: dict[str, bool] = {}
+        any_reid_tick = False
+
+        for cid in cam_ids:
+            frame_bgr, frame_idx_raw, ts_ms_raw = frames_by_cam[cid]
+            fi = int(frame_idx_raw)
+            ts = int(ts_ms_raw)
+            self._last_frame_idx_by_cam[cid] = max(self._last_frame_idx_by_cam.get(cid, 0), fi)
+            phase = self._cam_detect_phase.get(cid, 0) if self._stagger_detect else 0
+            did_det = frame_bgr is not None and (fi + phase) % stride == 0
+            cam_indices.append(self._rust_cam_index[cid])
+            frame_indices.append(fi)
+            ts_ms_list.append(ts)
+            clip_times.append(
+                float(clip_time_by_cam[cid])
+                if (clip_time_by_cam is not None and cid in clip_time_by_cam)
+                else float(ts) / 1000.0
+            )
+            did_detect_flags.append(did_det)
+            if did_det:
+                det_slot_for_cam.append(len(det_frames))
+                det_frames.append(frame_bgr)
+                did_detect_by_cam[cid] = True
+                if (fi + phase) % self._reid_extract_stride == 0:
+                    any_reid_tick = True
+            else:
+                det_slot_for_cam.append(-1)
+
+        if det_frames:
+            self._detector_runs += 1
+            packed_fn = getattr(self.detector, "predict_batch_packed", None)
+            if callable(packed_fn):
+                det_boxes, det_classes, det_offsets = (
+                    packed_fn(det_frames, ready_event=ready_event)
+                    if ready_event is not None
+                    else packed_fn(det_frames)
+                )
+            else:
+                dets_batch = (
+                    self.detector.predict_batch(det_frames, ready_event=ready_event)
+                    if ready_event is not None
+                    else self.detector.predict_batch(det_frames)
+                )
+                det_boxes, det_classes, det_offsets = pack_detection_batches(dets_batch)
+        else:
+            det_boxes = np.empty((0, 5), dtype=np.float32)
+            det_classes = np.empty((0,), dtype=np.int64)
+            det_offsets = [0]
+
+        build_overlay = self._multi_hub is not None or self._overlay_callback is not None
+        need_reid = bool(any_reid_tick and self.reid_embedder is not None)
+        rust_results = self._rust_engine.step_batch_packed(
+            cam_indices=cam_indices,
+            frame_indices=frame_indices,
+            ts_ms_list=ts_ms_list,
+            clip_times=clip_times,
+            did_detect=did_detect_flags,
+            det_slot_for_cam=det_slot_for_cam,
+            detect_stride=stride,
+            analytics_on_detect_only=self._analytics_on_detect_only,
+            need_reid=need_reid,
+            build_overlay=build_overlay,
+            det_boxes=det_boxes,
+            det_classes=det_classes,
+            det_offsets=det_offsets,
+        )
+
+        per_cam_n_tracks: dict[str, int] = {}
+        per_cam_tracks: dict[str, list[TrackState]] = {}
+        per_cam_plates: dict[str, dict[int, TrackPlateState]] = {}
+        per_cam_analytics: dict[str, AnalyticsFrameResult] = {}
+        ov_rows_by_cam: dict[str, list[Any]] = {}
+
+        for cid, fi, ts, (n_tracks, ov_rows, raw_flows, raw_viols, reid_rows) in zip(
+            cam_ids, frame_indices, ts_ms_list, rust_results, strict=True
+        ):
+            per_cam_n_tracks[cid] = int(n_tracks)
+            per_cam_plates[cid] = {}
+            ov_rows_by_cam[cid] = ov_rows
+
+            new_flows: list[FlowCountEvent] = []
+            if raw_flows:
+                for line_id, direction, tid, cls_i, e_fi, e_ts, foot_xy in raw_flows:
+                    cls_id_typed: CanonicalClassId = int(cls_i)  # type: ignore[assignment]
+                    cls_name_str = (
+                        CANONICAL_CLASSES[cls_id_typed]
+                        if 0 <= cls_id_typed < len(CANONICAL_CLASSES)
+                        else str(cls_id_typed)
+                    )
+                    cls_name: CanonicalClassName = cls_name_str  # type: ignore[assignment]
+                    new_flows.append(
+                        FlowCountEvent.model_construct(
+                            camera_id=cid,
+                            line_id=line_id,
+                            direction=direction,
+                            track_id=int(tid),
+                            class_id=cls_id_typed,
+                            class_name=cls_name,
+                            frame_idx=int(e_fi),
+                            ts_ms=int(e_ts),
+                            footpoint_px=(float(foot_xy[0]), float(foot_xy[1])),
+                        )
+                    )
+                raw_totals = self._rust_engine.flow_totals(self._rust_cam_index[cid])
+                self._latest_flows[cid] = {
+                    lid: {
+                        direction: {
+                            (
+                                CANONICAL_CLASSES[int(c_int)]
+                                if 0 <= int(c_int) < len(CANONICAL_CLASSES)
+                                else str(c_int)
+                            ): int(cnt)
+                            for c_int, cnt in cls_map.items()
+                        }
+                        for direction, cls_map in dir_map.items()
+                    }
+                    for lid, dir_map in raw_totals.items()
+                }
+            elif cid not in self._latest_flows:
+                self._latest_flows[cid] = self._analytics[cid].line_counter.totals_snapshot()
+
+            new_viols: list[ViolationEvent] = []
+            if raw_viols:
+                for (
+                    ev_id,
+                    vtype,
+                    rule_id,
+                    tid,
+                    cls_i,
+                    spd_kmh,
+                    w_xy,
+                    xyxy,
+                    e_fi,
+                    e_ts,
+                    ev_json,
+                ) in raw_viols:
+                    cls_id_v: CanonicalClassId = int(cls_i)  # type: ignore[assignment]
+                    cls_name_v_str = (
+                        CANONICAL_CLASSES[cls_id_v]
+                        if 0 <= cls_id_v < len(CANONICAL_CLASSES)
+                        else str(cls_id_v)
+                    )
+                    cls_name_v: CanonicalClassName = cls_name_v_str  # type: ignore[assignment]
+                    vtype_t: ViolationType = vtype
+                    new_viols.append(
+                        ViolationEvent.model_construct(
+                            event_id=ev_id,
+                            camera_id=cid,
+                            track_id=int(tid),
+                            violation_type=vtype_t,
+                            rule_id=rule_id,
+                            class_id=cls_id_v,
+                            class_name=cls_name_v,
+                            plate_text=None,
+                            speed_kmh=spd_kmh,
+                            world_xy_m=w_xy,
+                            bbox_xyxy=xyxy,
+                            frame_idx=int(e_fi),
+                            ts_ms=int(e_ts),
+                            evidence=json.loads(ev_json) if ev_json else {},
+                        )
+                    )
+                self._total_violations_by_cam[cid] = self._total_violations_by_cam.get(
+                    cid, 0
+                ) + len(new_viols)
+
+            analytics = AnalyticsFrameResult.model_construct(
+                camera_id=cid,
+                frame_idx=fi,
+                ts_ms=ts,
+                speeds={},
+                new_flow_events=new_flows,
+                new_violations=new_viols,
+                plate_updates=[],
+                flow_totals=self._latest_flows[cid],
+                active_fsm_states={},
+            )
+            self._last_analytics_by_cam[cid] = analytics
+            per_cam_analytics[cid] = analytics
+
+            if self.store is not None:
+                if new_flows:
+                    self.store.record_flow_events(new_flows)
+                if new_viols:
+                    self.store.record_violations(new_viols)
+            elif self._external_mtmc_callback is not None and (new_flows or new_viols):
+                with self._ext_event_lock:
+                    if new_flows:
+                        self._pending_ext_flows.extend(new_flows)
+                    if new_viols:
+                        self._pending_ext_violations.extend(new_viols)
+
+            if need_reid and reid_rows is not None:
+                per_cam_tracks[cid] = [
+                    _fast_track_state(r[0], fi, ts, r[1], r[2], r[3], r[4], r[5]) for r in reid_rows
+                ]
+
+        batch_num = self._batches_processed + 1
+        if need_reid and per_cam_tracks:
+            if self._async_reid and self._reid_thread is not None:
+                reid_job = _ReidBatchJob(
+                    frames_by_cam={c: frames_by_cam[c] for c in per_cam_tracks},
+                    per_cam_tracks=per_cam_tracks,
+                    per_cam_plates={c: {} for c in per_cam_tracks},
+                    per_cam_analytics={c: per_cam_analytics[c] for c in per_cam_tracks},
+                    did_detect_by_cam=dict(did_detect_by_cam),
+                    batch_num=batch_num,
+                )
+                with self._reid_lock:
+                    self._pending_reid_job = reid_job
+                self._reid_event.set()
+            else:
+                self._run_reid_mtmc_step(
+                    frames_by_cam,
+                    per_cam_tracks,
+                    per_cam_plates,
+                    per_cam_analytics,
+                    did_detect_by_cam,
+                    batch_num=batch_num,
+                )
+
+        now_wall = time.perf_counter()
+        _, p95_ms, agg_fps = self._record_batch_timing(now_wall, t0, len(cam_ids))
+        fps_per_cam = agg_fps / max(1, len(cam_ids))
+        merged_flows = _merge_flow_totals(self._latest_flows)
+        last_cid = cam_ids[-1]
+        out: dict[str, tuple[AnalyticsFrameResult, TelemetrySnapshot]] = {}
+        overlay_cams: dict[str, Any] = {}
+
+        for cid, fi, clip_t in zip(cam_ids, frame_indices, clip_times, strict=True):
+            n_tracks = per_cam_n_tracks[cid]
+            analytics = per_cam_analytics[cid]
+            if build_overlay:
+                with self._global_id_lock:
+                    gids_snap = dict(self._track_global_ids.get(cid, {}))
+                wh = self._frame_wh[cid]
+                ov_tracks = [
+                    [
+                        r[0],
+                        r[1],
+                        r[2],
+                        r[3],
+                        r[4],
+                        r[5],
+                        gids_snap.get(r[0]),
+                        r[6],
+                        r[7],
+                        r[8],
+                    ]
+                    for r in ov_rows_by_cam[cid]
+                ]
+                ov_cam_entry = {
+                    "w": wh[0],
+                    "h": wh[1],
+                    "clip_t": round(clip_t, 3),
+                    "fps": round(fps_per_cam, 1),
+                    "did_detect": bool(did_detect_by_cam.get(cid, False)),
+                    "tracks": ov_tracks,
+                    "lines": self._cam_lines_overlay.get(cid, []),
+                }
+                self._last_overlay_cam_by_cam[cid] = ov_cam_entry
+                overlay_cams[cid] = ov_cam_entry
+
+            is_tel_flush = (cid == last_cid) and (fi % self._profile.telemetry_interval_frames == 0)
+            refresh_snap = (
+                is_tel_flush
+                or cid not in self._last_snap_by_cam
+                or (self._multi_hub is None and not self._analytics_on_detect_only)
+                or (self._multi_hub is not None and (self._batches_processed & 7) == 0)
+            )
+            if not refresh_snap:
+                snap = self._last_snap_by_cam[cid]
+            else:
+                snap = TelemetrySnapshot(
+                    ts_iso=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    profile_name=self._profile.profile_name,
+                    backend=self._profile.backend,
+                    camera_id=cid,
+                    frame_idx=fi,
+                    detector_runs=self._detector_runs,
+                    motion_skipped_frames=0,
+                    effective_fps=round(agg_fps, 2),
+                    latency_p95_ms=round(p95_ms, 3),
+                    active_tracks=n_tracks,
+                    confirmed_plates=len(self._confirmed_plates[cid]),
+                    total_violations=self._total_violations_by_cam.get(cid, 0),
+                    peak_vram_mb=round(_sample_vram_mb(), 2) if is_tel_flush else 0.0,
+                    peak_rss_mb=round(_peak_rss_mb(), 2),
+                )
+                self._last_snap_by_cam[cid] = snap
+            if self.store is not None and is_tel_flush:
+                self.store.record_telemetry(snap)
+            if self._multi_hub is not None and (fi % self._hud_publish_stride == 0):
+                self._multi_hub.publish(
+                    cid,
+                    telemetry=snap,
+                    flow_totals=merged_flows,
+                    jpeg_bytes=None,
+                    canvas_bgr=None,
+                    publish_grid=False,
+                )
+            out[cid] = (analytics, snap)
+
+        if build_overlay and overlay_cams:
+            last_snap = out[last_cid][1]
+            if not self._last_tel_dump or ((self._batches_processed - 1) & 7) == 0:
+                self._last_tel_dump = last_snap.model_dump()
+            ov_payload = {
+                "batch": self._batches_processed,
+                "telemetry": self._last_tel_dump,
+                "flow_totals": merged_flows,
+                "cameras": overlay_cams,
+            }
+            if self._multi_hub is not None:
+                self._multi_hub.publish_overlay(ov_payload)
+            if self._overlay_callback is not None:
+                with contextlib.suppress(Exception):
+                    self._overlay_callback(
+                        {
+                            **ov_payload,
+                            "shard_agg_fps": round(agg_fps, 2),
+                            "shard_p95_ms": round(p95_ms, 2),
+                            "shard_active_tracks": sum(per_cam_n_tracks.values()),
+                        }
+                    )
+        return out
+
     def close(self) -> dict[str, Any]:
         """Flush async HUD/Re-ID + async LPR workers + pending MTMC tracklets and return summary."""
         if self._hud_thread is not None:
@@ -1075,21 +2046,22 @@ class MultiCamEdgeOrchestrator:
             worker.wait_idle(timeout_sec=1.5)
             final_states = worker.latest_states()
             self._latest_plate_states[cid] = dict(final_states)
-            for tid, st in final_states.items():
-                tid_int = int(tid)
-                pkey = (cid, tid_int)
-                prev_st = self._last_known_plate_states.get(pkey)
-                if prev_st is None or st.status == "CONFIRMED" or prev_st.status != "CONFIRMED":
-                    self._last_known_plate_states[pkey] = st
-                if st.status == "CONFIRMED" and st.plate_text:
-                    self._confirmed_plates[cid].add(tid_int)
+            with self._plate_state_lock:
+                for tid, st in final_states.items():
+                    tid_int = int(tid)
+                    pkey = (cid, tid_int)
+                    prev_st = self._last_known_plate_states.get(pkey)
+                    if prev_st is None or st.status == "CONFIRMED" or prev_st.status != "CONFIRMED":
+                        self._last_known_plate_states[pkey] = st
+                    if st.status == "CONFIRMED" and st.plate_text:
+                        self._confirmed_plates[cid].add(tid_int)
             if self.store is not None and final_states:
                 self.store.upsert_confirmed_plates(
                     cid, final_states, frame_idx=self._last_frame_idx_by_cam.get(cid, 0)
                 )
             worker.close()
 
-        if self.associator is not None:
+        if self.associator is not None or self._external_mtmc_callback is not None:
             final_by_uid: dict[str, TrackletObservation] = dict(self._pending_mtmc_obs)
             self._pending_mtmc_obs.clear()
             for cid, tid in list(self._track_start_ms):
@@ -1149,16 +2121,28 @@ def run_multicam_edge_pipeline(
     async_reid: bool = True,
     loop_sources: bool = False,
     prefetch_ingest: bool = False,
+    drop_oldest_ingest: bool = False,
+    realtime_clock: bool = False,
+    shared_nvdec: bool = False,
+    zero_copy_nvdec: bool = False,
     reid_extract_stride: int | None = None,
+    stagger_detect: bool = False,
+    analytics_on_detect_only: bool = False,
+    pace_fps: float | None = None,
+    overlay_callback: Callable[[dict[str, Any]], None] | None = None,
+    external_mtmc_callback: Callable[[dict[str, Any]], None] | None = None,
+    disable_local_store: bool = False,
+    stop_event: Any | None = None,
     logger: StructuredLogger | None = None,
 ) -> dict[str, Any]:
     """Execute MultiCamEdgeOrchestrator across all configured streams simultaneously."""
-    from traffic_vn.runtime.ingest import create_video_source
+    from traffic_vn.runtime.ingest import SharedNvdecMultiSource, create_video_source
 
     log = logger or get_logger("multicam_runner")
-    owns_store = store is None
-    active_store: SQLiteEventStore | None = store
+    owns_store = store is None and not disable_local_store
+    active_store: SQLiteEventStore | None = None if disable_local_store else store
     sources: dict[str, Any] = {}
+    shared_src: Any = None
     orch: MultiCamEdgeOrchestrator | None = None
     orch_closed = False
     prefetch_stop = threading.Event()
@@ -1172,21 +2156,56 @@ def run_multicam_edge_pipeline(
         and profile.target_height is not None
     )
     try:
-        for s in profile.streams:
-            sources[s.camera_id] = create_video_source(
-                s.source_uri,
-                ingest_kind=profile.ingest_kind,
-                target_width=profile.target_width,
-                target_height=profile.target_height,
-                cam_id=s.camera_id,
-                cuda_scale=use_cuda_scale,
+        if zero_copy_nvdec and not encode_hud_jpeg and profile.backend in {"trt_fp16", "trt_int8"}:
+            try:
+                from traffic_vn.runtime.nvdec_zero_copy import (
+                    ZeroCopyNvdecMultiSource,
+                    is_pynvvideocodec_available,
+                )
+
+                if is_pynvvideocodec_available():
+                    shared_src = ZeroCopyNvdecMultiSource(
+                        [(s.camera_id, s.source_uri) for s in profile.streams],
+                        target_width=int(profile.target_width or 832),
+                        target_height=int(profile.target_height or 480),
+                        loop_sources=loop_sources,
+                        logger=log,
+                    )
+                    wh_by_cam = shared_src.width_by_cam
+                    fps_by_cam = shared_src.fps_by_cam
+                else:
+                    log.warning(
+                        "PyNvVideoCodec/CUDA unavailable; falling back from zero_copy_nvdec"
+                    )
+            except Exception as exc:
+                log.warning(f"ZeroCopyNvdecMultiSource failed ({exc}); falling back cleanly")
+                shared_src = None
+
+        if shared_src is None and shared_nvdec:
+            shared_src = SharedNvdecMultiSource(
+                [(s.camera_id, s.source_uri) for s in profile.streams],
+                target_width=int(profile.target_width or 832),
+                target_height=int(profile.target_height or 480),
+                loop_sources=loop_sources,
                 logger=log,
             )
-        if active_store is None:
+            wh_by_cam = shared_src.width_by_cam
+            fps_by_cam = shared_src.fps_by_cam
+        elif shared_src is None:
+            for s in profile.streams:
+                sources[s.camera_id] = create_video_source(
+                    s.source_uri,
+                    ingest_kind=profile.ingest_kind,
+                    target_width=profile.target_width,
+                    target_height=profile.target_height,
+                    cam_id=s.camera_id,
+                    cuda_scale=use_cuda_scale,
+                    logger=log,
+                )
+            wh_by_cam = {cid: (src.width, src.height) for cid, src in sources.items()}
+            fps_by_cam = {cid: src.fps for cid, src in sources.items()}
+        if active_store is None and not disable_local_store:
             active_store = SQLiteEventStore(profile.db_path)
-
-        wh_by_cam = {cid: (src.width, src.height) for cid, src in sources.items()}
-        fps_by_cam = {cid: src.fps for cid, src in sources.items()}
         resolved_reid_stride = (
             max(1, int(reid_extract_stride))
             if reid_extract_stride is not None
@@ -1215,14 +2234,144 @@ def run_multicam_edge_pipeline(
             async_hud=async_hud,
             async_reid=async_reid,
             reid_extract_stride=resolved_reid_stride,
+            stagger_detect=stagger_detect,
+            analytics_on_detect_only=analytics_on_detect_only,
+            overlay_callback=overlay_callback,
+            external_mtmc_callback=external_mtmc_callback,
             logger=log,
         )
 
         frame_count = 0
-        if prefetch_ingest:
+        pace_interval = (
+            (1.0 / float(pace_fps)) if (pace_fps is not None and pace_fps > 0.0) else 0.0
+        )
+        next_tick = time.perf_counter()
+
+        def _pace_frame() -> None:
+            nonlocal next_tick
+            if pace_interval <= 0.0:
+                return
+            next_tick += pace_interval
+            now = time.perf_counter()
+            sleep_s = next_tick - now
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
+            elif sleep_s < -0.25:
+                next_tick = now
+
+        eff_drop_oldest = bool(drop_oldest_ingest or realtime_clock)
+
+        def _stopped() -> bool:
+            return bool(stop_event is not None and stop_event.is_set())
+
+        if shared_src is not None:
+            shared_q: queue.Queue[Any] = queue.Queue(maxsize=1 if eff_drop_oldest else 2)
+            prefetch_queues["__shared__"] = shared_q
+
+            def _put_shared(item: Any) -> bool:
+                if eff_drop_oldest and item is not None:
+                    try:
+                        shared_q.put_nowait(item)
+                        return True
+                    except queue.Full:
+                        with contextlib.suppress(queue.Empty):
+                            shared_q.get_nowait()
+                        with contextlib.suppress(queue.Full):
+                            shared_q.put_nowait(item)
+                        return True
+                while not prefetch_stop.is_set() and not _stopped():
+                    try:
+                        shared_q.put(item, timeout=0.05)
+                        return True
+                    except queue.Full:
+                        continue
+                return False
+
+            fps_vals = sorted(
+                float(v) for v in shared_src.fps_by_cam.values() if 1.0 <= float(v) <= 120.0
+            )
+            pace_src_fps = fps_vals[len(fps_vals) // 2] if fps_vals else 30.0
+            stride_cfg = max(1, int(profile.detect_stride))
+            is_zc_src = bool(getattr(shared_src, "is_cuda_zero_copy", False))
+            skip_unused_clone = (
+                is_zc_src and stride_cfg > 1 and not encode_hud_jpeg and not profile.enable_lpr
+            )
+            cam_phases = dict(getattr(orch, "_cam_detect_phase", {})) if stagger_detect else {}
+            shared_cam_ids = [s.camera_id for s in profile.streams]
+
+            def _shared_reader() -> None:
+                read_t0 = time.perf_counter()
+                b_idx = 0
+                try:
+                    while not prefetch_stop.is_set() and not _stopped():
+                        if realtime_clock and b_idx > 0:
+                            target_w = read_t0 + (float(b_idx) / pace_src_fps)
+                            wait_s = target_w - time.perf_counter()
+                            if wait_s > 0.001 and prefetch_stop.wait(timeout=wait_s):
+                                return
+                        if skip_unused_clone:
+                            active_cids = {
+                                cid
+                                for cid in shared_cam_ids
+                                if (b_idx + cam_phases.get(cid, 0)) % stride_cfg == 0
+                            }
+                            res = shared_src.read_batch(clone_cids=active_cids)
+                        else:
+                            res = shared_src.read_batch()
+                        if res is None:
+                            _put_shared(None)
+                            return
+                        frames_d, clip_d = res
+                        ready_ev = getattr(shared_src, "last_ready_event", None)
+                        cur_bi = b_idx
+                        b_idx += 1
+                        if not _put_shared((frames_d, clip_d, cur_bi, ready_ev)):
+                            return
+                except Exception:
+                    _put_shared(None)
+
+            th = threading.Thread(target=_shared_reader, name="shared-nvdec-ingest", daemon=True)
+            th.start()
+            prefetch_threads.append(th)
+
+            while not _stopped() and (max_frames is None or frame_count < max_frames):
+                item = None
+                while not _stopped():
+                    try:
+                        item = shared_q.get(timeout=0.2)
+                        break
+                    except queue.Empty:
+                        continue
+                if _stopped() or item is None:
+                    break
+                frames_dict, shared_clip_t, batch_fi, ready_ev = item
+                ts_ms = (
+                    round((time.perf_counter() - t_wall0) * 1000.0)
+                    if realtime_clock
+                    else round(frame_count * 1000.0 / pace_src_fps)
+                )
+                shared_batch = {cid: (fr, batch_fi, ts_ms) for cid, fr in frames_dict.items()}
+                if ready_ev is not None and hasattr(orch, "set_ready_event"):
+                    orch.set_ready_event(ready_ev)
+                if hasattr(orch, "set_clip_times"):
+                    orch.set_clip_times(shared_clip_t)
+                orch.process_batch(shared_batch)
+                _pace_frame()
+                frame_count += 1
+        elif prefetch_ingest:
 
             def _put_item(q: queue.Queue[Any], item: Any) -> bool:
-                while not prefetch_stop.is_set():
+                if eff_drop_oldest and item is not None:
+                    try:
+                        q.put_nowait(item)
+                        return True
+                    except queue.Full:
+                        with contextlib.suppress(queue.Empty):
+                            q.get_nowait()
+                        with contextlib.suppress(queue.Full):
+                            q.put_nowait(item)
+                        return True
+                while not prefetch_stop.is_set() and not _stopped():
                     try:
                         q.put(item, timeout=0.05)
                         return True
@@ -1233,14 +2382,16 @@ def run_multicam_edge_pipeline(
             def _reader_loop(cid: str, spec_uri: str, q: queue.Queue[Any]) -> None:
                 src_local = sources[cid]
                 it_local = iter(src_local)
+                cam_fps = max(1.0, fps_by_cam[cid])
+                clip_t0 = time.perf_counter()
                 try:
-                    while not prefetch_stop.is_set():
+                    while not prefetch_stop.is_set() and not _stopped():
                         try:
                             vf = next(it_local)
                         except StopIteration:
                             with contextlib.suppress(Exception):
                                 src_local.close()
-                            if not loop_sources or prefetch_stop.is_set():
+                            if not loop_sources or prefetch_stop.is_set() or _stopped():
                                 _put_item(q, None)
                                 return
                             src_local = create_video_source(
@@ -1254,12 +2405,18 @@ def run_multicam_edge_pipeline(
                             )
                             sources[cid] = src_local
                             it_local = iter(src_local)
+                            clip_t0 = time.perf_counter()
                             try:
                                 vf = next(it_local)
                             except StopIteration:
                                 with contextlib.suppress(Exception):
                                     src_local.close()
                                 _put_item(q, None)
+                                return
+                        if realtime_clock:
+                            target_wall = clip_t0 + (float(vf.frame_idx) / cam_fps)
+                            wait_s = target_wall - time.perf_counter()
+                            if wait_s > 0.001 and prefetch_stop.wait(timeout=wait_s):
                                 return
                         if not _put_item(q, vf):
                             return
@@ -1269,7 +2426,7 @@ def run_multicam_edge_pipeline(
             spec_uri_by_cam = {s.camera_id: s.source_uri for s in profile.streams}
             active_cams = list(sources.keys())
             for cid in active_cams:
-                q: queue.Queue[Any] = queue.Queue(maxsize=2)
+                q: queue.Queue[Any] = queue.Queue(maxsize=1 if eff_drop_oldest else 2)
                 prefetch_queues[cid] = q
                 th = threading.Thread(
                     target=_reader_loop,
@@ -1280,25 +2437,43 @@ def run_multicam_edge_pipeline(
                 th.start()
                 prefetch_threads.append(th)
 
-            while active_cams and (max_frames is None or frame_count < max_frames):
+            while (
+                active_cams and not _stopped() and (max_frames is None or frame_count < max_frames)
+            ):
                 batch: dict[str, tuple[np.ndarray, int, int]] = {}
+                clip_time_by_cam: dict[str, float] = {}
                 still_active: list[str] = []
                 for cid in active_cams:
-                    vf = prefetch_queues[cid].get()
-                    if vf is None:
+                    vf = None
+                    while not _stopped():
+                        try:
+                            vf = prefetch_queues[cid].get(timeout=0.2)
+                            break
+                        except queue.Empty:
+                            continue
+                    if _stopped() or vf is None:
                         continue
                     still_active.append(cid)
-                    ts_ms = round(frame_count * 1000.0 / max(1.0, fps_by_cam[cid]))
+                    ts_ms = (
+                        round((time.perf_counter() - t_wall0) * 1000.0)
+                        if realtime_clock
+                        else round(frame_count * 1000.0 / max(1.0, fps_by_cam[cid]))
+                    )
+                    clip_time_by_cam[cid] = float(vf.frame_idx) / max(1.0, fps_by_cam[cid])
                     batch[cid] = (vf.frame_bgr, frame_count, ts_ms)
                 active_cams = still_active
-                if not batch:
+                if not batch or _stopped():
                     break
+                if hasattr(orch, "set_clip_times"):
+                    orch.set_clip_times(clip_time_by_cam)
                 orch.process_batch(batch)
+                _pace_frame()
                 frame_count += 1
         else:
             iters: dict[str, Iterator[Any]] = {cid: iter(src) for cid, src in sources.items()}
             while iters and (max_frames is None or frame_count < max_frames):
                 batch = {}
+                clip_time_by_cam = {}
                 for cid in list(iters):
                     try:
                         vf = next(iters[cid])
@@ -1329,15 +2504,22 @@ def run_multicam_edge_pipeline(
                                 sources[cid].close()
                             continue
                     ts_ms = round(frame_count * 1000.0 / max(1.0, fps_by_cam[cid]))
+                    clip_time_by_cam[cid] = float(vf.frame_idx) / max(1.0, fps_by_cam[cid])
                     batch[cid] = (vf.frame_bgr, frame_count, ts_ms)
                 if not batch:
                     break
+                if hasattr(orch, "set_clip_times"):
+                    orch.set_clip_times(clip_time_by_cam)
                 orch.process_batch(batch)
+                _pace_frame()
                 frame_count += 1
         summary = orch.close()
         orch_closed = True
     finally:
         prefetch_stop.set()
+        if shared_src is not None:
+            with contextlib.suppress(Exception):
+                shared_src.close()
         for q in prefetch_queues.values():
             while not q.empty():
                 with contextlib.suppress(queue.Empty):

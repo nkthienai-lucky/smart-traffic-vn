@@ -55,6 +55,47 @@ def as_polygon_array(polygon: Sequence[tuple[float, float]] | np.ndarray) -> np.
     return np.asarray(polygon, dtype=np.float32).reshape((-1, 1, 2))
 
 
+def polygon_bbox(poly: Sequence[tuple[float, float]]) -> tuple[float, float, float, float] | None:
+    """Return axis-aligned `(min_x, min_y, max_x, max_y)` for a polygon sequence."""
+    if not poly:
+        return None
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def point_in_polygon_pts(
+    u: float,
+    v: float,
+    poly: Sequence[tuple[float, float]],
+    bbox: tuple[float, float, float, float] | None = None,
+) -> bool:
+    """Fast pure-Python ray-casting point-in-polygon with AABB reject and boundary tolerance."""
+    n = len(poly)
+    if n < 3:
+        return False
+    if bbox is not None and (u < bbox[0] or u > bbox[2] or v < bbox[1] or v > bbox[3]):
+        return False
+    inside = False
+    x1, y1 = poly[-1]
+    for x2, y2 in poly:
+        # Check exact boundary / vertex inclusion matching cv2.pointPolygonTest >= 0.
+        dx = x2 - x1
+        dy = y2 - y1
+        if (
+            min(x1, x2) - 1e-9 <= u <= max(x1, x2) + 1e-9
+            and min(y1, y2) - 1e-9 <= v <= max(y1, y2) + 1e-9
+            and abs((u - x1) * dy - (v - y1) * dx) <= 1e-7 * (abs(dx) + abs(dy) + 1.0)
+        ):
+            return True
+        if (y1 > v) != (y2 > v):
+            x_inter = (x2 - x1) * (v - y1) / (y2 - y1) + x1
+            if u < x_inter:
+                inside = not inside
+        x1, y1 = x2, y2
+    return inside
+
+
 def point_in_polygon(
     pt: tuple[float, float],
     polygon: Sequence[tuple[float, float]] | np.ndarray,
@@ -240,10 +281,12 @@ class HomographyProjector:
         self._h22 = float(h_mat[2, 2])
         self.cond_norm = cond_norm
         self.reproj_rmse_m = reproj_rmse
-        self._speed_roi_px: list[tuple[float, float]] = [
+        self._speed_roi_pts: tuple[tuple[float, float], ...] = tuple(
             (pt[0] * float(self.frame_width), pt[1] * float(self.frame_height))
             for pt in config.speed_roi_norm
-        ]
+        )
+        self._speed_roi_px: list[tuple[float, float]] = list(self._speed_roi_pts)
+        self._speed_roi_bbox = polygon_bbox(self._speed_roi_pts)
         self._speed_roi_arr: np.ndarray = (
             as_polygon_array(self._speed_roi_px)
             if len(self._speed_roi_px) >= 3
@@ -303,9 +346,9 @@ class HomographyProjector:
 
     def is_in_speed_roi(self, u: float, v: float) -> bool:
         """Return True if pixel lies in speed_roi_norm (or True if no ROI configured)."""
-        if len(self._speed_roi_arr) < 3:
+        if len(self._speed_roi_pts) < 3:
             return True
-        return point_in_polygon((u, v), self._speed_roi_arr)
+        return point_in_polygon_pts(u, v, self._speed_roi_pts, self._speed_roi_bbox)
 
     def evaluate_point(
         self,

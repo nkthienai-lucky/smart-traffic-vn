@@ -199,6 +199,7 @@ def test_multicam_detect_stride_skips_detector_and_uses_predict_only(
         frame_wh_by_cam={"cam_a": (1280, 720), "cam_b": (1280, 720)},
         fps_by_cam={"cam_a": 30.0, "cam_b": 30.0},
         detector=det,
+        use_rust_multicam_engine=False,
     )
     try:
         frame_a = _textured_frame(120)

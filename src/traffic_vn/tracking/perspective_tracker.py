@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from cv_edge_sdk.observability.errors import AppError as SdkAppError
 from cv_edge_sdk.tracking import (
@@ -17,7 +17,7 @@ from cv_edge_sdk.tracking import (
     UnifiedTrackerConfig,
 )
 
-from traffic_vn.errors import P2_ERROR_REGISTRY, wrap_sdk_error
+from traffic_vn.errors import P2_ERROR_REGISTRY, AppError, ErrorCode, wrap_sdk_error
 from traffic_vn.schemas import Detection, PerspectiveTrackerConfig, TrackState
 
 # Compatible vehicle super-groups for cross-class recovery (prevents 1-frame ID breaks):
@@ -64,16 +64,60 @@ def compute_perspective_scale(
     return min(1.25, max(0.25, raw))
 
 
+_OBJ_NEW = object.__new__
+_TRACK_STATE_FIELDS: frozenset[str] = frozenset(
+    {
+        "track_id",
+        "frame_idx",
+        "ts_ms",
+        "xyxy",
+        "conf",
+        "class_id",
+        "age_frames",
+        "time_since_update",
+    }
+)
+
+
+def _fast_track_state(
+    track_id: int,
+    frame_idx: int,
+    ts_ms: int,
+    xyxy: tuple[float, float, float, float],
+    conf: float,
+    class_id: int,
+    age_frames: int,
+    time_since_update: int,
+) -> TrackState:
+    m = _OBJ_NEW(TrackState)
+    object.__setattr__(
+        m,
+        "__dict__",
+        {
+            "track_id": track_id,
+            "frame_idx": frame_idx,
+            "ts_ms": ts_ms,
+            "xyxy": xyxy,
+            "conf": conf,
+            "class_id": class_id,
+            "age_frames": age_frames,
+            "time_since_update": time_since_update,
+        },
+    )
+    object.__setattr__(m, "__pydantic_fields_set__", set(_TRACK_STATE_FIELDS))
+    return m
+
+
 def _to_track_state(out: TrackOutput, frame_idx: int, ts_ms: int) -> TrackState:
-    return TrackState.model_construct(
-        track_id=out.track_id,
-        frame_idx=frame_idx,
-        ts_ms=ts_ms,
-        xyxy=out.xyxy,
-        conf=out.conf,
-        class_id=out.class_id,
-        age_frames=out.age_frames,
-        time_since_update=out.time_since_update,
+    return _fast_track_state(
+        int(out.track_id),
+        frame_idx,
+        ts_ms,
+        out.xyxy,
+        float(out.conf),
+        int(out.class_id),
+        int(out.age_frames),
+        int(out.time_since_update),
     )
 
 
@@ -129,19 +173,24 @@ class PerspectiveCBIoUTracker:
             dup_track_iou_thres=float(self._cfg.dup_track_iou_thres),
             dup_track_nested_iou=float(self._cfg.dup_track_nested_iou),
             dup_track_nested_iomin=float(self._cfg.dup_track_nested_iomin),
+            compute_occlusion=False,
+            oru_require_lost=True,
         )
         self._sdk = UnifiedTracker(
             sdk_cfg,
             backend="auto" if self._cfg.use_rust_core else "python",
             registry=P2_ERROR_REGISTRY,
         )
-        self._rust_core: object | None = (
-            self._sdk._impl if self._sdk.backend_name == "rust" else None
-        )
+        self._rust_core: Any = self._sdk._impl if self._sdk.backend_name == "rust" else None
 
     @property
     def config(self) -> PerspectiveTrackerConfig:
         return self._cfg
+
+    @property
+    def sdk_config_dict(self) -> dict[str, Any]:
+        """Return plain dict representation of the underlying UnifiedTrackerConfig."""
+        return dict(self._sdk.config.model_dump())
 
     def reset(self) -> None:
         self._sdk.reset()
@@ -155,16 +204,52 @@ class PerspectiveCBIoUTracker:
         is_stride_skip: bool = False,
     ) -> list[TrackState]:
         """Advance Kalman predictions without detector updates (supports stride skip)."""
+        fi = int(frame_idx)
+        ts = int(ts_ms)
+        if self._rust_core is not None:
+            try:
+                rows = self._rust_core.predict_only(fi, ts, frame_wh, bool(is_stride_skip), None)
+            except ValueError as exc:
+                raise AppError(ErrorCode.CV_TRACK_001, str(exc)) from exc
+            return [_fast_track_state(r[0], fi, ts, r[1], r[2], r[3], r[4], r[5]) for r in rows]
         try:
             outs = self._sdk.predict_only(
-                int(frame_idx),
-                int(ts_ms),
+                fi,
+                ts,
                 frame_wh=frame_wh,
                 is_stride_skip=bool(is_stride_skip),
             )
         except SdkAppError as exc:
             raise wrap_sdk_error(exc) from exc
-        return [_to_track_state(o, frame_idx, ts_ms) for o in outs]
+        return [_to_track_state(o, fi, ts) for o in outs]
+
+    def predict_only_raw(
+        self,
+        frame_idx: int,
+        ts_ms: int,
+        frame_wh: tuple[int, int] | None = None,
+        *,
+        is_stride_skip: bool = False,
+    ) -> list[tuple[Any, ...]] | None:
+        """Zero-allocation Rust predict_only returning raw tuples (or None for Python backend)."""
+        if self._rust_core is None:
+            return None
+        try:
+            rows: list[tuple[Any, ...]] = self._rust_core.predict_only(
+                int(frame_idx), int(ts_ms), frame_wh, bool(is_stride_skip), None
+            )
+        except ValueError as exc:
+            raise AppError(ErrorCode.CV_TRACK_001, str(exc)) from exc
+        return rows
+
+    @staticmethod
+    def rows_to_track_states(
+        rows: Sequence[tuple[Any, ...]], frame_idx: int, ts_ms: int
+    ) -> list[TrackState]:
+        """Materialize `TrackState` objects from `predict_only_raw` tuples when needed."""
+        fi = int(frame_idx)
+        ts = int(ts_ms)
+        return [_fast_track_state(r[0], fi, ts, r[1], r[2], r[3], r[4], r[5]) for r in rows]
 
     def update(
         self,
@@ -174,6 +259,15 @@ class PerspectiveCBIoUTracker:
         frame_wh: tuple[int, int] | None = None,
     ) -> list[TrackState]:
         """Run 4-stage + compatible cross-class Perspective C-BIoU + NSA association."""
+        fi = int(frame_idx)
+        ts = int(ts_ms)
+        if self._rust_core is not None:
+            raw_tuples = [(d.xyxy, float(d.conf), int(d.class_id)) for d in detections]
+            try:
+                rows = self._rust_core.update(raw_tuples, fi, ts, frame_wh, None)
+            except ValueError as exc:
+                raise AppError(ErrorCode.CV_TRACK_001, str(exc)) from exc
+            return [_fast_track_state(r[0], fi, ts, r[1], r[2], r[3], r[4], r[5]) for r in rows]
         raw_dets = [
             RawDetection(xyxy=d.xyxy, conf=float(d.conf), class_id=int(d.class_id))
             for d in detections
@@ -181,10 +275,10 @@ class PerspectiveCBIoUTracker:
         try:
             outs = self._sdk.update(
                 raw_dets,
-                frame_idx=int(frame_idx),
-                ts_ms=int(ts_ms),
+                frame_idx=fi,
+                ts_ms=ts,
                 frame_wh=frame_wh,
             )
         except SdkAppError as exc:
             raise wrap_sdk_error(exc) from exc
-        return [_to_track_state(o, frame_idx, ts_ms) for o in outs]
+        return [_to_track_state(o, fi, ts) for o in outs]

@@ -4,11 +4,21 @@ from __future__ import annotations
 
 import base64
 import math
+import threading
 
 import cv2
 import numpy as np
 
 _ATTR_DIM = 16
+_THREAD_LOCAL = threading.local()
+
+
+def _get_clahe() -> cv2.CLAHE:
+    clahe: cv2.CLAHE | None = getattr(_THREAD_LOCAL, "clahe", None)
+    if clahe is None:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+        _THREAD_LOCAL.clahe = clahe
+    return clahe
 
 
 def extract_lab_color_descriptor(crop_bgr: np.ndarray) -> np.ndarray:
@@ -34,8 +44,7 @@ def extract_lab_color_descriptor(crop_bgr: np.ndarray) -> np.ndarray:
     resized = cv2.resize(inner, (48, 64), interpolation=cv2.INTER_AREA)
 
     lab = cv2.cvtColor(resized, cv2.COLOR_BGR2LAB)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
-    lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+    lab[:, :, 0] = _get_clahe().apply(lab[:, :, 0])
 
     # Split upper (helmet/windshield/roof) and lower (fairing/chassis/bumper)
     upper = lab[:32, :, :]

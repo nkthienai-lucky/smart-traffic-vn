@@ -7,11 +7,12 @@ import os
 import subprocess
 import threading
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+import cv2
 import numpy as np
 from cv_edge_sdk.ingest import (
     FFmpegNvdecSource as SdkFFmpegNvdecSource,
@@ -462,3 +463,181 @@ def process_has_valid_fd(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def build_shared_nvdec_command(
+    source_uris: Sequence[str],
+    *,
+    target_width: int = 832,
+    target_height: int = 480,
+    loop_sources: bool = False,
+    ffmpeg_bin: str = "ffmpeg",
+) -> list[str]:
+    """Build single-CUDA-context multi-stream FFmpeg NVDEC + vstack command."""
+    n = len(source_uris)
+    if n <= 0:
+        raise ValueError("SharedNvdecMultiSource requires at least 1 stream")
+    w = max(64, int(target_width))
+    h = max(48, int(target_height))
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-init_hw_device",
+        "cuda=gpu:0",
+        "-filter_hw_device",
+        "gpu",
+    ]
+    for uri in source_uris:
+        if loop_sources:
+            cmd.extend(["-stream_loop", "-1"])
+        cmd.extend(
+            [
+                "-hwaccel",
+                "cuda",
+                "-hwaccel_device",
+                "gpu",
+                "-hwaccel_output_format",
+                "cuda",
+                "-i",
+                str(uri),
+            ]
+        )
+    parts = [
+        f"[{i}:v]scale_cuda={w}:{h}:format=nv12:interp_algo=bilinear,hwdownload,format=nv12[v{i}]"
+        for i in range(n)
+    ]
+    if n > 1:
+        v_refs = "".join(f"[v{i}]" for i in range(n))
+        parts.append(f"{v_refs}vstack=inputs={n}[out]")
+        out_label = "[out]"
+    else:
+        out_label = "[v0]"
+    cmd.extend(
+        [
+            "-filter_complex",
+            ";".join(parts),
+            "-map",
+            out_label,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "nv12",
+            "-",
+        ]
+    )
+    return cmd
+
+
+class SharedNvdecMultiSource:
+    """Decode N streams via ONE FFmpeg NVDEC CUDA context using stacked NV12 pipe."""
+
+    def __init__(
+        self,
+        streams: Sequence[tuple[str, str | Path]],
+        *,
+        target_width: int = 832,
+        target_height: int = 480,
+        loop_sources: bool = False,
+        ffmpeg_bin: str = "ffmpeg",
+        logger: StructuredLogger | None = None,
+    ) -> None:
+        if not streams:
+            raise ValueError("SharedNvdecMultiSource requires at least 1 stream")
+        self._logger = logger or get_logger("video_ingest")
+        self._cam_ids = [str(cid) for cid, _ in streams]
+        self._uris = [str(uri) for _, uri in streams]
+        self._width = max(64, int(target_width))
+        self._height = max(48, int(target_height))
+        self._n = len(self._cam_ids)
+        self._frame_bytes = self._width * (self._height * self._n) * 3 // 2
+        self._fps_by_cam: dict[str, float] = {}
+        self._dur_by_cam: dict[str, float] = {}
+
+        for cid, uri in zip(self._cam_ids, self._uris, strict=True):
+            fps = 30.0
+            dur = 0.0
+            cap = cv2.VideoCapture(uri)
+            try:
+                if cap.isOpened():
+                    p_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                    p_cnt = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+                    if 1.0 <= p_fps <= 120.0:
+                        fps = p_fps
+                    if p_cnt > 1.0 and fps > 0.0:
+                        dur = p_cnt / fps
+            finally:
+                cap.release()
+            self._fps_by_cam[cid] = fps
+            self._dur_by_cam[cid] = dur
+
+        cmd = build_shared_nvdec_command(
+            self._uris,
+            target_width=self._width,
+            target_height=self._height,
+            loop_sources=loop_sources,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+        self._proc: subprocess.Popen[bytes] | None = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=self._frame_bytes * 2,
+        )
+        self._batch_idx = 0
+        self._closed = False
+
+    @property
+    def width_by_cam(self) -> dict[str, tuple[int, int]]:
+        return {cid: (self._width, self._height) for cid in self._cam_ids}
+
+    @property
+    def fps_by_cam(self) -> dict[str, float]:
+        return dict(self._fps_by_cam)
+
+    def read_batch(self) -> tuple[dict[str, np.ndarray], dict[str, float]] | None:
+        """Read next synchronized multi-camera batch `(frames_by_cam, clip_t_by_cam)`."""
+        if self._closed or self._proc is None or self._proc.stdout is None:
+            return None
+        raw = self._proc.stdout.read(self._frame_bytes)
+        if len(raw) < self._frame_bytes:
+            return None
+        nv12 = np.frombuffer(raw, dtype=np.uint8).reshape(
+            (self._height * self._n * 3 // 2, self._width)
+        )
+        bgr = cv2.cvtColor(nv12, cv2.COLOR_YUV2BGR_NV12)
+        frames: dict[str, np.ndarray] = {}
+        clip_t: dict[str, float] = {}
+        idx = self._batch_idx
+        self._batch_idx += 1
+        h = self._height
+        for i, cid in enumerate(self._cam_ids):
+            frames[cid] = bgr[i * h : (i + 1) * h]
+            fps = max(1.0, self._fps_by_cam[cid])
+            t_raw = float(idx) / fps
+            dur = self._dur_by_cam[cid]
+            clip_t[cid] = (t_raw % dur) if dur > 1e-3 else t_raw
+        return frames, clip_t
+
+    def close(self) -> None:
+        """Terminate the shared FFmpeg process cleanly."""
+        if self._closed:
+            return
+        self._closed = True
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            if proc.stdout is not None:
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
+            if proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=1.0)
