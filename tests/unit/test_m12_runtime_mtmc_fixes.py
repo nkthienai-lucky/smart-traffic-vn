@@ -825,7 +825,8 @@ def test_trt_tensor_runner_lock_shape_check_fp16_oom_and_close(
         def set_tensor_address(self, name: str, ptr: int) -> None:
             self.addrs[name] = ptr
 
-        def execute_async_v3(self, stream_ptr: int) -> bool:
+        def execute_async_v3(self, stream_handle: int = 0) -> bool:
+            _ = stream_handle
             if self.raise_oom:
                 raise RuntimeError("CUDA out of memory")
             return self.execute_ok
@@ -877,7 +878,8 @@ def test_trt_tensor_runner_lock_shape_check_fp16_oom_and_close(
             self.shape = tuple(shape)
             self.dtype = dtype
             self.device = device
-            self.pin_memory = pin_memory
+            self._pin_memory = pin_memory
+            self.is_cuda = str(device) != "cpu"
             self.copied_non_blocking: list[tuple[bool, bool, Any]] = []
             np_dt = np.float16 if dtype == "float16" else np.float32
             self._arr = (
@@ -887,12 +889,34 @@ def test_trt_tensor_runner_lock_shape_check_fp16_oom_and_close(
             )
 
         def copy_(self, src: _FakeTensor, non_blocking: bool = False) -> _FakeTensor:
-            self.copied_non_blocking.append((non_blocking, src.pin_memory, src.dtype))
+            self.copied_non_blocking.append((non_blocking, src._pin_memory, src.dtype))
             self._arr = np.asarray(src._arr, dtype=self._arr.dtype)
             return self
 
-        def to(self, dtype: Any = None) -> _FakeTensor:
-            return _FakeTensor(self.shape, dtype=dtype or self.dtype, pin_memory=False)
+        def to(
+            self,
+            device: Any = None,
+            dtype: Any = None,
+            non_blocking: bool = False,
+        ) -> _FakeTensor:
+            out = _FakeTensor(
+                self.shape,
+                dtype=dtype or self.dtype,
+                device=device or self.device,
+                pin_memory=False,
+                data=np.asarray(self._arr),
+            )
+            out.copied_non_blocking.append((non_blocking, self._pin_memory, out.dtype))
+            return out
+
+        def pin_memory(self) -> _FakeTensor:
+            return _FakeTensor(
+                self.shape,
+                dtype=self.dtype,
+                device=self.device,
+                pin_memory=True,
+                data=self._arr,
+            )
 
         def detach(self) -> _FakeTensor:
             return self
@@ -906,7 +930,11 @@ def test_trt_tensor_runner_lock_shape_check_fp16_oom_and_close(
         def data_ptr(self) -> int:
             return id(self)
 
+        def record_stream(self, _stream: Any) -> None:
+            pass
+
     fake_torch = types.ModuleType("torch")
+    fake_torch.Tensor = _FakeTensor  # type: ignore[attr-defined]
     fake_torch.float32 = "float32"  # type: ignore[attr-defined]
     fake_torch.float16 = "float16"  # type: ignore[attr-defined]
     fake_torch.int32 = "int32"  # type: ignore[attr-defined]
@@ -932,6 +960,9 @@ def test_trt_tensor_runner_lock_shape_check_fp16_oom_and_close(
         def synchronize(self) -> None:
             pass
 
+        def wait_stream(self, _other: Any) -> None:
+            pass
+
         def __enter__(self) -> _FakeStream:
             return self
 
@@ -947,6 +978,7 @@ def test_trt_tensor_runner_lock_shape_check_fp16_oom_and_close(
     fake_cuda = types.SimpleNamespace(
         is_available=lambda: True,
         Stream=_FakeStream,
+        current_stream=lambda dev=None: _FakeStream(dev),
         stream=lambda s: s,
         empty_cache=_empty_cache,
     )
@@ -969,17 +1001,24 @@ def test_trt_tensor_runner_lock_shape_check_fp16_oom_and_close(
     try:
         runner = trt_mod.TrtTensorRunner(eng_path)
         assert hasattr(runner, "_lock")
+        assert runner._engine_path == eng_path
 
-        # 1. FP16 input uses pinned dtype-matched host buffer for non_blocking=True DMA
+        # 1. FP16 engine uses pinned host buffer + non_blocking=True DMA via SDK runner
         out = runner.infer(np.ones((1, 3, 64, 64), dtype=np.float32))
         assert out.shape == (1, 10, 8400)
         assert runner._host_in is not None
-        assert runner._host_in.pin_memory is True
-        assert runner._host_in.dtype == "float16"
-        in_buf = runner._buffers["images"]
-        assert in_buf.copied_non_blocking[-1] == (True, True, "float16")
+        assert runner._host_in._pin_memory is True
+        assert runner._host_out is not None
+        assert runner._host_out._pin_memory is True
+        assert runner._host_out.copied_non_blocking[-1][0] is True
+
+        # Static channel mismatch raises CV_MODEL_002 cleanly
+        with pytest.raises(AppError) as exc_bad_ch:
+            runner.infer(np.ones((1, 4, 64, 64), dtype=np.float32))
+        assert exc_bad_ch.value.code == ErrorCode.CV_MODEL_002
 
         # 2. set_input_shape returning False raises CV_MODEL_002
+        runner._sdk._last_dynamic_shape = None
         runner._context.set_shape_return = False
         with pytest.raises(AppError) as exc_shape:
             runner.infer(np.ones((1, 3, 64, 64), dtype=np.float32))
@@ -989,6 +1028,7 @@ def test_trt_tensor_runner_lock_shape_check_fp16_oom_and_close(
             runner.infer_bgr_letterbox(np.zeros((64, 64, 3), dtype=np.uint8), imgsz=64)
         assert exc_lb.value.code == ErrorCode.CV_MODEL_002
 
+        runner._sdk._last_dynamic_shape = None
         with pytest.raises(AppError) as exc_blb:
             runner.infer_batch_bgr_letterbox([np.zeros((64, 64, 3), dtype=np.uint8)], imgsz=64)
         assert exc_blb.value.code == ErrorCode.CV_MODEL_002
@@ -1008,9 +1048,9 @@ def test_trt_tensor_runner_lock_shape_check_fp16_oom_and_close(
         # 4. Idempotent close() releases TRT objects & blocks subsequent infer()
         runner.close()
         runner.close()
-        assert runner._context is None
-        assert runner._engine is None
-        assert runner._runtime is None
+        assert runner._sdk._context is None
+        assert runner._sdk._engine is None
+        assert runner._sdk._runtime is None
         with pytest.raises(AppError) as exc_closed:
             runner.infer(np.ones((1, 3, 64, 64), dtype=np.float32))
         assert exc_closed.value.code == ErrorCode.CV_MODEL_002
