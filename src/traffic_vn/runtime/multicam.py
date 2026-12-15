@@ -1830,34 +1830,70 @@ class MultiCamEdgeOrchestrator:
 
         build_overlay = self._multi_hub is not None or self._overlay_callback is not None
         need_reid = bool(any_reid_tick and self.reid_embedder is not None)
-        rust_results = self._rust_engine.step_batch_packed(
-            cam_indices=cam_indices,
-            frame_indices=frame_indices,
-            ts_ms_list=ts_ms_list,
-            clip_times=clip_times,
-            did_detect=did_detect_flags,
-            det_slot_for_cam=det_slot_for_cam,
-            detect_stride=stride,
-            analytics_on_detect_only=self._analytics_on_detect_only,
-            need_reid=need_reid,
-            build_overlay=build_overlay,
-            det_boxes=det_boxes,
-            det_classes=det_classes,
-            det_offsets=det_offsets,
-        )
+        packed_arr_fn = getattr(self._rust_engine, "step_batch_packed_arrays", None)
+        ov_i64: np.ndarray | None = None
+        ov_f32: np.ndarray | None = None
+        ov_off: Sequence[int] | None = None
+        if callable(packed_arr_fn):
+            n_tracks_list, ov_i64, ov_f32, _ov_usable, ov_off, flows_all, viols_all, reid_all = (
+                packed_arr_fn(
+                    cam_indices=cam_indices,
+                    frame_indices=frame_indices,
+                    ts_ms_list=ts_ms_list,
+                    clip_times=clip_times,
+                    did_detect=did_detect_flags,
+                    det_slot_for_cam=det_slot_for_cam,
+                    detect_stride=stride,
+                    analytics_on_detect_only=self._analytics_on_detect_only,
+                    need_reid=need_reid,
+                    build_overlay=build_overlay,
+                    det_boxes=det_boxes,
+                    det_classes=det_classes,
+                    det_offsets=det_offsets,
+                )
+            )
+            cam_rows: list[tuple[int, list[Any], list[Any], list[Any], Any]] = [
+                (
+                    int(n_tracks_list[idx]),
+                    [],
+                    flows_all[idx],
+                    viols_all[idx],
+                    reid_all[idx],
+                )
+                for idx in range(len(cam_ids))
+            ]
+        else:
+            cam_rows = self._rust_engine.step_batch_packed(
+                cam_indices=cam_indices,
+                frame_indices=frame_indices,
+                ts_ms_list=ts_ms_list,
+                clip_times=clip_times,
+                did_detect=did_detect_flags,
+                det_slot_for_cam=det_slot_for_cam,
+                detect_stride=stride,
+                analytics_on_detect_only=self._analytics_on_detect_only,
+                need_reid=need_reid,
+                build_overlay=build_overlay,
+                det_boxes=det_boxes,
+                det_classes=det_classes,
+                det_offsets=det_offsets,
+            )
 
         per_cam_n_tracks: dict[str, int] = {}
         per_cam_tracks: dict[str, list[TrackState]] = {}
         per_cam_plates: dict[str, dict[int, TrackPlateState]] = {}
         per_cam_analytics: dict[str, AnalyticsFrameResult] = {}
         ov_rows_by_cam: dict[str, list[Any]] = {}
+        ov_slice_by_cam: dict[str, tuple[int, int]] = {}
 
-        for cid, fi, ts, (n_tracks, ov_rows, raw_flows, raw_viols, reid_rows) in zip(
-            cam_ids, frame_indices, ts_ms_list, rust_results, strict=True
+        for idx, (cid, fi, ts, (n_tracks, ov_rows, raw_flows, raw_viols, reid_rows)) in enumerate(
+            zip(cam_ids, frame_indices, ts_ms_list, cam_rows, strict=True)
         ):
             per_cam_n_tracks[cid] = int(n_tracks)
             per_cam_plates[cid] = {}
             ov_rows_by_cam[cid] = ov_rows
+            if ov_off is not None:
+                ov_slice_by_cam[cid] = (int(ov_off[idx]), int(ov_off[idx + 1]))
 
             new_flows: list[FlowCountEvent] = []
             if raw_flows:
@@ -2038,21 +2074,43 @@ class MultiCamEdgeOrchestrator:
                 with self._global_id_lock:
                     gids_snap = dict(self._track_global_ids.get(cid, {}))
                 wh = self._frame_wh[cid]
-                ov_tracks = [
-                    [
-                        r[0],
-                        r[1],
-                        r[2],
-                        r[3],
-                        r[4],
-                        r[5],
-                        gids_snap.get(r[0]),
-                        r[6],
-                        r[7],
-                        r[8],
+                if ov_i64 is not None and ov_f32 is not None and cid in ov_slice_by_cam:
+                    s_ov, e_ov = ov_slice_by_cam[cid]
+                    ov_tracks = [
+                        [
+                            int(i_row[0]),
+                            int(i_row[1]),
+                            int(i_row[2]),
+                            int(i_row[3]),
+                            int(i_row[4]),
+                            int(i_row[5]),
+                            gids_snap.get(int(i_row[0])),
+                            int(i_row[6]) if int(i_row[6]) >= 0 else None,
+                            float(int(f_row[0])),
+                            float(int(f_row[1])),
+                        ]
+                        for i_row, f_row in zip(
+                            ov_i64[s_ov:e_ov].tolist(),
+                            ov_f32[s_ov:e_ov].tolist(),
+                            strict=True,
+                        )
                     ]
-                    for r in ov_rows_by_cam[cid]
-                ]
+                else:
+                    ov_tracks = [
+                        [
+                            r[0],
+                            r[1],
+                            r[2],
+                            r[3],
+                            r[4],
+                            r[5],
+                            gids_snap.get(r[0]),
+                            r[6],
+                            r[7],
+                            r[8],
+                        ]
+                        for r in ov_rows_by_cam[cid]
+                    ]
                 ov_cam_entry = {
                     "w": wh[0],
                     "h": wh[1],
