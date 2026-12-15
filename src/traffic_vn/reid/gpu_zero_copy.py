@@ -169,18 +169,55 @@ def extract_reid_batch_gpu(
             return []
 
         device = cam_tensors[0].device
-        stacked = torch.stack(cam_tensors, dim=0)
-        rois = torch.tensor(roi_rows, dtype=torch.float32, device=device)
         out_h, out_w = int(input_hw[0]), int(input_hw[1])
+        hw_buckets: dict[tuple[int, int], list[int]] = {}
+        for cam_i, chw in enumerate(cam_tensors):
+            hw_key = (int(chw.shape[1]), int(chw.shape[2]))
+            hw_buckets.setdefault(hw_key, []).append(cam_i)
 
-        crops_rgb = roi_align(
-            stacked,
-            rois,
-            output_size=(out_h, out_w),
-            spatial_scale=1.0,
-            sampling_ratio=-1,
-            aligned=True,
-        )
+        if len(hw_buckets) == 1:
+            stacked = torch.stack(cam_tensors, dim=0)
+            rois = torch.tensor(roi_rows, dtype=torch.float32, device=device)
+            crops_rgb = roi_align(
+                stacked,
+                rois,
+                output_size=(out_h, out_w),
+                spatial_scale=1.0,
+                sampling_ratio=-1,
+                aligned=True,
+            )
+        else:
+            crops_rgb = torch.empty(
+                (len(roi_rows), 3, out_h, out_w),
+                dtype=torch.float32,
+                device=device,
+            )
+            for cam_indices_in_bucket in hw_buckets.values():
+                local_cam_idx = {
+                    orig_i: loc_i for loc_i, orig_i in enumerate(cam_indices_in_bucket)
+                }
+                bucket_stacked = torch.stack([cam_tensors[i] for i in cam_indices_in_bucket], dim=0)
+                bucket_rois: list[list[float]] = []
+                bucket_global_roi_indices: list[int] = []
+                for g_roi_i, row in enumerate(roi_rows):
+                    orig_cam_i = int(row[0])
+                    if orig_cam_i in local_cam_idx:
+                        bucket_rois.append(
+                            [float(local_cam_idx[orig_cam_i]), row[1], row[2], row[3], row[4]]
+                        )
+                        bucket_global_roi_indices.append(g_roi_i)
+                if not bucket_rois:
+                    continue
+                b_crops = roi_align(
+                    bucket_stacked,
+                    torch.tensor(bucket_rois, dtype=torch.float32, device=device),
+                    output_size=(out_h, out_w),
+                    spatial_scale=1.0,
+                    sampling_ratio=-1,
+                    aligned=True,
+                )
+                g_idx_t = torch.tensor(bucket_global_roi_indices, dtype=torch.long, device=device)
+                crops_rgb[g_idx_t] = b_crops
 
         luma_w = _get_luma_weights(torch, device)
         lap_k = _get_laplacian_kernel(torch, device)
@@ -212,7 +249,6 @@ def extract_reid_batch_gpu(
         kept_crops = crops_rgb.index_select(0, kept_idx).contiguous()
 
         attrs = _compute_gpu_color_hist(torch, f_mod, kept_crops)
-        reid_stream.synchronize()
         embs = embedder.predict_batch_cuda_crops(kept_crops)
 
     results: list[tuple[str, KeyframeCandidate, np.ndarray, np.ndarray]] = []

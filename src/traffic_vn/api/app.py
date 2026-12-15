@@ -226,6 +226,7 @@ let lastSyncByCam = {};
 let lastTelDomMs = 0;
 let lastFlowDomMs = 0;
 const tileNodes = {};
+let tileIsGrid = null;
 const CLASS_COLORS = {
   0: '#3cd76e',
   1: '#28afff',
@@ -595,10 +596,13 @@ function applyRenderView() {
         visibleCids.length > 4
     );
     grid.classList.toggle('cols-4', val === 'grid' && pageSize === 16 && visibleCids.length > 9);
+    const isGridVal = val === 'grid';
     const sameSet =
+      tileIsGrid === isGridVal &&
       visibleCids.length === Object.keys(tileNodes).length &&
       visibleCids.every(c => Boolean(tileNodes[c]));
     if (!sameSet) {
+      tileIsGrid = isGridVal;
       clearVideoGrid();
       for (const cid of visibleCids) {
         const tile = document.createElement('div');

@@ -6,6 +6,7 @@ import contextlib
 import fcntl
 import importlib
 import importlib.util
+import os
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -70,6 +71,7 @@ class ZeroCopyNvdecMultiSource:
         torch.cuda.set_device(self._device_id)
         _ = torch.zeros(1, device=f"cuda:{self._device_id}")
 
+        self._closed = False
         self._decoders: list[Any] = []
         self._fps_by_cam: dict[str, float] = {}
         self._dur_by_cam: dict[str, float] = {}
@@ -98,7 +100,6 @@ class ZeroCopyNvdecMultiSource:
         self._decode_stream: Any = torch.cuda.Stream(device=self._device_id)
         self._ready_event: Any = torch.cuda.Event()
         self._has_ready_event = False
-        self._closed = False
 
     def _open_decoder(self, uri: str) -> Any:
         color_type = (
@@ -106,8 +107,8 @@ class ZeroCopyNvdecMultiSource:
             if self._use_nv12_native
             else self._nvc.OutputColorType.RGBP
         )
-        lock_path = Path(tempfile.gettempdir()) / "traffic_vn_nvdec_init.lock"
-        with open(lock_path, "w", encoding="utf-8") as lock_f:
+        lock_path = Path(tempfile.gettempdir()) / f"traffic_vn_nvdec_init_{os.getuid()}.lock"
+        with open(lock_path, "a", encoding="utf-8") as lock_f:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
             try:
                 return self._nvc.ThreadedDecoder(
