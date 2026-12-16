@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from eval.bench_cityflow_mtmc import (
     _build_intersection_topology,
@@ -16,6 +17,7 @@ from eval.bench_cityflow_mtmc import (
     parse_cam_timestamps,
     parse_cityflow_homography,
     project_pixel_to_gps,
+    subsample_world_samples,
 )
 
 
@@ -146,3 +148,22 @@ def test_pixel_displacement_and_hflip_tta_average() -> None:
     expected = np.array([1.0, 1.0, 0.0, 0.0], dtype=np.float32) / np.sqrt(2.0)
     assert np.allclose(with_tta[0], expected, atol=1e-5)
     assert abs(float(np.linalg.norm(with_tta[0])) - 1.0) < 1e-5
+
+
+@pytest.mark.parametrize("n", [25, 30, 47, 48, 49, 71, 95, 500])
+def test_subsample_world_samples_spans_the_whole_track(n: int) -> None:
+    samples = [(i * 200, (float(i), 0.0)) for i in range(n)]
+    out = subsample_world_samples(samples, max_samples=24)
+    idx = [ts // 200 for ts, _ in out]
+    assert len(idx) == 24
+    assert idx[0] == 0
+    assert idx[-1] == n - 1
+    gaps = np.diff(idx)
+    assert gaps.min() >= 1
+    assert gaps.max() - gaps.min() <= 1
+
+
+@pytest.mark.parametrize("n", [0, 1, 7, 24])
+def test_subsample_world_samples_keeps_short_tracks_unchanged(n: int) -> None:
+    samples = [(i, (float(i), 0.0)) for i in range(n)]
+    assert subsample_world_samples(samples, max_samples=24) == tuple(samples)
