@@ -156,6 +156,36 @@ class NanoReIDEmbedder:
             return np.empty((0, self._emb_dim), dtype=np.float32)
 
         static_bs = self._runner.input_shape[0]
+        u8_fn = getattr(self._runner, "infer_batch_u8_nhwc", None)
+        if (
+            callable(u8_fn)
+            and (static_bs is None or static_bs <= 1)
+            and all(crop.dtype == np.uint8 for crop in crops_bgr)
+        ):
+            for crop in crops_bgr:
+                if (
+                    crop.size == 0
+                    or crop.ndim != 3
+                    or crop.shape[2] != 3
+                    or min(crop.shape[:2]) == 0
+                ):
+                    raise AppError(
+                        ErrorCode.CV_REID_001, "Empty or invalid crop passed to NanoReIDEmbedder"
+                    )
+            if n > self._max_batch_size:
+                u8_outs = [
+                    _l2_normalize_rows(
+                        u8_fn(
+                            crops_bgr[i : i + self._max_batch_size],
+                            imgsz_hw=self._input_hw,
+                        )
+                    )
+                    for i in range(0, n, self._max_batch_size)
+                ]
+                return np.vstack(u8_outs)
+            raw_u8 = u8_fn(crops_bgr, imgsz_hw=self._input_hw)
+            return _l2_normalize_rows(raw_u8)
+
         if static_bs is not None and static_bs > 0 and n != static_bs:
             chunks = [crops_bgr[i : i + static_bs] for i in range(0, n, static_bs)]
             outs: list[np.ndarray] = []

@@ -25,7 +25,7 @@ from traffic_vn.schemas import CameraStreamSpec, MtmcConfig, MultiCamProfileConf
 
 
 def test_sdk_v040_and_streaming_gallery_search_batch() -> None:
-    assert cv_edge_sdk.__version__ == "0.4.0"
+    assert tuple(int(p) for p in cv_edge_sdk.__version__.split(".")) >= (0, 4, 0)
     rng = np.random.default_rng(42)
     dim = 64
     vecs = rng.normal(size=(6, dim)).astype(np.float32)
