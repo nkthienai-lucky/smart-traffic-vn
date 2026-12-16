@@ -368,30 +368,38 @@ def test_async_reid_job_copies_only_cameras_due_for_extraction(
     assert copied == [10]
 
 
-def test_per_camera_reader_failure_is_logged_and_raised_instead_of_looking_like_eof(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _run_two_cameras(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frames_before_failure: dict[str, int]
+) -> tuple[dict[str, Any], dict[str, int], _RecordingLogger]:
+    """Run cam_00 + cam_01 (20 frames each); listed cameras raise after the given frame count."""
     import traffic_vn.runtime.ingest as ingest
 
     class _Source:
         width, height, fps = 64, 48, 30.0
 
-        def __init__(self, fails: bool) -> None:
-            self._fails = fails
+        def __init__(self, cam_id: str) -> None:
+            self._fails_at = frames_before_failure.get(cam_id)
 
         def __iter__(self) -> Any:
-            yield ingest.VideoFrame(0, 0, np.zeros((48, 64, 3), dtype=np.uint8))
-            if self._fails:
-                raise RuntimeError("decoder died mid-stream")
+            for i in range(20):
+                if i == self._fails_at:
+                    raise RuntimeError("decoder died mid-stream")
+                yield ingest.VideoFrame(i, i * 33, np.zeros((48, 64, 3), dtype=np.uint8))
 
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(
-        ingest, "create_video_source", lambda uri, **kw: _Source(fails=kw["cam_id"] == "cam_01")
-    )
-    monkeypatch.setattr(multicam, "MultiCamEdgeOrchestrator", _StubOrchestrator)
-    _StubOrchestrator.hook = lambda frame, batch_idx: None
+    delivered: dict[str, int] = {}
+
+    class _Orchestrator(_StubOrchestrator):
+        def process_batch(self, frames_by_cam: Any) -> dict[str, Any]:
+            for cid in frames_by_cam:
+                delivered[cid] = delivered.get(cid, 0) + 1
+            self.processed += 1
+            return {}
+
+    monkeypatch.setattr(ingest, "create_video_source", lambda uri, **kw: _Source(kw["cam_id"]))
+    monkeypatch.setattr(multicam, "MultiCamEdgeOrchestrator", _Orchestrator)
     base = _profile(tmp_path)
     second = base.streams[0].model_copy(update={"camera_id": "cam_01"})
     profile = base.model_copy(
@@ -402,18 +410,42 @@ def test_per_camera_reader_failure_is_logged_and_raised_instead_of_looking_like_
         }
     )
     logger = _RecordingLogger()
+    summary = multicam.run_multicam_edge_pipeline(
+        profile,
+        encode_hud_jpeg=False,
+        async_hud=False,
+        async_reid=False,
+        prefetch_ingest=True,
+        disable_local_store=True,
+        logger=logger,  # type: ignore[arg-type]
+    )
+    return summary, delivered, logger
 
+
+def test_one_failed_camera_is_dropped_and_reported_while_the_other_completes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    summary, delivered, logger = _run_two_cameras(tmp_path, monkeypatch, {"cam_01": 3})
+
+    assert delivered == {"cam_00": 20, "cam_01": 3}
+    assert summary["failed_cameras"] == {"cam_01": "RuntimeError: decoder died mid-stream"}
+    assert logger.errors == [
+        "Ingest reader for cam_01 failed: RuntimeError: decoder died mid-stream"
+    ]
+
+
+def test_run_raises_when_every_camera_reader_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     with pytest.raises(RuntimeError, match="decoder died mid-stream"):
-        multicam.run_multicam_edge_pipeline(
-            profile,
-            encode_hud_jpeg=False,
-            async_hud=False,
-            async_reid=False,
-            prefetch_ingest=True,
-            disable_local_store=True,
-            logger=logger,  # type: ignore[arg-type]
-        )
+        _run_two_cameras(tmp_path, monkeypatch, {"cam_00": 2, "cam_01": 3})
 
-    assert len(logger.errors) == 1
-    assert "cam_01" in logger.errors[0]
-    assert "decoder died mid-stream" in logger.errors[0]
+
+def test_clean_run_reports_no_failed_cameras(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    summary, delivered, logger = _run_two_cameras(tmp_path, monkeypatch, {})
+
+    assert delivered == {"cam_00": 20, "cam_01": 20}
+    assert summary["failed_cameras"] == {}
+    assert logger.errors == []

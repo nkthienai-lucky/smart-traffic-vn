@@ -29,7 +29,7 @@ from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES
 from traffic_vn.detectors.base import pack_detection_batches
 from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
 from traffic_vn.errors import AppError, ErrorCode
-from traffic_vn.logging_utils import StructuredLogger, get_logger
+from traffic_vn.logging_utils import StructuredLogger, get_logger, scrub_secrets
 from traffic_vn.lpr.async_worker import AsyncLprWorker
 from traffic_vn.lpr.lpd_onnx_adapter import OnnxLpdPoseDetector
 from traffic_vn.lpr.ocr_onnx_adapter import OnnxPlateOcr
@@ -2604,6 +2604,7 @@ def run_multicam_edge_pipeline(
     prefetch_stop = threading.Event()
     prefetch_threads: list[threading.Thread] = []
     prefetch_queues: dict[str, queue.Queue[Any]] = {}
+    camera_reader_errors: dict[str, Exception] = {}
 
     t_wall0 = time.perf_counter()
     eff_drop_oldest = bool(drop_oldest_ingest or realtime_clock)
@@ -2897,7 +2898,6 @@ def run_multicam_edge_pipeline(
                 _pace_frame()
                 frame_count += 1
         elif prefetch_ingest:
-            camera_reader_errors: dict[str, Exception] = {}
 
             def _put_item(q: queue.Queue[Any], item: Any) -> bool:
                 if eff_drop_oldest and item is not None:
@@ -3015,8 +3015,6 @@ def run_multicam_edge_pipeline(
                 for cid in active_cams:
                     vf = vf_by_cam.get(cid)
                     if vf is None:
-                        if cid in camera_reader_errors:
-                            raise camera_reader_errors[cid]
                         continue
                     still_active.append(cid)
                     raw_fi = int(vf.frame_idx)
@@ -3043,6 +3041,9 @@ def run_multicam_edge_pipeline(
                 orch.process_batch(batch)
                 _pace_frame()
                 frame_count += 1
+            # A failed camera drops out on its own; the run fails only if none was left healthy.
+            if sources and len(camera_reader_errors) == len(sources):
+                raise next(iter(camera_reader_errors.values()))
         else:
             iters: dict[str, Iterator[Any]] = {cid: iter(src) for cid, src in sources.items()}
             while iters and (max_frames is None or frame_count < max_frames):
@@ -3117,4 +3118,8 @@ def run_multicam_edge_pipeline(
     wall_sec = max(1e-6, time.perf_counter() - t_wall0)
     summary["wall_sec"] = round(wall_sec, 3)
     summary["wall_aggregate_fps"] = round(summary["total_frames_processed"] / wall_sec, 2)
+    summary["failed_cameras"] = {
+        cid: scrub_secrets(f"{type(exc).__name__}: {exc}")
+        for cid, exc in sorted(camera_reader_errors.items())
+    }
     return summary
