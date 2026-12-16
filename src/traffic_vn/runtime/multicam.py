@@ -2897,6 +2897,7 @@ def run_multicam_edge_pipeline(
                 _pace_frame()
                 frame_count += 1
         elif prefetch_ingest:
+            camera_reader_errors: dict[str, Exception] = {}
 
             def _put_item(q: queue.Queue[Any], item: Any) -> bool:
                 if eff_drop_oldest and item is not None:
@@ -2962,7 +2963,11 @@ def run_multicam_edge_pipeline(
                                 return
                         if not _put_item(q, vf):
                             return
-                except Exception:
+                except Exception as exc:
+                    # Hand the failure to the consumer: a bare sentinel would look like clean EOF.
+                    if not prefetch_stop.is_set() and not _stopped():
+                        log.error(f"Ingest reader for {cid} failed: {type(exc).__name__}: {exc}")
+                        camera_reader_errors[cid] = exc
                     _put_item(q, None)
 
             spec_uri_by_cam = {s.camera_id: s.source_uri for s in profile.streams}
@@ -3010,6 +3015,8 @@ def run_multicam_edge_pipeline(
                 for cid in active_cams:
                     vf = vf_by_cam.get(cid)
                     if vf is None:
+                        if cid in camera_reader_errors:
+                            raise camera_reader_errors[cid]
                         continue
                     still_active.append(cid)
                     raw_fi = int(vf.frame_idx)

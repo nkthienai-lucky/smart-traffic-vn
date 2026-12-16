@@ -366,3 +366,54 @@ def test_async_reid_job_copies_only_cameras_due_for_extraction(
         orch.close()
 
     assert copied == [10]
+
+
+def test_per_camera_reader_failure_is_logged_and_raised_instead_of_looking_like_eof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import traffic_vn.runtime.ingest as ingest
+
+    class _Source:
+        width, height, fps = 64, 48, 30.0
+
+        def __init__(self, fails: bool) -> None:
+            self._fails = fails
+
+        def __iter__(self) -> Any:
+            yield ingest.VideoFrame(0, 0, np.zeros((48, 64, 3), dtype=np.uint8))
+            if self._fails:
+                raise RuntimeError("decoder died mid-stream")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        ingest, "create_video_source", lambda uri, **kw: _Source(fails=kw["cam_id"] == "cam_01")
+    )
+    monkeypatch.setattr(multicam, "MultiCamEdgeOrchestrator", _StubOrchestrator)
+    _StubOrchestrator.hook = lambda frame, batch_idx: None
+    base = _profile(tmp_path)
+    second = base.streams[0].model_copy(update={"camera_id": "cam_01"})
+    profile = base.model_copy(
+        update={
+            "backend": "onnx_cpu",
+            "ingest_kind": "opencv",
+            "streams": [base.streams[0], second],
+        }
+    )
+    logger = _RecordingLogger()
+
+    with pytest.raises(RuntimeError, match="decoder died mid-stream"):
+        multicam.run_multicam_edge_pipeline(
+            profile,
+            encode_hud_jpeg=False,
+            async_hud=False,
+            async_reid=False,
+            prefetch_ingest=True,
+            disable_local_store=True,
+            logger=logger,  # type: ignore[arg-type]
+        )
+
+    assert len(logger.errors) == 1
+    assert "cam_01" in logger.errors[0]
+    assert "decoder died mid-stream" in logger.errors[0]
