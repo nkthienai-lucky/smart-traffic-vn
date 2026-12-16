@@ -67,6 +67,52 @@ class _TrackGateHistory:
     prev_center_xy: tuple[float, float] | None = None
 
 
+def _batch_box_occlusion_stats(boxes: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return vectorized `(max_overlap_iou, lower_fg_occ, upper_fg_occ)` arrays for `(N, 4)`."""
+    n = int(boxes.shape[0])
+    zeros = np.zeros(n, dtype=np.float64)
+    if n <= 1:
+        return zeros, zeros.copy(), zeros.copy()
+
+    x1 = boxes[:, 0]
+    y1 = boxes[:, 1]
+    x2 = boxes[:, 2]
+    y2 = boxes[:, 3]
+    areas = np.maximum(1e-6, (x2 - x1) * (y2 - y1))
+
+    iw = np.maximum(
+        0.0, np.minimum(x2[:, None], x2[None, :]) - np.maximum(x1[:, None], x1[None, :])
+    )
+    ih = np.maximum(
+        0.0, np.minimum(y2[:, None], y2[None, :]) - np.maximum(y1[:, None], y1[None, :])
+    )
+    inter = iw * ih
+    union = np.maximum(1e-6, areas[:, None] + areas[None, :] - inter)
+    iou = inter / union
+    np.fill_diagonal(iou, 0.0)
+    max_ious = np.max(iou, axis=1)
+
+    ymid = 0.5 * (y1 + y2)
+    half_h = np.maximum(1e-3, 0.5 * (y2 - y1))
+    lower_areas = np.maximum(1e-6, (x2 - x1) * half_h)
+
+    fg_mask = y2[None, :] > (y2[:, None] + 2.0)
+    np.fill_diagonal(fg_mask, False)
+
+    ly = np.maximum(
+        0.0, np.minimum(y2[:, None], y2[None, :]) - np.maximum(ymid[:, None], y1[None, :])
+    )
+    uy = np.maximum(
+        0.0, np.minimum(ymid[:, None], y2[None, :]) - np.maximum(y1[:, None], y1[None, :])
+    )
+    l_inter = np.where(fg_mask, iw * ly, 0.0)
+    u_inter = np.where(fg_mask, iw * uy, 0.0)
+
+    lower_occs = np.clip(np.max(l_inter, axis=1) / lower_areas, 0.0, 1.0)
+    upper_occs = np.clip(np.max(u_inter, axis=1) / lower_areas, 0.0, 1.0)
+    return max_ious, lower_occs, upper_occs
+
+
 def _box_occlusion_stats(idx: int, boxes: np.ndarray) -> tuple[float, float, float]:
     """Return `(max_overlap_iou, lower_foreground_occ, upper_foreground_occ)` for box `idx`."""
     n = int(boxes.shape[0])
@@ -159,6 +205,7 @@ class LazyQualityGate:
             return []
 
         boxes = np.asarray([t.xyxy for t in active_tracks], dtype=np.float64)
+        max_ious, lower_occs, upper_occs = _batch_box_occlusion_stats(boxes)
         survivors: list[GeoSurvivor] = []
         viewpoint_rad_thres = self._cfg.viewpoint_angle_deg
         exit_margin_x = 0.06 * float(fw)
@@ -205,7 +252,9 @@ class LazyQualityGate:
             if trunc > self._cfg.max_border_truncation:
                 continue
 
-            max_iou, lower_occ, upper_occ = _box_occlusion_stats(idx, boxes)
+            max_iou = float(max_ious[idx])
+            lower_occ = float(lower_occs[idx])
+            upper_occ = float(upper_occs[idx])
             if max_iou > self._cfg.max_occlusion_iou:
                 hist.was_occluded = True
                 continue
@@ -382,8 +431,18 @@ class LazyQualityGate:
             if crop_bgr.size == 0:
                 continue
             patch = cv2.resize(crop_bgr, (96, 96), interpolation=cv2.INTER_AREA)
-            gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
-            lap_vars.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
+            gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY) if patch.ndim == 3 else patch
+            if gray.dtype == np.uint8:
+                ddepth = cv2.CV_16S
+            elif gray.dtype == np.float32:
+                ddepth = cv2.CV_32F
+            else:
+                gray = gray.astype(np.float64, copy=False)
+                ddepth = cv2.CV_64F
+            lap = cv2.Laplacian(gray, ddepth)
+            _, stddev = cv2.meanStdDev(lap)
+            s0 = float(stddev[0, 0])
+            lap_vars.append(s0 * s0 if math.isfinite(s0) else 0.0)
             valid_survs.append(surv)
 
         if not valid_survs:

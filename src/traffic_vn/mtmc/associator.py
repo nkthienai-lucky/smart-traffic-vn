@@ -53,22 +53,44 @@ class TrackletObservation:
     entry_zone_id: str | None = None
 
 
+def _sorted_world_samples(
+    samples: tuple[tuple[int, tuple[float, float]], ...],
+) -> tuple[tuple[int, tuple[float, float]], ...] | list[tuple[int, tuple[float, float]]]:
+    for idx in range(len(samples) - 1):
+        if samples[idx][0] > samples[idx + 1][0]:
+            return sorted(samples, key=lambda item: item[0])
+    return samples
+
+
 def _sync_world_pair(
     a: TrackletObservation,
     b: TrackletObservation,
     *,
     max_dt_ms: int = 600,
 ) -> tuple[tuple[float, float] | None, tuple[float, float] | None]:
-    """Select synchronized world `(xy_a, xy_b)` pair when timestamped samples exist."""
+    """Select synchronized world `(xy_a, xy_b)` pair via O(S_a + S_b) two-pointer scan."""
     if a.world_samples and b.world_samples:
+        sa = _sorted_world_samples(a.world_samples)
+        sb = _sorted_world_samples(b.world_samples)
+        ia = 0
+        ib = 0
+        na = len(sa)
+        nb = len(sb)
         best_dt: int | None = None
         best_pair: tuple[tuple[float, float], tuple[float, float]] | None = None
-        for ta, wa in a.world_samples:
-            for tb, wb in b.world_samples:
-                dt = abs(ta - tb)
-                if best_dt is None or dt < best_dt:
-                    best_dt = dt
-                    best_pair = (wa, wb)
+        while ia < na and ib < nb:
+            ta, wa = sa[ia]
+            tb, wb = sb[ib]
+            dt = abs(ta - tb)
+            if best_dt is None or dt < best_dt:
+                best_dt = dt
+                best_pair = (wa, wb)
+                if dt == 0:
+                    break
+            if ta <= tb:
+                ia += 1
+            else:
+                ib += 1
         if best_pair is not None and best_dt is not None and best_dt <= max_dt_ms:
             return best_pair
         return (None, None)
@@ -224,8 +246,8 @@ class OnlineMtmcAssociator:
             if member is not None and self._has_same_cam_overlap(keeper_gid, member):
                 return False
         self._gallery.update_global_id(loser_gid, keeper_gid)
-        for uid, gid in list(self._uid_to_gid.items()):
-            if gid == loser_gid:
+        for uid in loser_members:
+            if self._uid_to_gid.get(uid) == loser_gid:
                 self._uid_to_gid[uid] = keeper_gid
         moved = self._gid_members.pop(loser_gid, set())
         self._gid_members.setdefault(keeper_gid, set()).update(moved)
@@ -387,6 +409,7 @@ class OnlineMtmcAssociator:
                 max_t_ms=max_t_ms,
                 top_k=48,
                 query_part_vis=obs.part_vis,
+                approximate=self._cfg.approximate_gallery_search,
             )
             for batch_hits in batches:
                 for hit in batch_hits:
@@ -475,7 +498,80 @@ class OnlineMtmcAssociator:
         per_obs_plates: list[tuple[str | None, bool]] = []
         gid_pool_set: set[str] = set()
 
-        for obs in observations:
+        win_ms = int(self._cfg.window_sec * 1000.0)
+        pre_cands_by_idx: list[list[TrackletObservation]] | None = None
+        search_batch_fn = getattr(self._gallery, "search_batch", None)
+        if callable(search_batch_fn) and len(observations) > 1:
+            per_obs_cand_maps: list[dict[str, TrackletObservation]] = [{} for _ in observations]
+            grouped_queries: dict[
+                tuple[str, ...], list[tuple[int, np.ndarray, tuple[float, float], int, int]]
+            ] = {}
+            for obs_idx, obs in enumerate(observations):
+                norm_plate_in = (
+                    normalize_plate_text(obs.plate_state.plate_text)
+                    if obs.plate_state is not None and obs.plate_state.plate_text
+                    else None
+                )
+                if norm_plate_in:
+                    for hit, _, _ in self._gallery.lookup_by_plate(norm_plate_in):
+                        if hit.uid != obs.uid and hit.uid in self._obs_by_uid:
+                            per_obs_cand_maps[obs_idx][hit.uid] = self._obs_by_uid[hit.uid]
+                cls_key = tuple(_compatible_classes(obs.class_name))
+                obs_min_t = max(0, obs.t_start_ms - win_ms)
+                obs_max_t = obs.t_end_ms + win_ms
+                grp = grouped_queries.setdefault(cls_key, [])
+                grp.append((obs_idx, obs.emb, obs.part_vis, obs_min_t, obs_max_t))
+                if obs.alt_emb is not None:
+                    grp.append((obs_idx, obs.alt_emb, obs.part_vis, obs_min_t, obs_max_t))
+
+            max_span = max(1, 3 * max(1, win_ms))
+            for cls_key, raw_entries in grouped_queries.items():
+                sorted_entries = sorted(raw_entries, key=lambda e: e[3])
+                chunks: list[list[tuple[int, np.ndarray, tuple[float, float], int, int]]] = []
+                cur_chunk: list[tuple[int, np.ndarray, tuple[float, float], int, int]] = []
+                chunk_min_t = 0
+                for ent in sorted_entries:
+                    if not cur_chunk:
+                        chunk_min_t = ent[3]
+                        cur_chunk.append(ent)
+                    elif (ent[4] - chunk_min_t) <= max_span:
+                        cur_chunk.append(ent)
+                    else:
+                        chunks.append(cur_chunk)
+                        chunk_min_t = ent[3]
+                        cur_chunk = [ent]
+                if cur_chunk:
+                    chunks.append(cur_chunk)
+
+                for entries in chunks:
+                    grp_min_t = min(e[3] for e in entries)
+                    grp_max_t = max(e[4] for e in entries)
+                    batches = search_batch_fn(
+                        [e[1] for e in entries],
+                        exclude_cam=None,
+                        allowed_classes=list(cls_key),
+                        min_t_ms=grp_min_t,
+                        max_t_ms=grp_max_t,
+                        top_k=48,
+                        query_part_vis=[e[2] for e in entries],
+                        approximate=self._cfg.approximate_gallery_search,
+                    )
+                    for (obs_idx, _emb, _pv, obs_min_t, obs_max_t), batch_hits in zip(
+                        entries, batches, strict=True
+                    ):
+                        obs_uid = observations[obs_idx].uid
+                        cmap = per_obs_cand_maps[obs_idx]
+                        for hit in batch_hits:
+                            if hit.uid == obs_uid:
+                                continue
+                            if hit.t_end_ms < obs_min_t or hit.t_start_ms > obs_max_t:
+                                continue
+                            cand_obs = self._obs_by_uid.get(hit.uid)
+                            if cand_obs is not None:
+                                cmap[hit.uid] = cand_obs
+            pre_cands_by_idx = [list(m.values()) for m in per_obs_cand_maps]
+
+        for obs_idx, obs in enumerate(observations):
             norm_plate_in = (
                 normalize_plate_text(obs.plate_state.plate_text)
                 if obs.plate_state is not None and obs.plate_state.plate_text
@@ -487,7 +583,11 @@ class OnlineMtmcAssociator:
                 and norm_plate_in is not None
             )
             per_obs_plates.append((norm_plate_in, is_conf_in))
-            cands = self._collect_candidates(obs)
+            cands = (
+                pre_cands_by_idx[obs_idx]
+                if pre_cands_by_idx is not None
+                else self._collect_candidates(obs)
+            )
             best_by_gid: dict[str, tuple[str, float, float, float, str]] = {}
             for cand in cands:
                 cgid = self._uid_to_gid.get(cand.uid)

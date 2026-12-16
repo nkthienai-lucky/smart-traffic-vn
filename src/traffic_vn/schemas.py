@@ -831,6 +831,7 @@ class MtmcConfig(_StrictModel):
     min_plate_vis_sanity: ConfScore = 0.30
     clone_vis_ceiling: ConfScore = 0.25
     use_rust_gallery: bool = True
+    approximate_gallery_search: bool = False
     alpha_qe: FinitePositiveFloat = 3.0
     qe_min_quality: ConfScore = 0.65
     offline_k1: PositiveInt = 20

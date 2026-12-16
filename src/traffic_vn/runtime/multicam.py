@@ -1258,8 +1258,6 @@ class MultiCamEdgeOrchestrator:
                 with self._reid_lock:
                     if self._pending_reid_job is None:
                         return
-            else:
-                self._reid_stop.wait(timeout=0.03)
 
     def set_clip_times(self, clip_time_by_cam: Mapping[str, float]) -> None:
         """Store per-camera clip playback timestamps for the next `process_batch` call."""
@@ -1398,6 +1396,11 @@ class MultiCamEdgeOrchestrator:
         per_cam_plates: dict[str, dict[int, TrackPlateState]] = {}
         per_cam_analytics: dict[str, AnalyticsFrameResult] = {}
         any_reid_tick = False
+        batch_flows: list[FlowCountEvent] = []
+        batch_viols: list[ViolationEvent] = []
+        batch_plate_ups: list[Any] = []
+        batch_plate_states: list[tuple[str, dict[int, TrackPlateState], int]] = []
+        batch_tel_snaps: list[TelemetrySnapshot] = []
 
         for cid in cam_ids:
             frame_bgr, frame_idx, ts_ms = frames_by_cam[cid]
@@ -1521,13 +1524,13 @@ class MultiCamEdgeOrchestrator:
 
             if self.store is not None:
                 if analytics.new_flow_events:
-                    self.store.record_flow_events(analytics.new_flow_events)
+                    batch_flows.extend(analytics.new_flow_events)
                 if analytics.new_violations:
-                    self.store.record_violations(analytics.new_violations)
+                    batch_viols.extend(analytics.new_violations)
                 if analytics.plate_updates:
-                    self.store.apply_plate_updates(analytics.plate_updates)
+                    batch_plate_ups.extend(analytics.plate_updates)
                 if plate_states:
-                    self.store.upsert_confirmed_plates(cid, plate_states, frame_idx=frame_idx)
+                    batch_plate_states.append((cid, plate_states, frame_idx))
             elif self._external_mtmc_callback is not None and (
                 analytics.new_flow_events or analytics.new_violations or analytics.plate_updates
             ):
@@ -1720,7 +1723,7 @@ class MultiCamEdgeOrchestrator:
                 )
                 self._last_snap_by_cam[cid] = snap
             if self.store is not None and is_tel_flush:
-                self.store.record_telemetry(snap)
+                batch_tel_snaps.append(snap)
 
             if self._multi_hub is not None and (frame_idx % self._hud_publish_stride == 0):
                 need_grid, need_cam_jpg = self._hud_needs(cid)
@@ -1784,10 +1787,36 @@ class MultiCamEdgeOrchestrator:
                     )
             out[cid] = (analytics, snap)
 
+        if self.store is not None:
+            rec_batch_fn = getattr(self.store, "record_batch_events", None)
+            if callable(rec_batch_fn):
+                rec_batch_fn(
+                    flow_events=batch_flows,
+                    violations=batch_viols,
+                    plate_updates=batch_plate_ups,
+                    confirmed_plates_by_cam=batch_plate_states,
+                    telemetry_snaps=batch_tel_snaps,
+                )
+            else:
+                if batch_flows:
+                    self.store.record_flow_events(batch_flows)
+                if batch_viols:
+                    self.store.record_violations(batch_viols)
+                if batch_plate_ups:
+                    self.store.apply_plate_updates(batch_plate_ups)
+                for p_cid, p_states, p_fi in batch_plate_states:
+                    self.store.upsert_confirmed_plates(p_cid, p_states, frame_idx=p_fi)
+                for t_snap in batch_tel_snaps:
+                    self.store.record_telemetry(t_snap)
+
         if build_overlay and overlay_cams:
             last_snap = out[last_cid][1]
-            if not self._last_tel_dump or ((self._batches_processed - 1) & 7) == 0:
+            if not self._last_tel_dump or (
+                ((self._batches_processed - 1) & 7) == 0
+                and getattr(self, "_last_tel_snap", None) is not last_snap
+            ):
                 self._last_tel_dump = last_snap.model_dump()
+                self._last_tel_snap = last_snap
             ov_payload = {
                 "batch": self._batches_processed,
                 "telemetry": self._last_tel_dump,
@@ -1998,6 +2027,9 @@ class MultiCamEdgeOrchestrator:
         per_cam_analytics: dict[str, AnalyticsFrameResult] = {}
         ov_rows_by_cam: dict[str, list[Any]] = {}
         ov_slice_by_cam: dict[str, tuple[int, int]] = {}
+        rust_batch_flows: list[FlowCountEvent] = []
+        rust_batch_viols: list[ViolationEvent] = []
+        rust_batch_tel_snaps: list[TelemetrySnapshot] = []
 
         for idx, (cid, fi, ts, (n_tracks, ov_rows, raw_flows, raw_viols, reid_rows)) in enumerate(
             zip(cam_ids, frame_indices, ts_ms_list, cam_rows, strict=True)
@@ -2169,9 +2201,9 @@ class MultiCamEdgeOrchestrator:
 
             if self.store is not None:
                 if new_flows:
-                    self.store.record_flow_events(new_flows)
+                    rust_batch_flows.extend(new_flows)
                 if new_viols:
-                    self.store.record_violations(new_viols)
+                    rust_batch_viols.extend(new_viols)
             elif self._external_mtmc_callback is not None and (new_flows or new_viols):
                 with self._ext_event_lock:
                     if new_flows:
@@ -2300,7 +2332,7 @@ class MultiCamEdgeOrchestrator:
                 )
                 self._last_snap_by_cam[cid] = snap
             if self.store is not None and is_tel_flush:
-                self.store.record_telemetry(snap)
+                rust_batch_tel_snaps.append(snap)
             if self._multi_hub is not None and (fi % self._hud_publish_stride == 0):
                 self._multi_hub.publish(
                     cid,
@@ -2312,10 +2344,30 @@ class MultiCamEdgeOrchestrator:
                 )
             out[cid] = (analytics, snap)
 
+        if self.store is not None:
+            rec_batch_fn = getattr(self.store, "record_batch_events", None)
+            if callable(rec_batch_fn):
+                rec_batch_fn(
+                    flow_events=rust_batch_flows,
+                    violations=rust_batch_viols,
+                    telemetry_snaps=rust_batch_tel_snaps,
+                )
+            else:
+                if rust_batch_flows:
+                    self.store.record_flow_events(rust_batch_flows)
+                if rust_batch_viols:
+                    self.store.record_violations(rust_batch_viols)
+                for t_snap in rust_batch_tel_snaps:
+                    self.store.record_telemetry(t_snap)
+
         if build_overlay and overlay_cams:
             last_snap = out[last_cid][1]
-            if not self._last_tel_dump or ((self._batches_processed - 1) & 7) == 0:
+            if not self._last_tel_dump or (
+                ((self._batches_processed - 1) & 7) == 0
+                and getattr(self, "_last_tel_snap", None) is not last_snap
+            ):
                 self._last_tel_dump = last_snap.model_dump()
+                self._last_tel_snap = last_snap
             ov_payload = {
                 "batch": self._batches_processed,
                 "telemetry": self._last_tel_dump,
