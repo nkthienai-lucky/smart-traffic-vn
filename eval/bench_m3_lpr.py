@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
@@ -233,11 +234,16 @@ def evaluate_ocr_static(
     lpd_onnx: Path,
     providers: Sequence[str],
     plate_disjoint: bool,
+    decoders: Sequence[str] = ("beam",),
 ) -> dict[str, Any]:
     """Score one OCR ONNX model on the static LPR val split (4-corner rectify + VN grammar).
 
     With `plate_disjoint`, also report val rows whose plate string is absent from train and the
     complementary rows. The split was used for checkpoint selection, so no subset is a test set.
+
+    Every decoder in `decoders` ("beam" = width 10, "greedy") sees the same rectified crops. The
+    call order alternates per row, and latency covers one full `OnnxPlateOcr.predict` call
+    (preprocess, inference, CTC decode, grammar); LPD and rectification are excluded.
     """
     manifest_path = lpr_dir / "manifest.json"
     manifest = [
@@ -251,20 +257,30 @@ def evaluate_ocr_static(
 
     lpd = OnnxLpdPoseDetector(lpd_onnx, providers=providers, conf_floor=0.15)
     lpd.warmup(2)
-    ocr_by_decoder = {"beam": OnnxPlateOcr(ocr_onnx, providers=providers)}
+    ocr_by_decoder = {
+        name: OnnxPlateOcr(ocr_onnx, providers=providers, use_beam_search=name == "beam")
+        for name in decoders
+    }
     for ocr in ocr_by_decoder.values():
         ocr.warmup(2)
 
     heights: list[int] = []
     preds: dict[str, list[str]] = {name: [] for name in ocr_by_decoder}
-    for sample in val_samples:
+    latency_ms: dict[str, list[float]] = {name: [] for name in ocr_by_decoder}
+    for row, sample in enumerate(val_samples):
         bgr = cv2.imread(str(lpr_dir / sample.image_relpath))
         if bgr is None:
             raise FileNotFoundError(f"Unreadable val image: {lpr_dir / sample.image_relpath}")
         heights.append(int(bgr.shape[0]))
         rectified, _ = rectify_lpr_crop_with_lpd(bgr, lpd.predict)
-        for name, ocr in ocr_by_decoder.items():
-            preds[name].append(ocr.predict(rectified).corrected_text)
+        order = list(ocr_by_decoder)
+        if row % 2:
+            order.reverse()
+        for name in order:
+            t0 = time.perf_counter()
+            text = ocr_by_decoder[name].predict(rectified).corrected_text
+            latency_ms[name].append((time.perf_counter() - t0) * 1000.0)
+            preds[name].append(text)
 
     all_idx = list(range(len(val_samples)))
     groups: dict[str, list[int]] = {"all": all_idx}
@@ -275,17 +291,24 @@ def evaluate_ocr_static(
     for name, idx in list(groups.items()):
         groups[f"{name}_h20"] = [i for i in idx if heights[i] >= 20]
 
-    decoders: dict[str, Any] = {}
+    per_decoder: dict[str, Any] = {}
     for name, texts in preds.items():
-        decoders[name] = {
+        lat = latency_ms[name]
+        per_decoder[name] = {
+            "predict_latency_ms": {
+                "samples": len(lat),
+                "mean": round(float(np.mean(lat)), 3),
+                "p50": round(float(np.percentile(lat, 50)), 3),
+                "p95": round(float(np.percentile(lat, 95)), 3),
+            },
             "subsets": {
                 group: _score_ocr_list(
                     [texts[i] for i in idx], [refs[i] for i in idx], [lines[i] for i in idx]
                 )
                 for group, idx in groups.items()
-            }
+            },
         }
-    return {
+    report: dict[str, Any] = {
         "schema_version": "1.0",
         "git_sha": _git_sha(),
         "created_at_iso": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -294,12 +317,31 @@ def evaluate_ocr_static(
         "ocr_onnx": str(ocr_onnx),
         "lpd_onnx": str(lpd_onnx),
         "providers": list(providers),
+        "cpu_count": os.cpu_count(),
+        "loadavg_at_end": [round(v, 2) for v in os.getloadavg()],
         "preprocess": "rectify_4corner",
         "prediction": "corrected_text (CTC decode + VN grammar)",
         "train_rows": len(train_texts),
         "val_rows": len(val_samples),
-        "decoders": decoders,
+        "decoders": per_decoder,
     }
+    if len(preds) == 2:
+        first, second = list(preds)
+        ok_a = [p == r for p, r in zip(preds[first], refs, strict=True)]
+        ok_b = [p == r for p, r in zip(preds[second], refs, strict=True)]
+        pairs = list(zip(ok_a, ok_b, strict=True))
+        report["paired"] = {
+            "decoders": [first, second],
+            "samples": len(refs),
+            "same_prediction": sum(
+                a == b for a, b in zip(preds[first], preds[second], strict=True)
+            ),
+            "both_correct": sum(a and b for a, b in pairs),
+            "only_first_correct": sum(a and not b for a, b in pairs),
+            "only_second_correct": sum(b and not a for a, b in pairs),
+            "neither_correct": sum(not a and not b for a, b in pairs),
+        }
+    return report
 
 
 def _eval_lpr_ablation(
@@ -635,6 +677,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="With --ocr-static-out: also score val rows whose plate string is absent from train.",
     )
     parser.add_argument(
+        "--ocr-decoders",
+        default="beam",
+        help="With --ocr-static-out: comma-separated CTC decoders to score (beam, greedy).",
+    )
+    parser.add_argument(
         "--cpu", action="store_true", help="With --ocr-static-out: CPUExecutionProvider only."
     )
     args = parser.parse_args(argv)
@@ -642,6 +689,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.plate_disjoint and args.ocr_static_out is None:
         parser.error("--plate-disjoint requires --ocr-static-out")
     if args.ocr_static_out is not None:
+        decoder_names = tuple(d.strip() for d in args.ocr_decoders.split(",") if d.strip())
+        if not decoder_names or set(decoder_names) - {"beam", "greedy"}:
+            parser.error("--ocr-decoders accepts beam, greedy, or both")
         if args.ocr_static_out.exists():
             parser.error(f"{args.ocr_static_out} exists; choose a new artifact path")
         providers = (
@@ -655,6 +705,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             lpd_onnx=args.lpd_pose_onnx,
             providers=providers,
             plate_disjoint=args.plate_disjoint,
+            decoders=decoder_names,
         )
         args.ocr_static_out.parent.mkdir(parents=True, exist_ok=True)
         args.ocr_static_out.write_text(json.dumps(static_rep, indent=2) + "\n", encoding="utf-8")
