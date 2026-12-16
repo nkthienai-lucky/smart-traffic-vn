@@ -317,3 +317,52 @@ def test_reader_failure_is_logged_and_raised_instead_of_looking_like_eof(
 
     assert len(logger.errors) == 1
     assert "CUDA out of memory" in logger.errors[0]
+
+
+@pytest.mark.parametrize("use_rust", [False, True], ids=["python", "rust"])
+@pytest.mark.parametrize("off_by", ["frame_idx", "stagger_phase"])
+def test_async_reid_job_copies_only_cameras_due_for_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_rust: bool, off_by: str
+) -> None:
+    copied: list[int] = []
+
+    def counting_clone(self: _FakeCudaArray) -> _FakeCudaArray:
+        copied.append(int(self.flat[0]))
+        return self.copy()
+
+    monkeypatch.setattr(_FakeCudaArray, "clone", counting_clone)
+    monkeypatch.setattr(
+        multicam.MultiCamEdgeOrchestrator, "_run_reid_mtmc_step", lambda *a, **kw: None
+    )
+    base = _profile(tmp_path)
+    second = base.streams[0].model_copy(update={"camera_id": "cam_01"})
+    profile = base.model_copy(
+        update={
+            "enable_reid_mtmc": True,
+            "backend": "onnx_cpu",
+            "streams": [base.streams[0], second],
+        }
+    )
+    orch = multicam.MultiCamEdgeOrchestrator(
+        profile,
+        frame_wh_by_cam={_CAM: (832, 480), "cam_01": (832, 480)},
+        fps_by_cam={_CAM: 30.0, "cam_01": 30.0},
+        async_reid=True,
+        reid_extract_stride=2,
+        stagger_detect=off_by == "stagger_phase",
+        detector=_EmptyDetector(),  # type: ignore[arg-type]
+        reid_embedder=_FakeReidEmbedder(),  # type: ignore[arg-type]
+        use_rust_multicam_engine=use_rust,
+    )
+    orch._cam_detect_phase = {_CAM: 0, "cam_01": 1 if off_by == "stagger_phase" else 0}
+    second_fi = 1 if off_by == "frame_idx" else 0
+
+    def frame(fill: int) -> Any:
+        return np.full((3, 480, 832), fill, dtype=np.uint8).view(_FakeCudaArray)
+
+    try:
+        orch.process_batch({_CAM: (frame(10), 0, 0), "cam_01": (frame(20), second_fi, 0)})
+    finally:
+        orch.close()
+
+    assert copied == [10]

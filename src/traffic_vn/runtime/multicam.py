@@ -1048,12 +1048,11 @@ class MultiCamEdgeOrchestrator:
                     if len(buf) > 12:
                         del buf[:-12]
 
-            phase = self._cam_detect_phase.get(cid, 0) if self._stagger_detect else 0
             if (
                 self.reid_embedder is not None
                 and frame_bgr is not None
                 and did_detect_by_cam.get(cid, False)
-                and ((int(frame_idx) + phase) % self._reid_extract_stride == 0)
+                and self._reid_extract_due(cid, frame_idx)
             ):
                 qg_cap = 12 if len(tracks) > 60 else 40
                 tracks_for_qg = (
@@ -1261,17 +1260,29 @@ class MultiCamEdgeOrchestrator:
             if is_cadence_flush and self.associator is not None and frames_by_cam:
                 self.associator.evict_expired(max_ts_ms)
 
-    @staticmethod
+    def _reid_extract_due(self, cam_id: str, frame_idx: int) -> bool:
+        phase = self._cam_detect_phase.get(cam_id, 0) if self._stagger_detect else 0
+        return (int(frame_idx) + phase) % self._reid_extract_stride == 0
+
     def _async_reid_job_frames(
+        self,
         frames_by_cam: Mapping[str, tuple[Any, int, int]],
         cam_ids: Iterable[str],
         did_detect_by_cam: Mapping[str, bool],
         ready_event: Any | None,
     ) -> dict[str, tuple[Any, int, int]]:
-        """Frames for a `_ReidBatchJob`; pixels are read only for cameras that ran detection."""
+        """Frames for a `_ReidBatchJob`.
+
+        `_run_reid_mtmc_step` reads pixels only for cameras that ran detection and are due for
+        extraction, so only those are copied out of the NVDEC ring.
+        """
         job = {cid: frames_by_cam[cid] for cid in cam_ids}
         owned = _own_cuda_frames(
-            {cid: item[0] for cid, item in job.items() if did_detect_by_cam.get(cid, False)},
+            {
+                cid: frame
+                for cid, (frame, frame_idx, _) in job.items()
+                if did_detect_by_cam.get(cid, False) and self._reid_extract_due(cid, frame_idx)
+            },
             ready_event,
         )
         for cid, frame in owned.items():
