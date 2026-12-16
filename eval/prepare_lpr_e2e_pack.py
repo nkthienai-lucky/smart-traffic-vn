@@ -5,15 +5,20 @@ Runs the edge pipeline over each clip with synchronous LPR and writes, under `--
 - `crops/<clip_id>/t<track>_vehicle.jpg` (and `_plate.jpg` when LPD finds a plate in it)
 - `labels.csv`: one row per vehicle track with an empty `gt_plate` column, for a human to fill
 - `predictions.csv`: what the pipeline output per track; do not open it while labeling
-- `pack_meta.json`: git SHA, profile and clip list
+- `INSTRUCTIONS.txt`: what the labeler has to do
+- `pack_meta.json`: git SHA, profile, clip list, and per-clip counts of excluded tracks
 
-Every vehicle track with at least `--min-frames` detected frames gets a row, including tracks on
-which LPR never fired; dropping those would inflate recall.
+By default every vehicle track gets a row, however short, including tracks on which LPR never
+fired: dropping short tracks would hide false plates confirmed on them (inflating precision), and
+dropping LPR-less tracks would inflate recall. `--min-frames` above 1 excludes short tracks and
+`pack_meta.json` records how many, and how many of those were confirmed.
 
 Fill `gt_plate` with the plate as read from the images (separators optional), `UNREADABLE` if a
 plate is there but cannot be read, or `NO_PLATE` if the track has no plate or is not a vehicle.
-Then score with `python -m eval.bench_lpr_e2e`. The pack contains real plates: keep it out of git
-(the default output directory is under the gitignored `data/`).
+`plate_crop` was cut out by the pipeline's own LPD model, so check it against `vehicle_crop` first:
+it can show another vehicle's plate or something that is not a plate. Then score with
+`python -m eval.bench_lpr_e2e`. The pack contains real plates: keep it out of git (the default
+output directory is under the gitignored `data/`).
 """
 
 from __future__ import annotations
@@ -50,6 +55,22 @@ from traffic_vn.schemas import (  # noqa: E402
 # motorbike, car, bus, truck: the classes the LPR trigger is allowed to fire on
 _PLATE_BEARING_CLASS_IDS = frozenset({0, 1, 2, 3})
 
+_INSTRUCTIONS = """\
+Fill the gt_plate column of labels.csv. One row is one vehicle track. Do not open predictions.csv
+until you are done, and do not copy anything from model output.
+
+For each row, write exactly one of:
+  the plate as you read it   e.g. 51F-123.45 (case, spaces, dots and dashes are ignored)
+  UNREADABLE                 this vehicle has a plate, but you cannot read it from the images
+  NO_PLATE                   no plate on this vehicle, or the track is not a vehicle
+
+vehicle_crop is the largest detected box of the track; label what belongs to that vehicle.
+plate_crop, when present, was selected by the pipeline's own LPD model. It is a zoom aid and part
+of the system under test, so check it against vehicle_crop before reading it: it can show a
+neighbouring vehicle's plate or something that is not a plate. An empty plate_crop does not mean
+NO_PLATE.
+"""
+
 PlateCropper = Callable[[np.ndarray], np.ndarray | None]
 
 
@@ -68,9 +89,11 @@ class CollectedTrack:
 class TrackCollector:
     """Accumulates the largest detected crop and the final LPR outcome of each vehicle track."""
 
-    def __init__(self, *, min_frames: int) -> None:
+    def __init__(self, *, min_frames: int = 1) -> None:
         self._min_frames = int(min_frames)
         self._tracks: dict[int, CollectedTrack] = {}
+        self._non_plate_class_tids: set[int] = set()
+        self._confirmed_tids: set[int] = set()
 
     def observe(
         self,
@@ -81,7 +104,10 @@ class TrackCollector:
     ) -> None:
         img_h, img_w = frame_bgr.shape[:2]
         for tr in tracks:
-            if tr.time_since_update > 0 or tr.class_id not in _PLATE_BEARING_CLASS_IDS:
+            if tr.time_since_update > 0:
+                continue
+            if tr.class_id not in _PLATE_BEARING_CLASS_IDS:
+                self._non_plate_class_tids.add(int(tr.track_id))
                 continue
             x1, y1 = max(0, int(tr.xyxy[0])), max(0, int(tr.xyxy[1]))
             x2, y2 = min(img_w, int(tr.xyxy[2])), min(img_h, int(tr.xyxy[3]))
@@ -108,6 +134,8 @@ class TrackCollector:
                 seen.crop = frame_bgr[y1:y2, x1:x2].copy()
 
         for raw_tid, state in plate_states.items():
+            if state.status == "CONFIRMED":
+                self._confirmed_tids.add(int(raw_tid))
             seen = self._tracks.get(int(raw_tid))
             # CONFIRMED is sticky, matching how the pipeline counts confirmed tracks.
             if seen is None or seen.lpr_status == "CONFIRMED" and state.status != "CONFIRMED":
@@ -117,6 +145,16 @@ class TrackCollector:
 
     def finalize(self) -> list[CollectedTrack]:
         return [t for _, t in sorted(self._tracks.items()) if t.n_frames >= self._min_frames]
+
+    def exclusions(self) -> dict[str, int]:
+        """Counts of tracks the pipeline produced that get no row in the labeling sheet."""
+        short = {tid for tid, t in self._tracks.items() if t.n_frames < self._min_frames}
+        return {
+            "short_tracks": len(short),
+            "short_tracks_confirmed": len(short & self._confirmed_tids),
+            "non_plate_class_tracks": len(self._non_plate_class_tids - self._tracks.keys()),
+            "confirmed_without_vehicle_crop": len(self._confirmed_tids - self._tracks.keys()),
+        }
 
 
 def write_pack(
@@ -153,6 +191,7 @@ def write_pack(
     _write_csv(
         out_dir / "predictions.csv", ["clip_id", "track_id", "lpr_status", "pred_plate"], pred_rows
     )
+    (out_dir / "INSTRUCTIONS.txt").write_text(_INSTRUCTIONS, encoding="utf-8")
     (out_dir / "pack_meta.json").write_text(
         json.dumps(dict(meta), indent=2) + "\n", encoding="utf-8"
     )
@@ -200,7 +239,7 @@ def _collect_clip(
     *,
     min_frames: int,
     max_frames: int | None,
-) -> tuple[list[CollectedTrack], PlateCropper]:
+) -> tuple[TrackCollector, PlateCropper]:
     collector = TrackCollector(min_frames=min_frames)
     src = create_video_source(
         clip_path,
@@ -242,7 +281,7 @@ def _collect_clip(
         x2, y2 = min(img_w, int(x2 + mx)), min(img_h, int(y2 + my))
         return vehicle_bgr[y1:y2, x1:x2] if x2 > x1 and y2 > y1 else None
 
-    return collector.finalize(), crop_plate
+    return collector, crop_plate
 
 
 def _git_sha() -> str:
@@ -269,7 +308,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--camera-config-dir", type=Path, default=Path("configs/cameras"))
     parser.add_argument("--out-dir", type=Path, default=Path("data/labeling/lpr_e2e"))
-    parser.add_argument("--min-frames", type=int, default=5)
+    parser.add_argument("--min-frames", type=int, default=1)
     parser.add_argument("--max-frames", type=int, default=None, help="Per clip; default: all")
     args = parser.parse_args(argv)
     if (args.out_dir / "labels.csv").exists():
@@ -286,6 +325,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
 
     tracks_by_clip: dict[str, list[CollectedTrack]] = {}
+    exclusions_by_clip: dict[str, dict[str, int]] = {}
     cropper: PlateCropper | None = None
     with tempfile.TemporaryDirectory(prefix="lpr_e2e_pack_") as tmp:
         for clip in clips:
@@ -298,13 +338,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "camera_config_path": str(args.camera_config_dir / f"{camera_prefix}.yaml"),
                 }
             )
-            tracks, cropper = _collect_clip(
+            collector, cropper = _collect_clip(
                 profile,
                 args.clips_manifest.parent / f"{clip.clip_id}.mp4",
                 min_frames=args.min_frames,
                 max_frames=args.max_frames,
             )
+            tracks = collector.finalize()
             tracks_by_clip[clip.clip_id] = tracks
+            exclusions_by_clip[clip.clip_id] = collector.exclusions()
             print(f"{clip.clip_id}: {len(tracks)} vehicle tracks", flush=True)
 
     write_pack(
@@ -320,6 +362,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "min_frames": args.min_frames,
             "max_frames": args.max_frames,
             "clips": {c: len(t) for c, t in tracks_by_clip.items()},
+            "exclusions": exclusions_by_clip,
         },
         plate_cropper=cropper,
     )

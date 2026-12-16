@@ -193,3 +193,108 @@ def test_pack_is_blind_and_never_overwrites_labels(tmp_path: Path) -> None:
 
     with pytest.raises(FileExistsError):
         pack.write_pack(out, {"clip_a": col.finalize()}, meta={}, plate_cropper=None)
+
+
+def _observe_long_correct_and_short_false_track(col: pack.TrackCollector) -> None:
+    frame = np.full((240, 320, 3), 90, dtype=np.uint8)
+    confirmed = {1: _state(1, "CONFIRMED", "51F12345"), 2: _state(2, "CONFIRMED", "88F55555")}
+    for fi in range(6):
+        tracks = [_track(1, (10, 10, 210, 200), fi)]
+        if fi < 2:
+            tracks.append(_track(2, (100, 100, 180, 180), fi))
+        col.observe(frame, tracks, confirmed, fi)
+
+
+def test_false_plate_confirmed_on_a_short_track_counts_against_precision(tmp_path: Path) -> None:
+    col = pack.TrackCollector()
+    _observe_long_correct_and_short_false_track(col)
+    out = tmp_path / "pack"
+    pack.write_pack(out, {"clip_a": col.finalize()}, meta={}, plate_cropper=None)
+
+    with (out / "labels.csv").open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [r["track_id"] for r in rows] == ["1", "2"]
+    _write_csv(
+        out / "labels.csv",
+        list(rows[0]),
+        [[*list(r.values())[:-1], {"1": "51F12345", "2": "NO_PLATE"}[r["track_id"]]] for r in rows],
+    )
+    m = bench.score(out / "labels.csv", out / "predictions.csv")["overall"]
+    assert (m["precision"]["k"], m["precision"]["n"]) == (1, 2)
+
+
+def test_collector_reports_what_it_excluded() -> None:
+    col = pack.TrackCollector(min_frames=5)
+    _observe_long_correct_and_short_false_track(col)
+    frame = np.full((240, 320, 3), 90, dtype=np.uint8)
+    col.observe(
+        frame, [_track(7, (10, 10, 60, 200), 6, cls=5)], {9: _state(9, "CONFIRMED", "29B11111")}, 6
+    )
+    assert [t.track_id for t in col.finalize()] == [1]
+    assert col.exclusions() == {
+        "short_tracks": 1,
+        "short_tracks_confirmed": 1,
+        "non_plate_class_tracks": 1,
+        "confirmed_without_vehicle_crop": 1,
+    }
+
+
+def test_cli_defaults_to_min_frames_1_and_records_exclusions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "clip_id": "vid1908_img0578_val_01",
+                    "source_folder": "VID_1908",
+                    "source_file_id": "x",
+                    "source_filename": "x.mp4",
+                    "session_id": "s",
+                    "split": "val",
+                    "start_sec": 0.0,
+                    "duration_sec": 1.0,
+                    "fps": 30.0,
+                    "width": 64,
+                    "height": 64,
+                    "sha256": "0" * 64,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    seen: list[int] = []
+
+    def fake_collect(*_: object, min_frames: int, max_frames: int | None) -> object:
+        seen.append(min_frames)
+        col = pack.TrackCollector(min_frames=min_frames)
+        _observe_long_correct_and_short_false_track(col)
+        return col, lambda _crop: None
+
+    monkeypatch.setattr(pack, "_collect_clip", fake_collect)
+    out = tmp_path / "pack"
+    assert pack.main(["--clips-manifest", str(manifest), "--out-dir", str(out)]) == 0
+    assert seen == [1]
+    meta = json.loads((out / "pack_meta.json").read_text(encoding="utf-8"))
+    assert meta["min_frames"] == 1
+    assert meta["exclusions"] == {
+        "vid1908_img0578_val_01": {
+            "short_tracks": 0,
+            "short_tracks_confirmed": 0,
+            "non_plate_class_tracks": 0,
+            "confirmed_without_vehicle_crop": 0,
+        }
+    }
+
+
+def test_pack_ships_instructions_that_flag_the_plate_crop_as_model_selected(
+    tmp_path: Path,
+) -> None:
+    col = pack.TrackCollector()
+    _observe_long_correct_and_short_false_track(col)
+    out = tmp_path / "pack"
+    pack.write_pack(out, {"clip_a": col.finalize()}, meta={}, plate_cropper=None)
+    text = (out / "INSTRUCTIONS.txt").read_text(encoding="utf-8")
+    assert "plate_crop" in text and "LPD" in text
+    assert "check it against vehicle_crop" in text
