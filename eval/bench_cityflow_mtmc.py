@@ -780,7 +780,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "schema_version": "1.0",
         "git_sha": _git_sha(),
         "created_at_iso": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "dataset": "CityFlow validation/S02 (real-world 4-camera intersection, zero-shot)",
+        "dataset": "CityFlow validation/S02 (4-camera intersection; no CityFlow training data)",
         "cameras": list(_S02_CAMS),
         "frame_step": args.frame_step,
         "min_displacement_m": float(args.min_displacement_m),
