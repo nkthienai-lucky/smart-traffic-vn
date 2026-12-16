@@ -1,0 +1,70 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "7e6697f",
+  "created_at_iso": "2026-12-16T03:40:38.074425Z",
+  "split": "data/prepared/lpr val (also used for OCR checkpoint selection)",
+  "manifest_sha256": "e00e2efccfa167e9a8e6ea570299b6df9648a5d94d3192d9c78c6daeaae46b92",
+  "ocr_onnx": "models/lpr_ocr_nano_v2.onnx",
+  "lpd_onnx": "models/lpd_pose_4corner.onnx",
+  "providers": [
+    "CPUExecutionProvider"
+  ],
+  "preprocess": "rectify_4corner",
+  "prediction": "corrected_text (CTC decode + VN grammar)",
+  "train_rows": 5256,
+  "val_rows": 1292,
+  "decoders": {
+    "beam": {
+      "subsets": {
+        "all": {
+          "samples": 1292,
+          "exact_match": 0.7128,
+          "exact_match_1line": 0.8006,
+          "exact_match_2line": 0.6844,
+          "cer": 0.1025,
+          "vn_regex_valid_rate": 0.9807
+        },
+        "plate_disjoint": {
+          "samples": 1142,
+          "exact_match": 0.6988,
+          "exact_match_1line": 0.797,
+          "exact_match_2line": 0.6682,
+          "cer": 0.106,
+          "vn_regex_valid_rate": 0.9799
+        },
+        "plate_seen_in_train": {
+          "samples": 150,
+          "exact_match": 0.82,
+          "exact_match_1line": 0.8222,
+          "exact_match_2line": 0.819,
+          "cer": 0.076,
+          "vn_regex_valid_rate": 0.9867
+        },
+        "all_h20": {
+          "samples": 989,
+          "exact_match": 0.7755,
+          "exact_match_1line": 0.9423,
+          "exact_match_2line": 0.7443,
+          "cer": 0.0708,
+          "vn_regex_valid_rate": 0.9808
+        },
+        "plate_disjoint_h20": {
+          "samples": 859,
+          "exact_match": 0.7602,
+          "exact_match_1line": 0.9512,
+          "exact_match_2line": 0.7283,
+          "cer": 0.0746,
+          "vn_regex_valid_rate": 0.9802
+        },
+        "plate_seen_in_train_h20": {
+          "samples": 130,
+          "exact_match": 0.8769,
+          "exact_match_1line": 0.9091,
+          "exact_match_2line": 0.866,
+          "cer": 0.0445,
+          "vn_regex_valid_rate": 0.9846
+        }
+      }
+    }
+  }
+}
