@@ -10,7 +10,7 @@ import queue
 import resource
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -92,6 +92,36 @@ def _cuda_frame_to_bgr(frame: Any) -> np.ndarray:
         else frame.flip(-1)
     )
     return np.ascontiguousarray(t_hwc.detach().cpu().numpy(), dtype=np.uint8)
+
+
+def _zero_copy_ring_slots(prefetch_queue_depth: int) -> int:
+    """NVDEC ring slots needed so a batch is not overwritten while the consumer processes it.
+
+    With a blocking prefetch queue these batches are alive at once: the one inside
+    ``process_batch``, ``prefetch_queue_depth`` queued ones, and one the reader has already
+    decoded and is holding in a blocked ``put``. The SDK assigns slots round-robin.
+    """
+    return int(prefetch_queue_depth) + 2
+
+
+def _own_cuda_frames(frames: Mapping[str, Any], ready_event: Any | None) -> dict[str, Any]:
+    """Copy CUDA frames out of the NVDEC ring, for holders with no bound on how long they read.
+
+    Returns only after the copies have executed, so the source slots may be recycled at once.
+    Host frames and ``None`` entries are passed through unchanged. Both fences go through
+    objects the caller already holds, because this module must not import torch.
+    """
+    owned = dict(frames)
+    cuda_cids = [cid for cid, fr in owned.items() if _is_cuda_frame(fr)]
+    if not cuda_cids:
+        return owned
+    if ready_event is not None:
+        ready_event.synchronize()
+    for cid in cuda_cids:
+        owned[cid] = owned[cid].clone()
+    # A device-to-host read is synchronous on the current stream, so it follows every clone above.
+    owned[cuda_cids[-1]].reshape(-1)[:1].cpu()
+    return owned
 
 
 @dataclass(slots=True)
@@ -1230,6 +1260,23 @@ class MultiCamEdgeOrchestrator:
             if is_cadence_flush and self.associator is not None and frames_by_cam:
                 self.associator.evict_expired(max_ts_ms)
 
+    @staticmethod
+    def _async_reid_job_frames(
+        frames_by_cam: Mapping[str, tuple[Any, int, int]],
+        cam_ids: Iterable[str],
+        did_detect_by_cam: Mapping[str, bool],
+        ready_event: Any | None,
+    ) -> dict[str, tuple[Any, int, int]]:
+        """Frames for a `_ReidBatchJob`; pixels are read only for cameras that ran detection."""
+        job = {cid: frames_by_cam[cid] for cid in cam_ids}
+        owned = _own_cuda_frames(
+            {cid: item[0] for cid, item in job.items() if did_detect_by_cam.get(cid, False)},
+            ready_event,
+        )
+        for cid, frame in owned.items():
+            job[cid] = (frame, job[cid][1], job[cid][2])
+        return job
+
     def _reid_worker_loop(self) -> None:
         """Execute batched Re-ID feature extraction and MTMC sync off the 30 FPS main loop."""
         while True:
@@ -1557,7 +1604,9 @@ class MultiCamEdgeOrchestrator:
         if self._async_reid and self._reid_thread is not None:
             if any_reid_tick and per_cam_tracks:
                 reid_job = _ReidBatchJob(
-                    frames_by_cam={c: frames_by_cam[c] for c in per_cam_tracks},
+                    frames_by_cam=self._async_reid_job_frames(
+                        frames_by_cam, per_cam_tracks, did_detect_by_cam, ready_event
+                    ),
                     per_cam_tracks=per_cam_tracks,
                     per_cam_plates={c: dict(per_cam_plates[c]) for c in per_cam_tracks},
                     per_cam_analytics={c: per_cam_analytics[c] for c in per_cam_tracks},
@@ -2215,7 +2264,9 @@ class MultiCamEdgeOrchestrator:
         if need_reid and per_cam_tracks:
             if self._async_reid and self._reid_thread is not None:
                 reid_job = _ReidBatchJob(
-                    frames_by_cam={c: frames_by_cam[c] for c in per_cam_tracks},
+                    frames_by_cam=self._async_reid_job_frames(
+                        frames_by_cam, per_cam_tracks, did_detect_by_cam, ready_event
+                    ),
                     per_cam_tracks=per_cam_tracks,
                     per_cam_plates={c: {} for c in per_cam_tracks},
                     per_cam_analytics={c: per_cam_analytics[c] for c in per_cam_tracks},
@@ -2543,6 +2594,8 @@ def run_multicam_edge_pipeline(
     prefetch_queues: dict[str, queue.Queue[Any]] = {}
 
     t_wall0 = time.perf_counter()
+    eff_drop_oldest = bool(drop_oldest_ingest or realtime_clock)
+    prefetch_queue_depth = 1 if eff_drop_oldest else 2
     use_cuda_scale = (
         profile.ingest_kind == "nvdec"
         and profile.target_width is not None
@@ -2562,7 +2615,7 @@ def run_multicam_edge_pipeline(
                         target_width=int(profile.target_width or 832),
                         target_height=int(profile.target_height or 480),
                         loop_sources=loop_sources,
-                        ring_slots=3,
+                        ring_slots=_zero_copy_ring_slots(prefetch_queue_depth),
                         logger=getattr(log, "sdk_logger", None),
                     )
                     wh_by_cam = shared_src.width_by_cam
@@ -2680,13 +2733,11 @@ def run_multicam_edge_pipeline(
             elif sleep_s < -0.25:
                 next_tick = now
 
-        eff_drop_oldest = bool(drop_oldest_ingest or realtime_clock)
-
         def _stopped() -> bool:
             return bool(stop_event is not None and stop_event.is_set())
 
         if shared_src is not None:
-            shared_q: queue.Queue[Any] = queue.Queue(maxsize=1 if eff_drop_oldest else 2)
+            shared_q: queue.Queue[Any] = queue.Queue(maxsize=prefetch_queue_depth)
             prefetch_queues["__shared__"] = shared_q
 
             def _put_shared(item: Any) -> bool:
@@ -2782,6 +2833,11 @@ def run_multicam_edge_pipeline(
                                 return
                             frames_d, clip_d = res
                             ready_ev = getattr(shared_src, "last_ready_event", None)
+                            if is_zc_src and eff_drop_oldest:
+                                # A drop-oldest `put` never blocks, so the reader can lap a ring
+                                # of any size while the consumer is still on an older batch.
+                                frames_d = _own_cuda_frames(frames_d, ready_ev)
+                                ready_ev = None
                         cur_bi = b_idx
                         b_idx += 1
                         if not _put_shared((frames_d, clip_d, cur_bi, ready_ev, motion_allow_tick)):
@@ -2891,7 +2947,7 @@ def run_multicam_edge_pipeline(
             spec_uri_by_cam = {s.camera_id: s.source_uri for s in profile.streams}
             active_cams = list(sources.keys())
             for cid in active_cams:
-                q: queue.Queue[Any] = queue.Queue(maxsize=1 if eff_drop_oldest else 2)
+                q: queue.Queue[Any] = queue.Queue(maxsize=prefetch_queue_depth)
                 prefetch_queues[cid] = q
                 th = threading.Thread(
                     target=_reader_loop,
