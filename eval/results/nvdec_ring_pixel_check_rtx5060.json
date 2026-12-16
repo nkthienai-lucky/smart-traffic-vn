@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "254f8ee",
+  "created_at_iso": "2026-12-16T03:53:23.859304Z",
+  "gpu": "NVIDIA GeForce RTX 5060",
+  "cv_edge_sdk": "0.6.0",
+  "clip": "runs/video_proxy_32distinct/cam_01.mp4 (gitignored)",
+  "method": "hold the NV12 frame of batch 0, read N more batches from ZeroCopyNvdecMultiSource, torch.equal against a clone taken before the reads",
+  "checks": [
+    {
+      "ring_slots": 3,
+      "copied_out_with_own_cuda_frames": false,
+      "batches_read_while_held": 3,
+      "result": "overwritten"
+    },
+    {
+      "ring_slots": 4,
+      "copied_out_with_own_cuda_frames": false,
+      "batches_read_while_held": 3,
+      "result": "intact"
+    },
+    {
+      "ring_slots": 3,
+      "copied_out_with_own_cuda_frames": true,
+      "batches_read_while_held": 9,
+      "result": "intact"
+    }
+  ]
+}

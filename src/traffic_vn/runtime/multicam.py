@@ -10,7 +10,7 @@ import queue
 import resource
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,7 +29,7 @@ from traffic_vn.data_centric.taxonomy import CANONICAL_CLASSES
 from traffic_vn.detectors.base import pack_detection_batches
 from traffic_vn.detectors.onnx_adapter import OnnxNanoDetector
 from traffic_vn.errors import AppError, ErrorCode
-from traffic_vn.logging_utils import StructuredLogger, get_logger
+from traffic_vn.logging_utils import StructuredLogger, get_logger, scrub_secrets
 from traffic_vn.lpr.async_worker import AsyncLprWorker
 from traffic_vn.lpr.lpd_onnx_adapter import OnnxLpdPoseDetector
 from traffic_vn.lpr.ocr_onnx_adapter import OnnxPlateOcr
@@ -92,6 +92,36 @@ def _cuda_frame_to_bgr(frame: Any) -> np.ndarray:
         else frame.flip(-1)
     )
     return np.ascontiguousarray(t_hwc.detach().cpu().numpy(), dtype=np.uint8)
+
+
+def _zero_copy_ring_slots(prefetch_queue_depth: int) -> int:
+    """NVDEC ring slots needed so a batch is not overwritten while the consumer processes it.
+
+    With a blocking prefetch queue these batches are alive at once: the one inside
+    ``process_batch``, ``prefetch_queue_depth`` queued ones, and one the reader has already
+    decoded and is holding in a blocked ``put``. The SDK assigns slots round-robin.
+    """
+    return int(prefetch_queue_depth) + 2
+
+
+def _own_cuda_frames(frames: Mapping[str, Any], ready_event: Any | None) -> dict[str, Any]:
+    """Copy CUDA frames out of the NVDEC ring, for holders with no bound on how long they read.
+
+    Returns only after the copies have executed, so the source slots may be recycled at once.
+    Host frames and ``None`` entries are passed through unchanged. Both fences go through
+    objects the caller already holds, because this module must not import torch.
+    """
+    owned = dict(frames)
+    cuda_cids = [cid for cid, fr in owned.items() if _is_cuda_frame(fr)]
+    if not cuda_cids:
+        return owned
+    if ready_event is not None:
+        ready_event.synchronize()
+    for cid in cuda_cids:
+        owned[cid] = owned[cid].clone()
+    # A device-to-host read is synchronous on the current stream, so it follows every clone above.
+    owned[cuda_cids[-1]].reshape(-1)[:1].cpu()
+    return owned
 
 
 @dataclass(slots=True)
@@ -588,6 +618,7 @@ class MultiCamEdgeOrchestrator:
             )
             self._shared_ocr = OnnxPlateOcr(
                 runner=_LockedTensorRunner(ocr_r),
+                use_beam_search=profile.ocr_decoder == "beam",
                 logger=self._logger,
             )
             self._shared_lpd.warmup(1)
@@ -1017,12 +1048,11 @@ class MultiCamEdgeOrchestrator:
                     if len(buf) > 12:
                         del buf[:-12]
 
-            phase = self._cam_detect_phase.get(cid, 0) if self._stagger_detect else 0
             if (
                 self.reid_embedder is not None
                 and frame_bgr is not None
                 and did_detect_by_cam.get(cid, False)
-                and ((int(frame_idx) + phase) % self._reid_extract_stride == 0)
+                and self._reid_extract_due(cid, frame_idx)
             ):
                 qg_cap = 12 if len(tracks) > 60 else 40
                 tracks_for_qg = (
@@ -1229,6 +1259,35 @@ class MultiCamEdgeOrchestrator:
                 self._sync_mtmc_observations((), flush_store=True, max_ts_ms=max_ts_ms)
             if is_cadence_flush and self.associator is not None and frames_by_cam:
                 self.associator.evict_expired(max_ts_ms)
+
+    def _reid_extract_due(self, cam_id: str, frame_idx: int) -> bool:
+        phase = self._cam_detect_phase.get(cam_id, 0) if self._stagger_detect else 0
+        return (int(frame_idx) + phase) % self._reid_extract_stride == 0
+
+    def _async_reid_job_frames(
+        self,
+        frames_by_cam: Mapping[str, tuple[Any, int, int]],
+        cam_ids: Iterable[str],
+        did_detect_by_cam: Mapping[str, bool],
+        ready_event: Any | None,
+    ) -> dict[str, tuple[Any, int, int]]:
+        """Frames for a `_ReidBatchJob`.
+
+        `_run_reid_mtmc_step` reads pixels only for cameras that ran detection and are due for
+        extraction, so only those are copied out of the NVDEC ring.
+        """
+        job = {cid: frames_by_cam[cid] for cid in cam_ids}
+        owned = _own_cuda_frames(
+            {
+                cid: frame
+                for cid, (frame, frame_idx, _) in job.items()
+                if did_detect_by_cam.get(cid, False) and self._reid_extract_due(cid, frame_idx)
+            },
+            ready_event,
+        )
+        for cid, frame in owned.items():
+            job[cid] = (frame, job[cid][1], job[cid][2])
+        return job
 
     def _reid_worker_loop(self) -> None:
         """Execute batched Re-ID feature extraction and MTMC sync off the 30 FPS main loop."""
@@ -1557,7 +1616,9 @@ class MultiCamEdgeOrchestrator:
         if self._async_reid and self._reid_thread is not None:
             if any_reid_tick and per_cam_tracks:
                 reid_job = _ReidBatchJob(
-                    frames_by_cam={c: frames_by_cam[c] for c in per_cam_tracks},
+                    frames_by_cam=self._async_reid_job_frames(
+                        frames_by_cam, per_cam_tracks, did_detect_by_cam, ready_event
+                    ),
                     per_cam_tracks=per_cam_tracks,
                     per_cam_plates={c: dict(per_cam_plates[c]) for c in per_cam_tracks},
                     per_cam_analytics={c: per_cam_analytics[c] for c in per_cam_tracks},
@@ -2215,7 +2276,9 @@ class MultiCamEdgeOrchestrator:
         if need_reid and per_cam_tracks:
             if self._async_reid and self._reid_thread is not None:
                 reid_job = _ReidBatchJob(
-                    frames_by_cam={c: frames_by_cam[c] for c in per_cam_tracks},
+                    frames_by_cam=self._async_reid_job_frames(
+                        frames_by_cam, per_cam_tracks, did_detect_by_cam, ready_event
+                    ),
                     per_cam_tracks=per_cam_tracks,
                     per_cam_plates={c: {} for c in per_cam_tracks},
                     per_cam_analytics={c: per_cam_analytics[c] for c in per_cam_tracks},
@@ -2541,8 +2604,11 @@ def run_multicam_edge_pipeline(
     prefetch_stop = threading.Event()
     prefetch_threads: list[threading.Thread] = []
     prefetch_queues: dict[str, queue.Queue[Any]] = {}
+    camera_reader_errors: dict[str, Exception] = {}
 
     t_wall0 = time.perf_counter()
+    eff_drop_oldest = bool(drop_oldest_ingest or realtime_clock)
+    prefetch_queue_depth = 1 if eff_drop_oldest else 2
     use_cuda_scale = (
         profile.ingest_kind == "nvdec"
         and profile.target_width is not None
@@ -2562,7 +2628,7 @@ def run_multicam_edge_pipeline(
                         target_width=int(profile.target_width or 832),
                         target_height=int(profile.target_height or 480),
                         loop_sources=loop_sources,
-                        ring_slots=3,
+                        ring_slots=_zero_copy_ring_slots(prefetch_queue_depth),
                         logger=getattr(log, "sdk_logger", None),
                     )
                     wh_by_cam = shared_src.width_by_cam
@@ -2680,13 +2746,11 @@ def run_multicam_edge_pipeline(
             elif sleep_s < -0.25:
                 next_tick = now
 
-        eff_drop_oldest = bool(drop_oldest_ingest or realtime_clock)
-
         def _stopped() -> bool:
             return bool(stop_event is not None and stop_event.is_set())
 
         if shared_src is not None:
-            shared_q: queue.Queue[Any] = queue.Queue(maxsize=1 if eff_drop_oldest else 2)
+            shared_q: queue.Queue[Any] = queue.Queue(maxsize=prefetch_queue_depth)
             prefetch_queues["__shared__"] = shared_q
 
             def _put_shared(item: Any) -> bool:
@@ -2725,6 +2789,7 @@ def run_multicam_edge_pipeline(
             lazy_cpu_nv12 = is_cpu_shared and not encode_hud_jpeg and not profile.enable_lpr
             cam_phases = dict(getattr(orch, "_cam_detect_phase", {})) if stagger_detect else {}
             shared_cam_ids = [s.camera_id for s in profile.streams]
+            reader_errors: list[Exception] = []
 
             def _shared_reader() -> None:
                 read_t0 = time.perf_counter()
@@ -2782,11 +2847,20 @@ def run_multicam_edge_pipeline(
                                 return
                             frames_d, clip_d = res
                             ready_ev = getattr(shared_src, "last_ready_event", None)
+                            if is_zc_src and eff_drop_oldest:
+                                # A drop-oldest `put` never blocks, so the reader can lap a ring
+                                # of any size while the consumer is still on an older batch.
+                                frames_d = _own_cuda_frames(frames_d, ready_ev)
+                                ready_ev = None
                         cur_bi = b_idx
                         b_idx += 1
                         if not _put_shared((frames_d, clip_d, cur_bi, ready_ev, motion_allow_tick)):
                             return
-                except Exception:
+                except Exception as exc:
+                    # Hand the failure to the consumer: a bare sentinel would look like clean EOF.
+                    if not prefetch_stop.is_set() and not _stopped():
+                        log.error(f"Shared ingest reader failed: {type(exc).__name__}: {exc}")
+                        reader_errors.append(exc)
                     _put_shared(None)
 
             th = threading.Thread(target=_shared_reader, name="shared-nvdec-ingest", daemon=True)
@@ -2801,7 +2875,11 @@ def run_multicam_edge_pipeline(
                         break
                     except queue.Empty:
                         continue
-                if _stopped() or item is None:
+                if _stopped():
+                    break
+                if item is None:
+                    if reader_errors:
+                        raise reader_errors[0]
                     break
                 frames_dict, shared_clip_t, batch_fi, ready_ev, motion_allow_tick = item
                 ts_ms = (
@@ -2885,13 +2963,17 @@ def run_multicam_edge_pipeline(
                                 return
                         if not _put_item(q, vf):
                             return
-                except Exception:
+                except Exception as exc:
+                    # Hand the failure to the consumer: a bare sentinel would look like clean EOF.
+                    if not prefetch_stop.is_set() and not _stopped():
+                        log.error(f"Ingest reader for {cid} failed: {type(exc).__name__}: {exc}")
+                        camera_reader_errors[cid] = exc
                     _put_item(q, None)
 
             spec_uri_by_cam = {s.camera_id: s.source_uri for s in profile.streams}
             active_cams = list(sources.keys())
             for cid in active_cams:
-                q: queue.Queue[Any] = queue.Queue(maxsize=1 if eff_drop_oldest else 2)
+                q: queue.Queue[Any] = queue.Queue(maxsize=prefetch_queue_depth)
                 prefetch_queues[cid] = q
                 th = threading.Thread(
                     target=_reader_loop,
@@ -2959,6 +3041,9 @@ def run_multicam_edge_pipeline(
                 orch.process_batch(batch)
                 _pace_frame()
                 frame_count += 1
+            # A failed camera drops out on its own; the run fails only if none was left healthy.
+            if sources and len(camera_reader_errors) == len(sources):
+                raise next(iter(camera_reader_errors.values()))
         else:
             iters: dict[str, Iterator[Any]] = {cid: iter(src) for cid, src in sources.items()}
             while iters and (max_frames is None or frame_count < max_frames):
@@ -3033,4 +3118,8 @@ def run_multicam_edge_pipeline(
     wall_sec = max(1e-6, time.perf_counter() - t_wall0)
     summary["wall_sec"] = round(wall_sec, 3)
     summary["wall_aggregate_fps"] = round(summary["total_frames_processed"] / wall_sec, 2)
+    summary["failed_cameras"] = {
+        cid: scrub_secrets(f"{type(exc).__name__}: {exc}")
+        for cid, exc in sorted(camera_reader_errors.items())
+    }
     return summary

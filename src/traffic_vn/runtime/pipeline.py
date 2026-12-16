@@ -453,7 +453,11 @@ class EdgeTrafficPipeline:
                 model_name=Path(resolved_models["lpd"][0]).stem,
                 logger=self._logger,
             )
-            self.ocr = OnnxPlateOcr(runner=ocr_runner, logger=self._logger)
+            self.ocr = OnnxPlateOcr(
+                runner=ocr_runner,
+                use_beam_search=profile.ocr_decoder == "beam",
+                logger=self._logger,
+            )
             self.lpd.warmup(1)
             self.ocr.warmup(1)
             self.lpr_cascade = LprCascade(

@@ -681,6 +681,9 @@ class MotionGateConfig(_StrictModel):
     max_skip_frames: PositiveInt = 15
 
 
+OcrDecoderKind = Literal["beam", "greedy"]
+
+
 class EdgeProfileConfig(_StrictModel):
     """Dual-profile Edge deployment configuration (Profile A GPU vs Profile B CPU/NPU)."""
 
@@ -695,6 +698,7 @@ class EdgeProfileConfig(_StrictModel):
     detect_stride: PositiveInt = 1
     enable_lpr: bool = True
     async_lpr: bool = False
+    ocr_decoder: OcrDecoderKind = "beam"
     run_lpr_on_detect_only: bool = True
     lpr_trigger: LprTriggerConfig | None = None
     lpr_voting: TemporalVotingConfig | None = None
@@ -902,6 +906,7 @@ class MultiCamProfileConfig(_StrictModel):
     motion_gate: MotionGateConfig | None = None
     enable_lpr: bool = True
     async_lpr: bool = True
+    ocr_decoder: OcrDecoderKind = "beam"
     enable_reid_mtmc: bool = True
     reid_sync_interval_frames: PositiveInt = 15
     vehicle_backend: EdgeRuntimeBackend | None = None

@@ -1,4 +1,8 @@
-"""Zero-shot real-world 20-camera Vehicle Re-ID benchmark on VeRi-776."""
+"""Real-world 20-camera Vehicle Re-ID benchmark on the VeRi-776 test split.
+
+Whether a result is zero-shot depends on the model: OSNet-AIN v3 is trained on VeRi-776
+`image_train` (in-domain), and v1/v2 are distilled from a VeRi-776-trained teacher.
+"""
 
 from __future__ import annotations
 
@@ -202,7 +206,7 @@ def _git_sha() -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Zero-shot 20-camera VeRi-776 benchmark for Nano Re-ID models."
+        description="20-camera VeRi-776 cross-camera benchmark for Nano Re-ID models."
     )
     parser.add_argument(
         "--veri-dir",
@@ -278,7 +282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "schema_version": "1.0",
         "git_sha": _git_sha(),
         "created_at_iso": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "dataset": "VeRi-776 (real-world 20-camera test split, zero-shot cross-camera)",
+        "dataset": "VeRi-776 (real-world 20-camera test split, cross-camera)",
         "query_images": len(queries),
         "gallery_images": len(gallery),
         "unique_test_vehicles": len(set(q_vids)),

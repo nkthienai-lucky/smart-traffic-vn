@@ -230,6 +230,9 @@ def test_run_multicam_edge_pipeline_wires_vaapi_qsv_into_shared_cpu(
         def read_tick_with_clip(self) -> Any:
             return None
 
+        def read_batch(self) -> Any:
+            return None
+
         def close(self) -> None:
             return None
 

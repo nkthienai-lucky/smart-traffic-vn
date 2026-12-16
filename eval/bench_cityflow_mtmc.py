@@ -160,6 +160,22 @@ def compute_tracklet_pixel_displacement(points_px: Sequence[tuple[float, float]]
     return float(math.hypot(float(x1) - float(x0), float(y1) - float(y0)))
 
 
+def subsample_world_samples(
+    samples: Sequence[tuple[int, tuple[float, float]]],
+    *,
+    max_samples: int = 24,
+) -> tuple[tuple[int, tuple[float, float]], ...]:
+    """Reduce timestamped world positions to `max_samples` points spread over the whole track.
+
+    Sample indices are evenly spaced and always include the first and the last observation.
+    """
+    n = len(samples)
+    if n <= max_samples:
+        return tuple(samples)
+    idx = np.linspace(0, n - 1, num=max_samples).round().astype(int)
+    return tuple(samples[i] for i in idx.tolist())
+
+
 def embed_keyframes_batch(
     embedder: Any,
     crops: Sequence[np.ndarray],
@@ -303,11 +319,7 @@ def _eval_reid_candidate(
             except KeyError:
                 continue
             raw_ws = trk_world_samples[cam].get(tid, ()) if trk_world_samples is not None else ()
-            if len(raw_ws) > 24:
-                step_ws = max(1, len(raw_ws) // 24)
-                ws_sub = tuple(raw_ws[::step_ws][:24])
-            else:
-                ws_sub = tuple(raw_ws)
+            ws_sub = subsample_world_samples(raw_ws, max_samples=24)
             world_mid = ws_sub[len(ws_sub) // 2][1] if ws_sub else None
             observations.append(
                 TrackletObservation(
@@ -768,7 +780,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "schema_version": "1.0",
         "git_sha": _git_sha(),
         "created_at_iso": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "dataset": "CityFlow validation/S02 (real-world 4-camera intersection, zero-shot)",
+        "dataset": "CityFlow validation/S02 (4-camera intersection; no CityFlow training data)",
         "cameras": list(_S02_CAMS),
         "frame_step": args.frame_step,
         "min_displacement_m": float(args.min_displacement_m),
