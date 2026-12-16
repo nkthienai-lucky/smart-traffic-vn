@@ -1,0 +1,42 @@
+{
+  "git_sha": "90c0726",
+  "created_at_iso": "2026-12-16T04:07:36.549442Z",
+  "profile": "configs/edge_nano_gpu.yaml",
+  "backend": "trt_fp16",
+  "ocr_decoder": "beam",
+  "async_lpr": false,
+  "min_frames": 1,
+  "max_frames": null,
+  "clips": {
+    "vid1908_img0577_test_01": 207,
+    "vid1908_img0578_val_01": 175,
+    "vid2107_105650_val_01": 585,
+    "vid2107_113031_test_01": 96
+  },
+  "exclusions": {
+    "vid1908_img0577_test_01": {
+      "short_tracks": 0,
+      "short_tracks_confirmed": 0,
+      "non_plate_class_tracks": 181,
+      "confirmed_without_vehicle_crop": 0
+    },
+    "vid1908_img0578_val_01": {
+      "short_tracks": 0,
+      "short_tracks_confirmed": 0,
+      "non_plate_class_tracks": 143,
+      "confirmed_without_vehicle_crop": 0
+    },
+    "vid2107_105650_val_01": {
+      "short_tracks": 0,
+      "short_tracks_confirmed": 0,
+      "non_plate_class_tracks": 323,
+      "confirmed_without_vehicle_crop": 0
+    },
+    "vid2107_113031_test_01": {
+      "short_tracks": 0,
+      "short_tracks_confirmed": 0,
+      "non_plate_class_tracks": 74,
+      "confirmed_without_vehicle_crop": 0
+    }
+  }
+}
