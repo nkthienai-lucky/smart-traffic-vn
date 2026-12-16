@@ -371,7 +371,7 @@ Mục này không thay số cũ; nó nói rõ từng số đo **được phép h
 | `beam` (width 10, mặc định) | `0.7128` | `0.6988` | `0.9807` | `30.587` / `42.561` |
 | `greedy` | `0.7121` | `0.6979` | `0.9613` | `4.389` / `7.978` |
 
-Đúng/sai theo cặp: chỉ beam đúng `2` dòng, chỉ greedy đúng `1` dòng. Mặc định vẫn là `beam` (`ocr_decoder: beam`); chưa đổi cho tới khi đo confirmed plates + FPS end-to-end trên GPU (`python -m eval.bench_ocr_decoder_clips`).
+Đúng/sai theo cặp: chỉ beam đúng `2` dòng, chỉ greedy đúng `1` dòng. Mặc định vẫn là `beam` (`ocr_decoder: beam`); số đo confirmed plates + FPS trên GPU và khuyến nghị: xem [§2.31](#231-phase-b-gpu-32-cam-fps-sau-bản-sửa-ring--beam-vs-greedy-trên-clip-vn-2026-12-16).
 
 ### 2.30. Phase B (GPU): CityFlow `S02` đo lại, NVDEC ring, labeling pack (`2026-12-16`)
 
@@ -404,6 +404,34 @@ Cách đọc:
 - **`hflip TTA` không còn là cấu hình tốt nhất:** sau khi đo lại, không TTA cao hơn ở `IDF1` cả Online (`0.3000` vs `0.2993`) lẫn Offline (`0.2935` vs `0.2924`).
 - Tất cả vẫn là số tune trên `S02` (xem §2.29).
 
-**NVDEC ring trên phần cứng thật** (`254f8ee`, `RTX 5060`, `cv-edge-sdk 0.6.0`, [nvdec_ring_pixel_check_rtx5060.json](./eval/results/nvdec_ring_pixel_check_rtx5060.json)): giữ frame của batch 0 rồi đọc tiếp 3 batch thì `ring_slots=3` bị ghi đè, `ring_slots=4` còn nguyên; frame đã copy ra bằng `_own_cuda_frames` còn nguyên sau 9 batch ở `ring_slots=3`. Đây là kiểm tra đúng/sai; FPS sau bản sửa chưa đo.
+**NVDEC ring trên phần cứng thật** (`254f8ee`, `RTX 5060`, `cv-edge-sdk 0.6.0`, [nvdec_ring_pixel_check_rtx5060.json](./eval/results/nvdec_ring_pixel_check_rtx5060.json)): giữ frame của batch 0 rồi đọc tiếp 3 batch thì `ring_slots=3` bị ghi đè, `ring_slots=4` còn nguyên; frame đã copy ra bằng `_own_cuda_frames` còn nguyên sau 9 batch ở `ring_slots=3`. Đây là kiểm tra đúng/sai; FPS sau bản sửa: xem [§2.31](#231-phase-b-gpu-32-cam-fps-sau-bản-sửa-ring--beam-vs-greedy-trên-clip-vn-2026-12-16).
 
 **Labeling pack biển số** (`90c0726`, `configs/edge_nano_gpu.yaml`, LPR đồng bộ, `--min-frames 1`): `1,063` track xe trên 4 clip val/test, `0` track bị loại do ngắn. Crops và sheet nằm trong `data/labeling/lpr_e2e/` (gitignored); chỉ commit [metadata](./eval/results/lpr_e2e_labeling_pack_meta.json). `gt_plate` đang để trống: **chưa có số accuracy nào**.
+
+### 2.31. Phase B (GPU): 32-cam FPS sau bản sửa ring & beam vs greedy trên clip VN (`2026-12-16`)
+
+Đo tại `cf39600`, `RTX 5060`, `cv-edge-sdk 0.6.0`, chạy tuần tự trên máy không có tải khác.
+
+**32 camera, `4×8` shard, cảnh thực, `900` frame/cam, `stride=2`, LPR tắt** ([stress_32cam_4x8_ringfix_rtx5060.json](./eval/results/stress_32cam_4x8_ringfix_rtx5060.json)). Cả 3 lần xử lý đủ `28,800/28,800` frame bằng zero-copy NVDEC, không có camera lỗi.
+
+| Lần | Steady agg FPS (per-cam) | End-to-end agg FPS (per-cam) | Wall |
+|---|---:|---:|---:|
+| 1 (process đầu tiên) | `1,358.35` (`42.45`) | `845.46` (`26.42`) | `34.064 s` |
+| 2 | `1,298.44` (`40.58`) | `989.02` (`30.91`) | `29.120 s` |
+| 3 | `1,304.68` (`40.77`) | `1,010.73` (`31.59`) | `28.494 s` |
+| **Median** | **`1,304.68` (`40.77`)** | **`989.02` (`30.91`)** | `29.120 s` |
+
+`Steady` chỉ đo `process_batch`; `End-to-end` = tổng frame / wall của cả lần chạy, gồm khởi động process và nạp model. Số trước khi có ring (`c3e2091`, một lần đo, §2.27) là `39.84` steady / `31.54` end-to-end per cam; code và SDK giữa hai thời điểm khác nhau nên không quy chênh lệch cho bản sửa.
+
+**OCR decoder trên 4 clip val/test**, `configs/edge_nano_gpu.yaml`, LPR đồng bộ, `300` frame đầu mỗi clip, `3` lần lặp xen kẽ thứ tự ([ocr_decoder_ab_vn_clips_gpu.json](./eval/results/ocr_decoder_ab_vn_clips_gpu.json)). FPS = `1000 / mean(process_frame ms)`, không gồm decode video; median của 3 lần.
+
+| Clip | Confirmed plates beam / greedy / trùng nhau | FPS beam -> greedy | P95 ms beam -> greedy | Single-frame regex-valid beam -> greedy |
+|---|---:|---:|---:|---:|
+| `vid1908_img0577_test_01` (4K) | `23` / `23` / `23` | `48.64` -> `63.01` (`+29.5%`) | `56.10` -> `34.99` | `0.9924` -> `0.9618` |
+| `vid1908_img0578_val_01` (1080p) | `7` / `7` / `7` | `86.98` -> `101.13` (`+16.3%`) | `34.78` -> `22.53` | `0.9767` -> `0.9535` |
+| `vid2107_105650_val_01` (4K) | `3` / `3` / `3` | `121.96` -> `123.66` (`+1.4%`) | `9.39` -> `9.40` | `1.0000` -> `1.0000` |
+| `vid2107_113031_test_01` (4K) | `7` / `7` / `7` | `95.79` -> `105.33` (`+10.0%`) | `34.44` -> `22.56` | `0.9688` -> `0.9118` |
+
+Cả `40` biển confirmed trùng chuỗi giữa hai decoder, ở cả 3 lần lặp. Trùng nhau **không** có nghĩa là đúng: chưa có ground truth.
+
+**Khuyến nghị:** `greedy` là ứng viên tốt cho mặc định (cùng confirmed plates trên mẫu này, nhanh hơn ở cả 4 clip, Exact Match trên val `0.7121` vs `0.7128`), nhưng **chưa đổi mặc định**. Trước khi đổi cần: (1) chấm precision / exact match của cả hai trên labeling pack đã được người gán nhãn, vì regex-valid từng frame của greedy thấp hơn ở 3/4 clip; (2) đo ở chế độ `async_lpr: true` của production, vì số trên là LPR đồng bộ.
