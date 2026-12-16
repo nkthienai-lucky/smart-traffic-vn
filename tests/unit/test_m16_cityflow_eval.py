@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
 
+import eval.bench_cityflow_mtmc as bench
 from eval.bench_cityflow_mtmc import (
     _build_intersection_topology,
     compute_tracklet_pixel_displacement,
@@ -167,3 +170,85 @@ def test_subsample_world_samples_spans_the_whole_track(n: int) -> None:
 def test_subsample_world_samples_keeps_short_tracks_unchanged(n: int) -> None:
     samples = [(i, (float(i), 0.0)) for i in range(n)]
     assert subsample_world_samples(samples, max_samples=24) == tuple(samples)
+
+
+def test_reid_candidate_eval_passes_whole_track_world_samples_to_the_associators(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guards the call site, not just the helper: observations must reach the end of the track."""
+    seen: dict[str, list[Any]] = {"online": [], "offline": []}
+
+    class _Embedder:
+        def __init__(self, *_: Any, **__: Any) -> None:
+            pass
+
+        def warmup(self, _: int) -> None:
+            pass
+
+        def predict_batch(self, crops: list[np.ndarray]) -> np.ndarray:
+            return np.ones((len(crops), 4), dtype=np.float32)
+
+    class _Pooler:
+        def __init__(self, *_: Any) -> None:
+            pass
+
+        def add_observation(self, *_: Any, **__: Any) -> None:
+            pass
+
+        def get_prototype(self, _: int) -> Any:
+            return SimpleNamespace(
+                emb=np.ones(4, dtype=np.float32),
+                alt_emb=None,
+                part_vis=(1.0, 1.0),
+                attr_hist=None,
+                mean_quality=1.0,
+            )
+
+    class _Online:
+        def __init__(self, *_: Any) -> None:
+            pass
+
+        def associate(self, obs: Any) -> Any:
+            seen["online"].append(obs)
+            return SimpleNamespace(global_id="G-1")
+
+    class _Offline:
+        def __init__(self, *_: Any) -> None:
+            pass
+
+        def cluster(self, observations: list[Any], **_: Any) -> list[Any]:
+            seen["offline"].extend(observations)
+            return []
+
+    monkeypatch.setattr(bench, "NanoReIDEmbedder", _Embedder)
+    monkeypatch.setattr(bench, "DualPrototypePooler", _Pooler)
+    monkeypatch.setattr(bench, "TrackletObservation", SimpleNamespace)
+    monkeypatch.setattr(bench, "OnlineMtmcAssociator", _Online)
+    monkeypatch.setattr(bench, "OfflineMtmcAssociator", _Offline)
+    monkeypatch.setattr(bench, "_evaluate_mtmc", lambda *_: {})
+
+    n = 40
+    samples = [(i * 200, (float(i), 0.0)) for i in range(n)]
+    crop = np.zeros((8, 8, 3), dtype=np.uint8)
+    bench._eval_reid_candidate(
+        label="unit",
+        reid_path=Path("unused.engine"),
+        reid_backend="onnx_cpu",
+        cams=("c006",),
+        gt_per_cam={"c006": []},
+        seq_lens={"c006": n},
+        raw_per_cam={"c006": []},
+        trk_times={"c006": {1: (0, (n - 1) * 200)}},
+        trk_cls={"c006": {1: "car"}},
+        trk_keyframes={"c006": {1: [(crop, 1.0, (1.0, 1.0))]}},
+        trk_world_samples={"c006": {1: samples}},
+        topo=None,  # type: ignore[arg-type]
+        total_obs=1,
+        selected_kf=1,
+    )
+
+    for mode in ("online", "offline"):
+        (obs,) = seen[mode]
+        assert len(obs.world_samples) == 24
+        assert obs.world_samples[0] == samples[0]
+        assert obs.world_samples[-1] == samples[-1]
