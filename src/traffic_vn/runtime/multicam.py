@@ -618,6 +618,7 @@ class MultiCamEdgeOrchestrator:
             )
             self._shared_ocr = OnnxPlateOcr(
                 runner=_LockedTensorRunner(ocr_r),
+                use_beam_search=profile.ocr_decoder == "beam",
                 logger=self._logger,
             )
             self._shared_lpd.warmup(1)
