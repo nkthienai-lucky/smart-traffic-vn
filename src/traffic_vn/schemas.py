@@ -666,7 +666,7 @@ EdgeRuntimeBackend = Literal[
     "trt_int8",
     "openvino_cpu",
 ]
-VideoIngestKind = Literal["opencv", "nvdec", "ffmpeg_cpu"]
+VideoIngestKind = Literal["opencv", "nvdec", "ffmpeg_cpu", "ffmpeg_vaapi", "ffmpeg_qsv"]
 
 
 class MotionGateConfig(_StrictModel):
@@ -720,7 +720,7 @@ class EdgeProfileConfig(_StrictModel):
                 or self.target_height < self.motion_gate.downscale_height
             ):
                 raise ValueError("target resolution must be >= motion_gate downscale resolution")
-            if self.ingest_kind in {"nvdec", "ffmpeg_cpu"} and (
+            if self.ingest_kind in {"nvdec", "ffmpeg_cpu", "ffmpeg_vaapi", "ffmpeg_qsv"} and (
                 self.target_width % 2 != 0 or self.target_height % 2 != 0
             ):
                 raise ValueError(
@@ -928,7 +928,7 @@ class MultiCamProfileConfig(_StrictModel):
         if (
             self.target_width is not None
             and self.target_height is not None
-            and self.ingest_kind in {"nvdec", "ffmpeg_cpu"}
+            and self.ingest_kind in {"nvdec", "ffmpeg_cpu", "ffmpeg_vaapi", "ffmpeg_qsv"}
             and (self.target_width % 2 != 0 or self.target_height % 2 != 0)
         ):
             raise ValueError(f"{self.ingest_kind} target resolution must use even width and height")
