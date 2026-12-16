@@ -276,3 +276,44 @@ def test_own_cuda_frames_fences_the_copy_on_both_sides() -> None:
     out = multicam._own_cuda_frames({"a": _Frame(), "b": _Frame(), "c": host, "d": None}, _Event())
     assert calls == ["event.synchronize", "clone", "clone", "cpu"]
     assert out["c"] is host and out["d"] is None
+
+
+class _RecordingLogger:
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+
+    def error(self, msg: str, *_: Any, **__: Any) -> None:
+        self.errors.append(msg)
+
+    def warning(self, *_: Any, **__: Any) -> None:
+        pass
+
+    def info(self, *_: Any, **__: Any) -> None:
+        pass
+
+
+@pytest.mark.usefixtures("_patched")
+def test_reader_failure_is_logged_and_raised_instead_of_looking_like_eof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def out_of_memory(self: Any) -> Any:
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(_FakeCudaArray, "clone", out_of_memory)
+    _StubOrchestrator.hook = lambda frame, batch_idx: None
+    logger = _RecordingLogger()
+
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        multicam.run_multicam_edge_pipeline(
+            _profile(tmp_path),
+            encode_hud_jpeg=False,
+            async_hud=False,
+            async_reid=False,
+            zero_copy_nvdec=True,
+            drop_oldest_ingest=True,
+            disable_local_store=True,
+            logger=logger,  # type: ignore[arg-type]
+        )
+
+    assert len(logger.errors) == 1
+    assert "CUDA out of memory" in logger.errors[0]

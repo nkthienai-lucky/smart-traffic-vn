@@ -2777,6 +2777,7 @@ def run_multicam_edge_pipeline(
             lazy_cpu_nv12 = is_cpu_shared and not encode_hud_jpeg and not profile.enable_lpr
             cam_phases = dict(getattr(orch, "_cam_detect_phase", {})) if stagger_detect else {}
             shared_cam_ids = [s.camera_id for s in profile.streams]
+            reader_errors: list[Exception] = []
 
             def _shared_reader() -> None:
                 read_t0 = time.perf_counter()
@@ -2843,7 +2844,11 @@ def run_multicam_edge_pipeline(
                         b_idx += 1
                         if not _put_shared((frames_d, clip_d, cur_bi, ready_ev, motion_allow_tick)):
                             return
-                except Exception:
+                except Exception as exc:
+                    # Hand the failure to the consumer: a bare sentinel would look like clean EOF.
+                    if not prefetch_stop.is_set() and not _stopped():
+                        log.error(f"Shared ingest reader failed: {type(exc).__name__}: {exc}")
+                        reader_errors.append(exc)
                     _put_shared(None)
 
             th = threading.Thread(target=_shared_reader, name="shared-nvdec-ingest", daemon=True)
@@ -2858,7 +2863,11 @@ def run_multicam_edge_pipeline(
                         break
                     except queue.Empty:
                         continue
-                if _stopped() or item is None:
+                if _stopped():
+                    break
+                if item is None:
+                    if reader_errors:
+                        raise reader_errors[0]
                     break
                 frames_dict, shared_clip_t, batch_fi, ready_ev, motion_allow_tick = item
                 ts_ms = (
