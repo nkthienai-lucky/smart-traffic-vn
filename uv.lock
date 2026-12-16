@@ -270,7 +270,7 @@ nvtx = [
 [[package]]
 name = "cv-edge-sdk"
 version = "0.4.0"
-source = { git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git?rev=7bb4607e911b6bf6ec5c329088cae35a4b46d8b6#7bb4607e911b6bf6ec5c329088cae35a4b46d8b6" }
+source = { git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git?rev=0963678330a6df39d43fdcee446c45f7282fa8b3#0963678330a6df39d43fdcee446c45f7282fa8b3" }
 dependencies = [
     { name = "numpy" },
     { name = "onnx" },
@@ -1483,7 +1483,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cv-edge-sdk", git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git?rev=7bb4607e911b6bf6ec5c329088cae35a4b46d8b6" },
+    { name = "cv-edge-sdk", git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git?rev=0963678330a6df39d43fdcee446c45f7282fa8b3" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "gdown", specifier = ">=5.2.0" },
     { name = "httpx", specifier = ">=0.27.0" },

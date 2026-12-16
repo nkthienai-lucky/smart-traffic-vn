@@ -105,11 +105,10 @@ def _shard_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
         cfg = MultiCamProfileConfig.model_validate(payload["profile"])
         req_zc = payload.get("zero_copy_nvdec")
         use_zero_copy = bool(req_zc) if req_zc is not None else _should_use_zero_copy_nvdec(cfg)
-        use_shared_nvdec = (
-            shutil.which("ffmpeg") is not None
-            and len(cfg.streams) > 1
-            and cfg.ingest_kind in {"nvdec", "opencv"}
-        )
+        loop_flag = bool(payload.get("loop_sources", False))
+        has_ffmpeg = shutil.which("ffmpeg") is not None and len(cfg.streams) > 1
+        use_shared_nvdec = has_ffmpeg and cfg.ingest_kind == "nvdec"
+        use_shared_cpu = has_ffmpeg and cfg.ingest_kind == "ffmpeg_cpu" and not loop_flag
         return run_multicam_edge_pipeline(
             cfg,
             max_frames=payload["max_frames"],
@@ -119,8 +118,9 @@ def _shard_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
             skip_hud_when_idle=True,
             prefetch_ingest=True,
             shared_nvdec=use_shared_nvdec,
+            shared_cpu_ffmpeg=use_shared_cpu,
             zero_copy_nvdec=use_zero_copy,
-            loop_sources=bool(payload.get("loop_sources", False)),
+            loop_sources=loop_flag,
             stagger_detect=bool(payload["stagger_detect"]),
             analytics_on_detect_only=bool(payload["analytics_on_detect_only"]),
         )
@@ -131,7 +131,7 @@ def _shard_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
 def run_sharded_multicam_pipeline(
     profile: MultiCamProfileConfig,
     *,
-    num_shards: int = 2,
+    num_shards: int | None = None,
     max_frames: int | None = None,
     stagger_detect: bool = True,
     analytics_on_detect_only: bool = True,
@@ -147,7 +147,12 @@ def run_sharded_multicam_pipeline(
     if detect_stride is not None:
         updates["detect_stride"] = max(1, int(detect_stride))
     effective_profile = profile.model_copy(update=updates) if updates else profile
-    shard_profiles = build_shard_profiles(effective_profile, num_shards)
+    eff_shards = (
+        (1 if effective_profile.backend in {"openvino_cpu", "onnx_cpu"} else 2)
+        if num_shards is None
+        else max(1, int(num_shards))
+    )
+    shard_profiles = build_shard_profiles(effective_profile, eff_shards)
     if not shard_profiles:
         raise ValueError("Cannot run sharded pipeline with 0 streams")
 
@@ -280,9 +285,7 @@ def _sharded_live_worker_entry(
         bool(zero_copy_nvdec) if zero_copy_nvdec is not None else _should_use_zero_copy_nvdec(cfg)
     )
     use_shared_nvdec = (
-        shutil.which("ffmpeg") is not None
-        and len(cfg.streams) > 1
-        and cfg.ingest_kind in {"nvdec", "opencv"}
+        shutil.which("ffmpeg") is not None and len(cfg.streams) > 1 and cfg.ingest_kind == "nvdec"
     )
     try:
         run_multicam_edge_pipeline(
@@ -331,7 +334,7 @@ class ShardedLiveCoordinator:
         *,
         multi_hub: MultiCamFrameHub,
         store: SQLiteEventStore | None = None,
-        num_shards: int = 4,
+        num_shards: int | None = None,
         stagger_detect: bool = True,
         analytics_on_detect_only: bool = True,
         zero_copy_nvdec: bool | None = None,
@@ -341,7 +344,12 @@ class ShardedLiveCoordinator:
         self._profile = profile
         self._multi_hub = multi_hub
         self._store = store
-        self._shard_profiles = build_shard_profiles(profile, num_shards)
+        eff_shards = (
+            (1 if profile.backend in {"openvino_cpu", "onnx_cpu"} else 4)
+            if num_shards is None
+            else max(1, int(num_shards))
+        )
+        self._shard_profiles = build_shard_profiles(profile, eff_shards)
         self._ctx = mp.get_context("spawn")
         self._stop_event: Any = self._ctx.Event()
         self._shard_queues: list[Any] = [self._ctx.Queue(maxsize=4) for _ in self._shard_profiles]
