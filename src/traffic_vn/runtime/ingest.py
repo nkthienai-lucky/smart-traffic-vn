@@ -16,10 +16,16 @@ from typing import Protocol
 import cv2
 import numpy as np
 from cv_edge_sdk.ingest import (
+    ActiveHwAccelKind as ActiveHwAccelKind,
+)
+from cv_edge_sdk.ingest import (
     FFmpegCpuSource as SdkFFmpegCpuSource,
 )
 from cv_edge_sdk.ingest import (
     FFmpegNvdecSource as SdkFFmpegNvdecSource,
+)
+from cv_edge_sdk.ingest import (
+    HwAccelKind as HwAccelKind,
 )
 from cv_edge_sdk.ingest import (
     OpenCvVideoSource as SdkOpenCvVideoSource,
@@ -29,6 +35,9 @@ from cv_edge_sdk.ingest import (
 )
 from cv_edge_sdk.ingest import (
     SharedCpuFFmpegMultiSource as SdkSharedCpuFFmpegMultiSource,
+)
+from cv_edge_sdk.ingest import (
+    probe_hw_decoders as probe_hw_decoders,
 )
 from cv_edge_sdk.ingest import (
     probe_video_stream as sdk_probe_video_stream,
@@ -461,6 +470,10 @@ class FFmpegCpuVideoSource:
         target_height: int | None = None,
         cam_id: str = "cam0",
         threads: int = 1,
+        hwaccel: HwAccelKind = "none",
+        vaapi_device: str = "/dev/dri/renderD128",
+        skip_frame_noref: bool = False,
+        decode_fps: float | None = None,
         max_reconnects: int = 3,
         backoff_base_sec: float = 0.2,
         logger: StructuredLogger | None = None,
@@ -475,6 +488,10 @@ class FFmpegCpuVideoSource:
             threads=threads,
             output_pix_fmt="nv12",
             sws_flags="fast_bilinear",
+            skip_frame_noref=skip_frame_noref,
+            hwaccel=hwaccel,
+            vaapi_device=vaapi_device,
+            decode_fps=decode_fps,
             max_reconnects=max_reconnects,
             base_backoff_sec=backoff_base_sec,
             logger=getattr(self._logger, "sdk_logger", None),
@@ -500,6 +517,10 @@ class FFmpegCpuVideoSource:
     @property
     def active_kind(self) -> str:
         return self._sdk.active_kind
+
+    @property
+    def active_hwaccel(self) -> ActiveHwAccelKind:
+        return self._sdk.active_hwaccel
 
     def __enter__(self) -> FFmpegCpuVideoSource:
         return self
@@ -532,9 +553,13 @@ def create_video_source(
     target_height: int | None = None,
     cam_id: str = "cam0",
     cuda_scale: bool = False,
+    hwaccel: HwAccelKind | None = None,
+    vaapi_device: str = "/dev/dri/renderD128",
+    skip_frame_noref: bool = False,
+    decode_fps: float | None = None,
     logger: StructuredLogger | None = None,
 ) -> OpenCvVideoSource | FFmpegVideoSource | FFmpegCpuVideoSource:
-    """Factory creating FFmpeg NVDEC, FFmpeg CPU, or OpenCV CPU video source."""
+    """Factory creating FFmpeg NVDEC, FFmpeg CPU/VAAPI/QSV, or OpenCV CPU video source."""
     if ingest_kind == "nvdec":
         return FFmpegVideoSource(
             source_uri,
@@ -545,12 +570,25 @@ def create_video_source(
             cuda_scale=cuda_scale,
             logger=logger,
         )
-    if ingest_kind == "ffmpeg_cpu":
+    if ingest_kind in {"ffmpeg_cpu", "ffmpeg_vaapi", "ffmpeg_qsv"}:
+        eff_hw: HwAccelKind = (
+            hwaccel
+            if hwaccel is not None
+            else (
+                "vaapi"
+                if ingest_kind == "ffmpeg_vaapi"
+                else ("qsv" if ingest_kind == "ffmpeg_qsv" else "none")
+            )
+        )
         return FFmpegCpuVideoSource(
             source_uri,
             target_width=target_width,
             target_height=target_height,
             cam_id=cam_id,
+            hwaccel=eff_hw,
+            vaapi_device=vaapi_device,
+            skip_frame_noref=skip_frame_noref,
+            decode_fps=decode_fps,
             logger=logger,
         )
     return OpenCvVideoSource(
@@ -793,6 +831,9 @@ class SharedCpuMultiSource:
         threads_per_input: int = 1,
         ffmpeg_bin: str = "ffmpeg",
         skip_frame_noref: bool = False,
+        hwaccel: HwAccelKind = "none",
+        vaapi_device: str = "/dev/dri/renderD128",
+        decode_fps: float | None = None,
         logger: StructuredLogger | None = None,
     ) -> None:
         if not streams:
@@ -811,6 +852,9 @@ class SharedCpuMultiSource:
             output_pix_fmt="nv12",
             sws_flags="fast_bilinear",
             skip_frame_noref=skip_frame_noref,
+            hwaccel=hwaccel,
+            vaapi_device=vaapi_device,
+            decode_fps=decode_fps,
             logger=getattr(self._logger, "sdk_logger", None),
             registry=P2_ERROR_REGISTRY,
         )
@@ -825,21 +869,36 @@ class SharedCpuMultiSource:
         self._dur_by_cam: dict[str, float] = {}
         is_live = any(_is_live_stream(u) for u in self._uris)
 
+        if skip_frame_noref and decode_fps is None:
+            self._logger.warning(
+                "skip_frame_noref=True without decode_fps drops non-reference frames "
+                "without constant-FPS resampling; pass decode_fps for exact timestamps "
+                "and aligned multi-camera pacing."
+            )
+
         def _probe_meta(uri: str) -> tuple[float, float]:
             cap = cv2.VideoCapture(uri)
             try:
                 if cap.isOpened():
                     p_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-                    fps = p_fps if 1.0 <= p_fps <= 120.0 else 30.0
+                    native_fps = p_fps if 0.05 <= p_fps <= 120.0 else 30.0
                     dur = 0.0
                     if not is_live:
                         p_cnt = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
-                        if p_cnt > 1.0 and fps > 0.0:
-                            dur = p_cnt / fps
-                    return fps, dur
+                        if p_cnt > 1.0 and native_fps > 0.0:
+                            dur = p_cnt / native_fps
+                    eff_fps = (
+                        min(native_fps, float(decode_fps))
+                        if decode_fps is not None and float(decode_fps) > 0.0
+                        else native_fps
+                    )
+                    return eff_fps, dur
             finally:
                 cap.release()
-            return float(self._sdk.fps), 0.0
+            sdk_fps = float(self._sdk.fps)
+            if decode_fps is not None and float(decode_fps) > 0.0:
+                sdk_fps = min(sdk_fps, float(decode_fps))
+            return sdk_fps, 0.0
 
         try:
             with ThreadPoolExecutor(max_workers=min(8, self._n)) as pool:
@@ -869,6 +928,14 @@ class SharedCpuMultiSource:
     def fps_by_cam(self) -> dict[str, float]:
         return dict(self._fps_by_cam)
 
+    @property
+    def active_kind(self) -> str:
+        return self._sdk.active_kind
+
+    @property
+    def active_hwaccel(self) -> ActiveHwAccelKind:
+        return self._sdk.active_hwaccel
+
     def read_tick_with_clip(self) -> tuple[SharedCpuBatchFrame, dict[str, float]] | None:
         """Read zero-copy stacked NV12 tick with per-camera clip timestamps."""
         tick = self._sdk.read_tick()
@@ -878,7 +945,7 @@ class SharedCpuMultiSource:
         self._batch_idx += 1
         clip_t: dict[str, float] = {}
         for cid in self._cam_ids:
-            fps = max(1.0, self._fps_by_cam[cid])
+            fps = max(1e-3, self._fps_by_cam[cid])
             t_raw = float(idx) / fps
             dur = self._dur_by_cam[cid]
             clip_t[cid] = (t_raw % dur) if dur > 1e-3 else t_raw

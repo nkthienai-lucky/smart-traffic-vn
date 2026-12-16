@@ -108,7 +108,11 @@ def _shard_worker_entry(payload: dict[str, Any]) -> dict[str, Any]:
         loop_flag = bool(payload.get("loop_sources", False))
         has_ffmpeg = shutil.which("ffmpeg") is not None and len(cfg.streams) > 1
         use_shared_nvdec = has_ffmpeg and cfg.ingest_kind == "nvdec"
-        use_shared_cpu = has_ffmpeg and cfg.ingest_kind == "ffmpeg_cpu" and not loop_flag
+        use_shared_cpu = (
+            has_ffmpeg
+            and cfg.ingest_kind in {"ffmpeg_cpu", "ffmpeg_vaapi", "ffmpeg_qsv"}
+            and not loop_flag
+        )
         return run_multicam_edge_pipeline(
             cfg,
             max_frames=payload["max_frames"],

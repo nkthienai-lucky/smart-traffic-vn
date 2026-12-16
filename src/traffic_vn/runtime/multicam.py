@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -2488,6 +2488,10 @@ def run_multicam_edge_pipeline(
     shared_nvdec: bool = False,
     shared_cpu_ffmpeg: bool = False,
     zero_copy_nvdec: bool = False,
+    hwaccel: Literal["none", "auto", "vaapi", "qsv"] | None = None,
+    vaapi_device: str = "/dev/dri/renderD128",
+    skip_frame_noref: bool = False,
+    decode_fps: float | None = None,
     use_gpu_motion_gate: bool = False,
     use_cpu_motion_gate: bool = False,
     reid_extract_stride: int | None = None,
@@ -2519,6 +2523,15 @@ def run_multicam_edge_pipeline(
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "|".join(opts_tokens)
 
     log = logger or get_logger("multicam_runner")
+    eff_hwaccel: Literal["none", "auto", "vaapi", "qsv"] = (
+        hwaccel
+        if hwaccel is not None
+        else (
+            "vaapi"
+            if profile.ingest_kind == "ffmpeg_vaapi"
+            else ("qsv" if profile.ingest_kind == "ffmpeg_qsv" else "none")
+        )
+    )
     owns_store = store is None and not disable_local_store
     active_store: SQLiteEventStore | None = None if disable_local_store else store
     sources: dict[str, Any] = {}
@@ -2575,12 +2588,19 @@ def run_multicam_edge_pipeline(
         elif (
             shared_src is None
             and not loop_sources
-            and (shared_cpu_ffmpeg or profile.ingest_kind == "ffmpeg_cpu")
+            and (
+                shared_cpu_ffmpeg
+                or profile.ingest_kind in {"ffmpeg_cpu", "ffmpeg_vaapi", "ffmpeg_qsv"}
+            )
         ):
             shared_src = SharedCpuMultiSource(
                 [(s.camera_id, s.source_uri) for s in profile.streams],
                 target_width=int(profile.target_width or 640),
                 target_height=int(profile.target_height or 384),
+                skip_frame_noref=skip_frame_noref,
+                hwaccel=eff_hwaccel,
+                vaapi_device=vaapi_device,
+                decode_fps=decode_fps,
                 logger=log,
             )
             wh_by_cam = shared_src.width_by_cam
@@ -2594,6 +2614,10 @@ def run_multicam_edge_pipeline(
                     target_height=profile.target_height,
                     cam_id=s.camera_id,
                     cuda_scale=use_cuda_scale,
+                    hwaccel=eff_hwaccel,
+                    vaapi_device=vaapi_device,
+                    skip_frame_noref=skip_frame_noref,
+                    decode_fps=decode_fps,
                     logger=log,
                 )
             wh_by_cam = {cid: (src.width, src.height) for cid, src in sources.items()}
@@ -2685,7 +2709,7 @@ def run_multicam_edge_pipeline(
                 return False
 
             fps_vals = sorted(
-                float(v) for v in shared_src.fps_by_cam.values() if 1.0 <= float(v) <= 120.0
+                float(v) for v in shared_src.fps_by_cam.values() if 0.05 <= float(v) <= 120.0
             )
             pace_src_fps = fps_vals[len(fps_vals) // 2] if fps_vals else 30.0
             stride_cfg = max(1, int(profile.detect_stride))
@@ -2819,7 +2843,7 @@ def run_multicam_edge_pipeline(
             def _reader_loop(cid: str, spec_uri: str, q: queue.Queue[Any]) -> None:
                 src_local = sources[cid]
                 it_local = iter(src_local)
-                cam_fps = max(1.0, fps_by_cam[cid])
+                cam_fps = max(1e-3, fps_by_cam[cid])
                 clip_t0 = time.perf_counter()
                 try:
                     while not prefetch_stop.is_set() and not _stopped():
@@ -2838,6 +2862,10 @@ def run_multicam_edge_pipeline(
                                 target_height=profile.target_height,
                                 cam_id=cid,
                                 cuda_scale=use_cuda_scale,
+                                hwaccel=eff_hwaccel,
+                                vaapi_device=vaapi_device,
+                                skip_frame_noref=skip_frame_noref,
+                                decode_fps=decode_fps,
                                 logger=log,
                             )
                             sources[cid] = src_local
@@ -2919,9 +2947,9 @@ def run_multicam_edge_pipeline(
                     ts_ms = (
                         round((time.perf_counter() - t_wall0) * 1000.0)
                         if realtime_clock
-                        else round(fi * 1000.0 / max(1.0, fps_by_cam[cid]))
+                        else round(fi * 1000.0 / max(1e-3, fps_by_cam[cid]))
                     )
-                    clip_time_by_cam[cid] = float(raw_fi) / max(1.0, fps_by_cam[cid])
+                    clip_time_by_cam[cid] = float(raw_fi) / max(1e-3, fps_by_cam[cid])
                     batch[cid] = (vf.frame_bgr, fi, ts_ms)
                 active_cams = still_active
                 if not batch or _stopped():
@@ -2955,6 +2983,10 @@ def run_multicam_edge_pipeline(
                             target_height=profile.target_height,
                             cam_id=cid,
                             cuda_scale=use_cuda_scale,
+                            hwaccel=eff_hwaccel,
+                            vaapi_device=vaapi_device,
+                            skip_frame_noref=skip_frame_noref,
+                            decode_fps=decode_fps,
                             logger=log,
                         )
                         iters[cid] = iter(sources[cid])
@@ -2965,8 +2997,8 @@ def run_multicam_edge_pipeline(
                             with contextlib.suppress(Exception):
                                 sources[cid].close()
                             continue
-                    ts_ms = round(frame_count * 1000.0 / max(1.0, fps_by_cam[cid]))
-                    clip_time_by_cam[cid] = float(vf.frame_idx) / max(1.0, fps_by_cam[cid])
+                    ts_ms = round(frame_count * 1000.0 / max(1e-3, fps_by_cam[cid]))
+                    clip_time_by_cam[cid] = float(vf.frame_idx) / max(1e-3, fps_by_cam[cid])
                     batch[cid] = (vf.frame_bgr, frame_count, ts_ms)
                 if not batch:
                     break

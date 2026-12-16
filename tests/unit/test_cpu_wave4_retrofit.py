@@ -45,7 +45,7 @@ def _unit_vec(seed: int, dim: int = 512) -> np.ndarray:
 
 
 def test_sdk_v050_pin_and_sync_world_pair_two_pointer() -> None:
-    assert cv_edge_sdk.__version__ == "0.5.0"
+    assert tuple(int(p) for p in cv_edge_sdk.__version__.split(".")) >= (0, 5, 0)
 
     a = TrackletObservation(
         uid="a:1",
