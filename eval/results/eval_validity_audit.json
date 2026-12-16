@@ -1,0 +1,162 @@
+{
+  "schema_version": "1.0",
+  "git_sha": "a12beec",
+  "created_at_iso": "2026-12-16T03:49:26.739014Z",
+  "vehicle_gold_val": {
+    "early_stopping_data_yaml": "data/prepared/vn_vehicle_v4/dataset_v4.yaml",
+    "gold_vs_v4_val_labels": {
+      "files": 191,
+      "byte_identical_files": 191,
+      "boxes": 8862,
+      "reference_boxes": 8862,
+      "boxes_unchanged": 8862
+    },
+    "gold_vs_v4_val_images": {
+      "files": 191,
+      "byte_identical_files": 191
+    },
+    "gold_vs_teacher_labels": {
+      "reference": "data/prepared/vn_vehicle_ft/labels/val",
+      "files": 191,
+      "byte_identical_files": 39,
+      "boxes": 8862,
+      "reference_boxes": 9261,
+      "boxes_unchanged": 8806
+    }
+  },
+  "ocr_val": {
+    "train_rows": 5256,
+    "val_rows": 1292,
+    "val_rows_with_plate_string_in_train": 150,
+    "val_rows_plate_disjoint": 1142
+  },
+  "cityflow_s02_gt": {
+    "gt_files": 4,
+    "pixel_displacement": {
+      "frame_step": 2,
+      "tracks": 449,
+      "single_frame_tracks": 7,
+      "multi_frame_tracks": 442,
+      "multi_frame_min_px": 63.1,
+      "multi_frame_p50_px": 732.2
+    }
+  },
+  "stress_32cam": {
+    "source_artifact": "eval/results/wave3_stress_32cam_rtx5060.json",
+    "source_artifact_sha256": "412ed4f82d9f7251e45e39a85cdb292b8e02a44f9aec12eaa919c167de9fd61a",
+    "steady_definition": "sum over shards of streams / mean process_batch duration (last 300 batches minus 10); excludes ingest wait and work outside that timer",
+    "wall_definition": "total frames / wall time of the whole run incl. process startup",
+    "runs": [
+      {
+        "run_label": "W3_2shards_30s_real",
+        "streams": 32,
+        "frames": 28800,
+        "wall_sec": 33.938,
+        "steady_aggregate_fps": 1257.38,
+        "steady_per_stream_fps": 39.29,
+        "wall_aggregate_fps": 848.62,
+        "wall_per_stream_fps": 26.52,
+        "synthetic_detection_padding_to": 0
+      },
+      {
+        "run_label": "W3_2shards_30s_220obj",
+        "streams": 32,
+        "frames": 28800,
+        "wall_sec": 45.535,
+        "steady_aggregate_fps": 804.85,
+        "steady_per_stream_fps": 25.15,
+        "wall_aggregate_fps": 632.47,
+        "wall_per_stream_fps": 19.76,
+        "synthetic_detection_padding_to": 220
+      },
+      {
+        "run_label": "W3_1shard_30s_real",
+        "streams": 32,
+        "frames": 28800,
+        "wall_sec": 58.755,
+        "steady_aggregate_fps": 736.65,
+        "steady_per_stream_fps": 23.02,
+        "wall_aggregate_fps": 490.17,
+        "wall_per_stream_fps": 15.32,
+        "synthetic_detection_padding_to": 0
+      },
+      {
+        "run_label": "W3_1shard_30s_220obj",
+        "streams": 32,
+        "frames": 28800,
+        "wall_sec": 72.528,
+        "steady_aggregate_fps": 472.75,
+        "steady_per_stream_fps": 14.77,
+        "wall_aggregate_fps": 397.09,
+        "wall_per_stream_fps": 12.41,
+        "synthetic_detection_padding_to": 220
+      },
+      {
+        "run_label": "W3_4shards_30s_real",
+        "streams": 32,
+        "frames": 28800,
+        "wall_sec": 28.537,
+        "steady_aggregate_fps": 1274.78,
+        "steady_per_stream_fps": 39.84,
+        "wall_aggregate_fps": 1009.23,
+        "wall_per_stream_fps": 31.54,
+        "synthetic_detection_padding_to": 0
+      },
+      {
+        "run_label": "W3_4shards_30s_220obj",
+        "streams": 32,
+        "frames": 28800,
+        "wall_sec": 42.639,
+        "steady_aggregate_fps": 992.25,
+        "steady_per_stream_fps": 31.01,
+        "wall_aggregate_fps": 675.43,
+        "wall_per_stream_fps": 21.11,
+        "synthetic_detection_padding_to": 220
+      },
+      {
+        "run_label": "W3_3shards_30s_real",
+        "streams": 32,
+        "frames": 28800,
+        "wall_sec": 30.193,
+        "steady_aggregate_fps": 1208.02,
+        "steady_per_stream_fps": 37.75,
+        "wall_aggregate_fps": 953.87,
+        "wall_per_stream_fps": 29.81,
+        "synthetic_detection_padding_to": 0
+      },
+      {
+        "run_label": "W3_3shards_30s_220obj",
+        "streams": 32,
+        "frames": 28800,
+        "wall_sec": 41.758,
+        "steady_aggregate_fps": 900.14,
+        "steady_per_stream_fps": 28.13,
+        "wall_aggregate_fps": 689.69,
+        "wall_per_stream_fps": 21.55,
+        "synthetic_detection_padding_to": 220
+      },
+      {
+        "run_label": "W3_6shards_30s_real",
+        "streams": 32,
+        "frames": 28800,
+        "wall_sec": 30.359,
+        "steady_aggregate_fps": 1390.21,
+        "steady_per_stream_fps": 43.44,
+        "wall_aggregate_fps": 948.64,
+        "wall_per_stream_fps": 29.64,
+        "synthetic_detection_padding_to": 0
+      },
+      {
+        "run_label": "W3_6shards_30s_220obj",
+        "streams": 32,
+        "frames": 28800,
+        "wall_sec": 62.398,
+        "steady_aggregate_fps": 1016.13,
+        "steady_per_stream_fps": 31.75,
+        "wall_aggregate_fps": 461.55,
+        "wall_per_stream_fps": 14.42,
+        "synthetic_detection_padding_to": 220
+      }
+    ]
+  }
+}
