@@ -168,6 +168,17 @@ Chi tiết và lệnh tái lập: [`STATUS.md` §2.29](./STATUS.md#229-kiểm-đ
 
 ---
 
+## License
+
+Mã nguồn của repo này (`src/`, `eval/`, `ops/`, `tests/`, `configs/`) được phát hành theo giấy phép **MIT** — xem [`LICENSE`](./LICENSE) và [ADR-004](./docs/adr/ADR-004-license-boundary-and-standalone-repo.md) (ranh giới bản quyền). Giấy phép MIT **không bao phủ** các thành phần sau:
+
+- **Dataset:** license của từng nguồn được ghi trong [`configs/datasets/registry.yaml`](./configs/datasets/registry.yaml). `duydieunguyen/licenseplates` (LPD) ghi `Unknown` trên Kaggle và được gắn `research/benchmark-only`; `wirqhuy/vietnamese-license-plate-ocr` (LPR) là `MIT`. Dữ liệu không được commit vào repo (`data/` bị gitignore).
+- **Media và footage:** ảnh trong `docs/assets/` (hiện có `multicam_4cam_hud_showcase.jpg`) và mọi footage dẫn xuất từ các video hiện trường nội bộ `VID_2107`/`VID_1908` (`registry.yaml`: `Internal Field Video (User Provided)`) không thuộc giấy phép MIT. Ảnh showcase chứa dữ liệu cá nhân (biển số đọc được, người đi đường) và license của nó chưa được xác lập.
+- **Trọng số mô hình:** `models/` bị gitignore, repo không phân phối trọng số. Trọng số LPD (`lpd_pose_4corner*.onnx`) được train trên `duydieunguyen/licenseplates` nên mang phạm vi `research/benchmark-only` của dataset đó. Theo [`STATUS.md`](./STATUS.md) (§1 M2/M15/M18, §2.12, §2.20), detector xe `YOLO11n_vn_*` được train trên pseudo-label do teacher `YOLO11l`/`YOLO11x` (Ultralytics, `AGPL-3.0`) sinh ra cùng ảnh VisDrone, COCO và các video hiện trường nội bộ `VID_2107`/`VID_1908` (license không phải MIT); Re-ID `OSNet-AIN` v1/v2 được train bằng RKD từ teacher `resnet34_veri776` (train trên VeRi-776), `v3` được train trên `VeRi-776/image_train` và các tracklet từ video hiện trường nội bộ; `registry.yaml` không có mục nào ghi phạm vi sử dụng cho mục đích train của các nguồn đó (VisDrone chỉ có mục anchor đánh giá, COCO và VeRi-776 không có mục; hai mục video hiện trường chỉ ghi `Internal Field Video (User Provided)`), nên license của các trọng số này **chưa được xác lập**.
+- **`ultralytics` (`AGPL-3.0`):** chỉ là extra tùy chọn `gpu` trong `pyproject.toml` (extra `cpu` và `ops/Dockerfile.cpu` không cài). Chỉ 5 module offline/parity import nó: `detectors/yolo_adapter.py`, `data_centric/{teacher_labeler,train_vehicle,train_lpd}.py`, `lpr/lpd_yolo_adapter.py` (quy tắc `TID251` của `ruff` cùng `tests/unit/test_import_boundaries.py` chặn import trực tiếp ở các module khác). Một số script `eval/` chạm tới chúng gián tiếp: `eval/check_lpd_parity.py` import `lpd_yolo_adapter`; `eval/bench_visdrone_b0.py`, `eval/check_detector_parity.py` và `eval/proxy_metrics.py` import `yolo_adapter`, còn `eval/bench_m3_lpr.py` import `eval.check_detector_parity`. Runtime suy luận dùng `ONNX`/`TensorRT`/`OpenVINO` qua `BaseDetector`. Lưu ý `ops/Dockerfile.gpu` cài `--extra gpu`, nên image GPU vẫn chứa gói `ultralytics` dù runtime không import.
+
+---
+
 ## Mục lục tài liệu dự án
 
 | Tài liệu | Nội dung chính |
