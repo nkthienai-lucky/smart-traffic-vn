@@ -168,6 +168,16 @@ Chi tiết và lệnh tái lập: [`STATUS.md` §2.29](./STATUS.md#229-kiểm-đ
 
 ---
 
+## License
+
+Mã nguồn của repo này (`src/`, `eval/`, `ops/`, `tests/`, `configs/`) được phát hành theo giấy phép **MIT** — xem [`LICENSE`](./LICENSE) và [ADR-004](./docs/adr/ADR-004-license-boundary-and-standalone-repo.md) (ranh giới bản quyền). Giấy phép MIT **không bao phủ** các thành phần sau:
+
+- **Dataset:** license của từng nguồn được ghi trong [`configs/datasets/registry.yaml`](./configs/datasets/registry.yaml). `duydieunguyen/licenseplates` (LPD) ghi `Unknown` trên Kaggle và được gắn `research/benchmark-only`; `wirqhuy/vietnamese-license-plate-ocr` (LPR) là `MIT`. Dữ liệu không được commit vào repo (`data/` bị gitignore).
+- **Trọng số mô hình:** `models/` bị gitignore, repo không phân phối trọng số. Trọng số LPD (`lpd_pose_4corner*.onnx`) được train trên `duydieunguyen/licenseplates` nên mang phạm vi `research/benchmark-only` của dataset đó. Theo [`STATUS.md`](./STATUS.md) (§1 M2/M15/M18, §2.12, §2.20), detector xe `YOLO11n_vn_*` được train trên pseudo-label do teacher `YOLO11l`/`YOLO11x` (Ultralytics, `AGPL-3.0`) sinh ra cùng ảnh VisDrone và COCO, còn Re-ID `OSNet-AIN v3` được train trên `VeRi-776/image_train`; `registry.yaml` không có mục nào ghi phạm vi sử dụng cho mục đích train của các nguồn đó (VisDrone chỉ có mục anchor đánh giá, COCO và VeRi-776 không có mục), nên license của các trọng số này **chưa được xác lập**.
+- **`ultralytics` (`AGPL-3.0`):** chỉ là extra tùy chọn `gpu` trong `pyproject.toml` (extra `cpu` và `ops/Dockerfile.cpu` không cài). Chỉ 5 module offline/parity import nó: `detectors/yolo_adapter.py`, `data_centric/{teacher_labeler,train_vehicle,train_lpd}.py`, `lpr/lpd_yolo_adapter.py` (quy tắc `TID251` của `ruff` cùng `tests/unit/test_import_boundaries.py` chặn mọi nơi khác). Runtime suy luận dùng `ONNX`/`TensorRT`/`OpenVINO` qua `BaseDetector`. Lưu ý `ops/Dockerfile.gpu` cài `--extra gpu`, nên image GPU vẫn chứa gói `ultralytics` dù runtime không import.
+
+---
+
 ## Mục lục tài liệu dự án
 
 | Tài liệu | Nội dung chính |
