@@ -47,8 +47,8 @@ def _make_profile(
     )
 
 
-def test_sdk_v060_version_and_probe_reexport() -> None:
-    assert cv_edge_sdk.__version__ == "0.6.0"
+def test_sdk_version_and_probe_reexport() -> None:
+    assert cv_edge_sdk.__version__ == "0.6.2"
     res = probe_hw_decoders(ffmpeg_bin="nonexistent_ffmpeg_bin_wave5")
     assert res["vaapi"] is False
     assert res["qsv"] is False
